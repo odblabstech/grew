@@ -21,6 +21,12 @@ folder walk about 9 to 11 seconds.
 The window took 60 to 70 MB of memory there, and 75 to 90 MB after searching all those files. The full
 index took 93 MB on disk.
 
+## What you need
+
+`grew.exe` is a single file: nothing to install and nothing else to download. It needs 64-bit Windows 10
+or 11 and a processor with AVX2, which most made since about 2013 have. So far it has only been tested on
+one Windows 11 PC.
+
 ## Build
 
 You need Blood 0.0.25, LLVM/Clang and the Visual Studio C++ build tools.

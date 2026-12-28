@@ -10,7 +10,8 @@ Package {
             "GetFileAttributesW", "SHGetFolderPathW", "GetLogicalDrives",
             "OpenFileById", "GetLastError",
         ]
-        windows: Link { libs: ["ntdll", "shell32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        // libvcruntime puts Microsoft's C++ runtime inside the exe; not every PC has it installed.
+        windows: Link { libs: ["ntdll", "shell32", "libvcruntime"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }]
 }
