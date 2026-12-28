@@ -32,9 +32,7 @@ pub struct JournalMark { id: u64 = 0, usn: u64 = 0 }
 
 /// Reads single entries of an index without loading it all.
 pub struct Pages {
-    shape: IndexShape = IndexShape {}
-    file: str = ""
-    size: u64 = 0
+    file: IndexFile = IndexFile {}
     handle: u64 = 0
     held: Map<u64, Vec<u8>> = Map.new()
     broken: bool = false
@@ -42,7 +40,7 @@ pub struct Pages {
 
 /// An index that is already in memory, in pages.
 pub fn Pages.of(b: [u8], shape: IndexShape) -> Pages {
-    let p = Pages { shape, size: b.len() }
+    let p = Pages { file: IndexFile { size: b.len(), shape, path: "" } }
     let at: u64 = 0
     while at < b.len() {
         p.held.insert(at / PAGE_BYTES, b[at..std.num.min(at + PAGE_BYTES, b.len())].to_vec())
@@ -57,9 +55,9 @@ priv fn Pages.fetch(mut p: Pages, at: u64) needs { Win } {
     if p.held.contains(page) { return }
     if p.held.len() >= MOST_PAGES { p.held = Map.new() }
     let from = page * PAGE_BYTES
-    let want = std.num.min(PAGE_BYTES, p.size - from)
+    let want = std.num.min(PAGE_BYTES, p.file.size - from)
     let buf = Vec.filled<u8>(want, 0)
-    if p.handle == 0 { p.handle = open_to_read(p.file) ?? 0 }
+    if p.handle == 0 { p.handle = p.file.open() ?? 0 }
     if p.handle == 0 || !read_drive(p.handle, from, mut buf.slice_mut(0, want)) { p.broken = true }
     p.held.insert(page, move buf)
 }
@@ -77,18 +75,18 @@ priv fn Pages.number(mut p: Pages, at: u64) -> u32 needs { Win } {
 }
 
 priv fn Pages.cell(mut p: Pages, column: u64, slot: u64) -> u32 needs { Win } {
-    p.number(INDEX_HEAD + (column * p.shape.slots + slot) * 4)
+    p.number(INDEX_HEAD + (column * p.file.shape.slots + slot) * 4)
 }
 
 priv fn Pages.name(mut p: Pages, slot: u64) -> Vec<u8> needs { Win } {
-    let names = p.size - p.shape.names_at
+    let names = p.file.size - p.file.shape.names_at
     let from = p.cell(1, slot).to_u64()
-    let to = if slot + 1 == p.shape.slots { names } else { p.cell(1, slot + 1).to_u64() }
+    let to = if slot + 1 == p.file.shape.slots { names } else { p.cell(1, slot + 1).to_u64() }
     let out: Vec<u8> = []
     if to <= from || to > names { return move out }
     // The last byte of a name is its zero.
-    let at = p.shape.names_at + from
-    let end = p.shape.names_at + to - 1
+    let at = p.file.shape.names_at + from
+    let end = p.file.shape.names_at + to - 1
     while at < end {
         p.fetch(at)
         let .Some(page) = p.held.get_view(at / PAGE_BYTES) else { return move out }
@@ -96,6 +94,20 @@ priv fn Pages.name(mut p: Pages, slot: u64) -> Vec<u8> needs { Win } {
         at += 1
     }
     move out
+}
+
+/// What the index says about one of its slots.
+pub struct IndexItem { record: u32, parent: u32, name: str, folder: bool, bytes: u64, changed: u32 }
+
+pub fn Pages.item(mut p: Pages, slot: u64) -> IndexItem needs { Win } {
+    let up = p.cell(0, slot)
+    let records = p.file.shape.slots - p.file.shape.links
+    // Another name of a file; whose it is stands in a list after the columns.
+    let record = if slot < records { slot.to_u32() } else { p.number(INDEX_HEAD + (p.file.shape.slots * 4 + slot - records) * 4) }
+    IndexItem {
+        record, parent: up & NUMBER_MASK, name: readable(p.name(slot)), folder: up & FOLDER_BIT != 0
+        bytes: p.cell(2, slot).to_u64() * UNIT, changed: p.cell(3, slot)
+    }
 }
 
 /// A file or folder that changed since the scan.
@@ -136,8 +148,11 @@ pub enum Poll {
 }
 
 pub struct Live {
-    /// Without an index this is empty, and only the numbers of changed folders are followed.
+    /// Empty without an index.
     pages: Pages = Pages {}
+    /// Whether the index and what is known here make up the present. If not, only the numbers of
+    /// changed folders are followed.
+    current: bool = false
     volume: u64 = 0
     mark: JournalMark = JournalMark {}
     waiting: Vec<Waiting> = []
@@ -171,21 +186,11 @@ pub fn follow_drive(letter: u16, index_file: str) -> Option<Live> needs { Win, s
         return .None
     }
     let l = Live { volume, mark: now }
-    if (try std.sys.Fs.stat(index_file)).ok() is .Some(st) {
-        let size = st.len
-        if open_to_read(index_file) is .Some(h) {
-            let head = Vec.filled<u8>(INDEX_HEAD, 0)
-            let ok = size > INDEX_HEAD && read_drive(h, 0, mut head.slice_mut(0, INDEX_HEAD))
-            let _ = Win.close(h)
-            if ok {
-                if index_head(head, size) is .Some(shape) {
-                    if shape.mark.id == now.id && shape.mark.usn >= first && shape.mark.usn <= now.usn {
-                        l.mark = shape.mark
-                        l.pages = Pages { shape, file: index_file.clone(), size }
-                    }
-                }
-            }
-        }
+    if find_index(index_file) is .Some(file) {
+        let from = file.shape.mark
+        l.current = from.id == now.id && from.usn >= first && from.usn <= now.usn
+        if l.current { l.mark = from }
+        l.pages.file = move file
     }
     .Some(move l)
 }
@@ -199,7 +204,11 @@ pub fn Live.stop(mut l: Live) needs { Win } {
 /// Lets go of the index file between rounds.
 pub fn Live.rest(mut l: Live) needs { Win } { l.pages.rest() }
 
-pub fn Live.has_index(l: Live) -> bool { l.pages.shape.slots > 0 }
+/// Whether there is an index to search, even one that isn't up to date.
+pub fn Live.can_search(l: Live) -> bool { l.pages.file.shape.slots > 0 }
+
+/// Forgets the parts of the index it holds; they are read again when needed.
+pub fn Live.slim(mut l: Live) { l.pages.held = Map.new() }
 
 /// Reads what is new in the log. Many changes to one file become one.
 pub fn Live.poll(mut l: Live) -> Poll needs { Win } {
@@ -264,7 +273,7 @@ pub fn Live.catch_up(mut l: Live, ns: u64) -> bool needs { Win } {
     while l.done < l.waiting.len() {
         let w = l.waiting[l.done]
         l.done += 1
-        if l.has_index() {
+        if l.current {
             let looked = if w.reasons & DELETED != 0 { Looked.Gone } else { look_at(l.volume, w.id, mut buf) }
             l.apply(w, looked)
         } else {
@@ -308,7 +317,7 @@ priv fn look_at(volume: u64, id: u64, mut buf: Vec<u8>) -> Looked needs { Win } 
     .Found(FileNow { name: readable(name), folder, hidden, units, changed, links })
 }
 
-priv fn Live.records(l: Live) -> u64 { l.pages.shape.slots - l.pages.shape.links }
+priv fn Live.records(l: Live) -> u64 { l.pages.file.shape.slots - l.pages.file.shape.links }
 
 priv fn Live.spot(mut l: Live, record: u32) -> Spot needs { Win } {
     if l.items.get_view(record) is .Some(it) {
@@ -467,7 +476,7 @@ pub fn words_in(name: [u8], words: Vec<Vec<u8>>) -> (u32, bool) {
 }
 
 priv fn Live.above(mut l: Live, record: u32, words: Vec<Vec<u8>>, mut known: Map<u32, Above>, depth: u64) -> Above needs { Win } {
-    if record.to_u64() == ROOT_RECORD { return Above { words: 0, hidden: false, there: true } }
+    if record.to_u64() == ROOT_RECORD { return Above { words: words_in(DRIVE, words).0, hidden: false, there: true } }
     if known.lookup(record) is .Some(a) { return a }
     let spot = l.spot(record)
     let a = Above { words: 0, hidden: spot.hidden, there: false }
@@ -503,6 +512,35 @@ pub fn Live.search(mut l: Live, words: Vec<Vec<u8>>, show_hidden: bool) -> Vec<H
             fit: if starts { fit + 1 } else { fit }
         })
     }
+    move out
+}
+
+/// All results of an earlier search, to look through instead of the whole index.
+pub struct Narrow { words: Vec<Vec<u8>>, hidden: bool, hits: Vec<Hit> }
+
+/// Whether `words` can only find what these results have already.
+pub fn Narrow.covers(n: Narrow, words: Vec<Vec<u8>>, hidden: bool) -> bool {
+    if n.hidden != hidden || words.len() < n.words.len() { return false }
+    for i in 0..n.words.len() {
+        if next_match(words[i], 0, words[i].len(), n.words[i], first_byte(n.words[i])) == words[i].len() { return false }
+    }
+    true
+}
+
+/// The earlier results that hold these words too.
+pub fn Live.narrow(mut l: Live, n: Narrow, words: Vec<Vec<u8>>) -> Hits needs { Win } {
+    let all = (1u32 << words.len().to_u32()) - 1
+    let known: Map<u32, Above> = Map.new()
+    let out = Hits {}
+    for h in n.hits {
+        let it = l.pages.item(h.slot.to_u64())
+        let (own, starts) = words_in(it.name, words)
+        if own == 0 || (own != all && own | l.above(it.parent, words, mut known, 0).words != all) { continue }
+        let fit: u8 = if own == all { 2 } else { 0 }
+        out.best.push(Hit { fit: if starts { fit + 1 } else { fit }, ..h })
+    }
+    out.count = out.best.len()
+    out.best.sort_by { x, y => hit_order(x, y) }
     move out
 }
 

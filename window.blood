@@ -11,8 +11,6 @@ priv const GIVE_UP_NS: u64 = 120_000_000_000
 priv const SETUP_GIVE_UP_NS: u64 = 30_000_000_000
 /// Two clicks closer together than this open something, as in Windows.
 priv const DOUBLE_CLICK_NS: u64 = 500_000_000
-/// How long the full index stays in memory after a search is closed.
-priv const KEEP_INDEX_SECS: i64 = 20
 /// Points per notch of the mouse wheel come from the UI library; this is only a first guess of the
 /// list's height, until the mouse is over it.
 priv const FIRST_VIEW: f32 = 480.0
@@ -39,7 +37,7 @@ pub enum Msg {
     Pick(u32), OpenPicked, Reveal(u32), Step(i32), Edge(bool)
     Wheel(f32, f32), Thumb(f32, f32), Drop, Fit(f32)
     SortBy(Sort), Hidden, Show(Tab), Search(str), Clear, Focus
-    Scan(bool), Ask, Tick, Forget, Recheck, Release(u64)
+    Scan(bool), Ask, Tick, Forget, Recheck
 }
 
 @derive(Copy)
@@ -47,11 +45,6 @@ pub struct Item { is_file: bool, at: u32, size: u64 }
 
 /// The folder to open for it: itself, or the one a file is in.
 pub fn Item.folder(it: Item, s: Snapshot) -> u32 { if it.is_file { s.big[it.at.to_u64()].folder } else { it.at } }
-
-pub struct FullIndex {
-    bytes: Vec<u8>
-    shape: IndexShape
-}
 
 pub struct State {
     /// Where scans are saved.
@@ -88,9 +81,10 @@ pub struct State {
     more: bool = false
     /// The search covers every file, not only what the small scan knows.
     every_file: bool = false
-    index: Option<FullIndex> = .None
     /// What changed since the scan. It has no volume until it follows the drive.
     live: Live = Live {}
+    /// The last search of the index that found few enough things to keep them all.
+    narrow: Option<Narrow> = .None
     /// When the index it started from was written.
     live_stamp: i64 = 0
     /// Still looking at what changed.
@@ -104,8 +98,6 @@ pub struct State {
     place_id: u32 = 0
     /// Bytes in use on the drive as far as followed, or 0.
     total: u64 = 0
-    /// Counts searches, so that only the last one's timer frees the index.
-    turn: u64 = 0
     /// Folders the user can and can't reach.
     known: Map<str, bool> = Map.new()
     /// Worked out when its tab is first opened.
@@ -193,7 +185,7 @@ priv fn State.list_place(mut s: State) needs { Win } {
     if read_folder(s.place, s.show_hidden) is .Some(found) { things = move found } else { s.closed = true }
     let on_drive = s.place.lower().starts_with(DRIVE.lower())
     s.place_id = if on_drive { folder_number(s.place) } else { 0 }
-    if on_drive && s.live.has_index() {
+    if on_drive && s.live.current {
         for t in mut things {
             if !t.is_folder || t.is_link { continue }
             t.size = s.live.folder_size(t.record, t.name) ?? 0
@@ -224,7 +216,7 @@ priv fn State.list_scan(mut s: State, items: Vec<Item>) needs { Win } {
 
 /// Adds large files that are newer than the scan to the largest ones.
 priv fn State.add_large(mut s: State) needs { Win } {
-    if !s.live.has_index() { return }
+    if !s.live.current { return }
     let least: u64 = if s.things.len() == MOST_ITEMS { s.things[MOST_ITEMS - 1].size } else { 1_048_576 }
     let paths: Map<u32, str> = Map.new()
     for record in s.live.large_files(least) {
@@ -240,61 +232,50 @@ priv fn State.add_large(mut s: State) needs { Win } {
     s.things.truncate(MOST_ITEMS)
 }
 
-/// Reads the full index into memory. The scanner leaves it where only administrators can write.
-priv fn State.load_index(mut s: State) needs { std.sys.Fs } {
-    if s.index.is_some() { return }
-    let bytes = std.sys.Fs.read(TASK_INDEX) ?? []
-    if index_shape(bytes) is .Some(shape) { s.index = .Some(FullIndex { bytes: move bytes, shape }) }
+/// Searches the index, or only the earlier results when they must hold all there is to find.
+priv fn State.hits(mut s: State, words: Vec<Vec<u8>>, most: u64) -> Hits needs { Win, std.tasks.Tasks } {
+    if s.narrow is .Some(n) { if n.covers(words, s.show_hidden) { return s.live.narrow(n, words) } }
+    // It fails when a scan just replaced the index; the next look for changes notices and searches again.
+    let hits = search_index(s.live.pages.file, words, Query { most, hidden: s.show_hidden }) ?? Hits {}
+    let whole = hits.count > 0 && hits.count == hits.best.len()
+    s.narrow = if whole { .Some(Narrow { words: words.clone(), hidden: s.show_hidden, hits: hits.best.clone() }) } else { .None }
+    move hits
 }
 
 /// Searches every file, or what the small scan knows when there is no full index.
 priv fn State.find(mut s: State, words: Vec<Vec<u8>>) needs { Win, std.sys.Fs, std.tasks.Tasks } {
-    s.load_index()
-    s.every_file = s.index.is_some()
-    let things: Vec<Thing> = []
-    if s.index is .Some(full) {
-        let b = full.bytes.view_of()
+    s.every_file = s.live.can_search()
+    if s.every_file {
+        let things: Vec<Thing> = []
         let most = MOST_ITEMS * 2
-        let following = s.live.has_index()
         let newer = s.live.search(words, s.show_hidden)
         let paths: Map<u32, str> = Map.new()
         loop {
-            let hits = search_index(b, full.shape, words, Query { most, hidden: s.show_hidden })
+            let hits = s.hits(words, most)
             things = []
             let best = newer.clone()
             best.append_copy(hits.best)
             best.sort_by { x, y => hit_order(x, y) }
             for h in best {
                 if things.len() == MOST_ITEMS { break }
-                let newer_one = h.slot & LIVE_BIT != 0
                 let slot = (h.slot & ~LIVE_BIT).to_u64()
                 if slot == ROOT_RECORD { continue }
-                let record = if newer_one { slot.to_u32() } else { index_file(b, full.shape, slot).to_u32() }
-                // What changed since the scan is in the list by itself.
-                if !newer_one && record.to_u64() == slot && s.live.knows(record) { continue }
-                let path = if newer_one {
-                    s.live.path(record, mut paths)
-                } else if following {
-                    // A folder above may have a new name or place.
-                    let above = s.live.path(index_parent(b, full.shape, slot).to_u32(), mut paths)
-                    if above.is_empty() { "" } else { join_path(above, index_name(b, full.shape, slot)) }
+                let t = if h.slot & LIVE_BIT != 0 {
+                    s.live.thing(slot.to_u32(), folder_of(s.live.path(slot.to_u32(), mut paths)))
                 } else {
-                    index_path(b, full.shape, slot)
-                }
-                let folder = folder_of(path)
-                if path.is_empty() || !can_reach(folder, mut s.known) || !is_there(path) { continue }
-                let is_folder = !newer_one && index_is_folder(b, full.shape, slot)
-                let t = if newer_one {
-                    s.live.thing(record, folder)
-                } else {
-                    let name = index_name(b, full.shape, slot)
-                    let bytes = index_size(b, full.shape, slot)
-                    if is_folder && following { bytes = s.live.folder_size(record, name) ?? bytes }
+                    let it = s.live.pages.item(slot)
+                    // What changed since the scan is in the list by itself.
+                    if it.record.to_u64() == slot && s.live.knows(it.record) { continue }
+                    // A folder above may have a new name or place since.
+                    let folder = s.live.path(it.parent, mut paths)
+                    let bytes = if it.folder { s.live.folder_size(it.record, it.name) ?? it.bytes } else { it.bytes }
                     // Zero means it fits inside the file table, or is only online, not that it is empty.
-                    Thing { name: move name, folder: move folder, is_folder, size: bytes, sized: bytes > 0, changed: index_changed(b, full.shape, slot), record }
+                    Thing { name: it.name.clone(), folder: move folder, is_folder: it.folder, size: bytes, sized: bytes > 0, changed: it.changed, record: it.record }
                 }
+                if t.folder.is_empty() || !can_reach(t.folder, mut s.known) { continue }
+                let path = join_path(t.folder, t.name)
                 // A folder that opens for nobody but Windows isn't worth showing either.
-                if t.is_folder && !can_reach(path, mut s.known) { continue }
+                if !is_there(path) || (t.is_folder && !can_reach(path, mut s.known)) { continue }
                 things.push(move t)
             }
             s.more = hits.count > hits.best.len() || things.len() == MOST_ITEMS
@@ -341,10 +322,10 @@ priv fn local_time(taken: u64) -> str needs { std.sys.Clock } {
 priv fn State.show(mut s: State, move shot: Snapshot) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     s.when = local_time(shot.taken)
     s.shot = .Some(move shot)
-    s.index = .None
-    // A new index may have come with the scan, so following starts again from there.
+    // A new index may have come with the scan, so following starts again from there. Until then the
+    // small scan gives the sizes.
     s.live.stop()
-    s.live = Live {}
+    s.live.current = false
     s.busy = true
     s.known = Map.new()
     s.growth = .None
@@ -541,10 +522,11 @@ priv fn State.step(mut s: State, by: i64) {
     s.reveal_line(to.to_u64())
 }
 
-/// Frees the full index some time after a search is closed.
-priv fn State.rest(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    s.turn += 1
-    if s.index.is_some() && !s.searching { cmds.after(std.time.seconds(KEEP_INDEX_SECS), .Release(s.turn)) }
+/// Frees what a search read, once it is closed.
+priv fn State.rest(mut s: State) {
+    if s.searching { return }
+    s.live.slim()
+    s.narrow = .None
 }
 
 /// Looks for changes on the drive, and takes them in.
@@ -553,13 +535,14 @@ priv fn State.follow(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
     let written = stamp(TASK_INDEX)
     if s.live.volume == 0 || written != s.live_stamp {
         s.live.stop()
-        s.index = .None
+        s.narrow = .None
         s.live_stamp = written
         s.live = follow_drive(DRIVE.byte(0).to_u16(), TASK_INDEX) ?? Live {}
-        s.lost = !s.live.has_index()
-        s.news = s.live.has_index()
-        // The numbers on screen came from the small scan.
-        if s.live.has_index() { let _ = s.live.touched.insert(s.place_id) }
+        s.lost = !s.live.current
+        s.news = s.live.current
+        // They, and any search, came from what was known before.
+        let _ = s.live.touched.insert(s.place_id)
+        s.live.paths_changed = true
         if s.live.volume == 0 {
             s.busy = false
             return
@@ -567,8 +550,9 @@ priv fn State.follow(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
     }
     let lost = s.live.poll() is .Lost
     if lost || (s.ready && s.live.waiting.len() > MOST_CHANGES_FOLLOWED) {
+        // The old index can still be searched until the scan is done.
         s.live.stop()
-        s.live = Live {}
+        s.live.current = false
         s.lost = true
         s.busy = false
         s.scan_alone()
@@ -579,7 +563,7 @@ priv fn State.follow(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
     if s.busy != before { s.news = true }
     if !s.busy {
         if s.live.touched.len() > 0 { s.take_news() }
-        if s.live.has_index() {
+        if s.live.current {
             let total = s.live.total()
             if size(total) != size(s.total) { s.news = true }
             s.total = total
@@ -608,11 +592,11 @@ priv fn State.take_news(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, st
         }
     } else if s.tab == .Browse {
         again = s.place_id != 0 && touched.contains(s.place_id)
-        if !again && !s.live.has_index() {
+        if !again && !s.live.current {
             // Without an index only the new place of a moved file is known, not that it was here.
             for t in s.things { again = again || (t.record != 0 && touched.contains(t.record)) }
         }
-        if !again && s.live.has_index() {
+        if !again && s.live.current {
             for t in mut s.things {
                 if !t.is_folder || t.is_link || t.record == 0 { continue }
                 let now = s.live.folder_size(t.record, t.name) ?? 0
@@ -652,7 +636,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
     match move msg {
         .Go(path) => {
             s.go(move path)
-            s.rest(mut cmds)
+            s.rest()
         }
         .Open(row) => {
             let path: Option<str> = if s.shot is .Some(shot) { .Some(shot.path(row.to_u64())) } else { .None }
@@ -695,14 +679,14 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             s.picked_ns = if again { 0 } else { now }
             if again {
                 s.open_line(i.to_u64())
-                s.rest(mut cmds)
+                s.rest()
             }
         }
         .OpenPicked => {
             // Enter in the search box opens the first result.
             let i: Option<u32> = if s.picked.is_none() && s.searching { .Some(0) } else { s.picked }
             if i is .Some(at) { s.open_line(at.to_u64()) }
-            s.rest(mut cmds)
+            s.rest()
         }
         .Reveal(i) => {
             if i.to_u64() >= s.things.len() { return }
@@ -710,7 +694,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             let folder = s.things[i.to_u64()].folder.clone()
             s.go(move folder)
             s.pick_name(name)
-            s.rest(mut cmds)
+            s.rest()
         }
         .Step(by) => s.step(by.to_i64())
         .Edge(last) => {
@@ -747,21 +731,20 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             s.query = ""
             s.y = 0.0
             s.refresh()
-            s.rest(mut cmds)
+            s.rest()
         }
         .Search(query) => {
             s.query = move query
             s.y = 0.0
             s.refresh()
-            s.rest(mut cmds)
+            s.rest()
         }
         .Clear => {
             s.query = ""
             s.y = 0.0
             s.refresh()
-            s.rest(mut cmds)
+            s.rest()
         }
-        .Release(turn) => { if turn == s.turn { s.index = .None } }
         .Focus => cmds.focus(ui.key("root").child("main").child("head").child("search"))
         .Scan(fast) => {
             if s.phase != .Idle { return }
@@ -808,6 +791,9 @@ priv fn account() -> str needs { std.sys.Env } {
 pub fn run_window(folder: str) -> u8 needs { Win, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     // Drawing in software skips loading the graphics driver: less memory, and it opens sooner.
     let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_PREFER_WARP"), std.sys.utf8_to_utf16_nul("1"))
+    // Smoothing letters in grey, like newer Windows apps do. Colour would take three more copies of all
+    // letters at 16 MB each.
+    let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_CLEARTYPE"), std.sys.utf8_to_utf16_nul("0"))
     let base = data_home()
     let places = find_places()
     let asked = folder.replace("/", "\\")

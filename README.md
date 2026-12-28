@@ -18,6 +18,7 @@ Early work: expect rough edges. Blood's Windows support is experimental too.
 
 On one test PC with 2.1 million files, the file table took about 2.4 seconds to scan and the
 folder walk about 9 to 11 seconds.
+The window took about 70 MB of memory there, and 71 to 82 MB while and after searching all those files.
 
 ## Build
 

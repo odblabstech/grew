@@ -1,6 +1,6 @@
-/// Every file and folder of a drive, small enough to keep in memory and quick to search.
+/// Every file and folder of a drive, small on disk and quick to search.
 ///
-/// The bytes in memory are the bytes on disk, so loading decodes nothing. A header is followed by
+/// A header is followed by
 /// four columns of 32-bit numbers with one slot per record of the file table, then all names, each
 /// ended by a zero byte and in slot order. An empty slot's name starts where the next one does.
 ///
@@ -21,8 +21,9 @@ pub const NUMBER_MASK: u32 = 0x3FFF_FFFF
 pub const UNIT: u64 = 4096
 /// Seconds from 1601, where Windows starts counting, to 1970.
 priv const EPOCH_1601: u64 = 11_644_473_600
-/// Pieces a search is cut into; more than there are threads, so a slow piece holds nobody up.
-priv const SEARCH_PIECES: u64 = 48
+/// Slots searched at a time. Small enough for the processor's own memory, which makes it fast.
+priv const PIECE_SLOTS: u64 = 8192
+priv const MOST_SEARCHERS: u64 = 16
 
 @derive(Copy)
 pub struct IndexRow {
@@ -113,50 +114,6 @@ pub fn set_mark(mut b: Vec<u8>, mark: JournalMark) {
     if b.len() < INDEX_HEAD { return }
     b.put_u64_le(24, mark.id)
     b.put_u64_le(32, mark.usn)
-}
-
-@inline
-priv fn cell(b: [u8], s: IndexShape, column: u64, slot: u64) -> u32 {
-    std.bytes.load_u32_le(b, INDEX_HEAD + (column * s.slots + slot) * 4)
-}
-
-/// Where the name of `slot` starts among the names; one past the last slot gives their end.
-@inline
-priv fn name_start(b: [u8], s: IndexShape, slot: u64) -> u64 {
-    if slot == s.slots { b.len() - s.names_at } else { cell(b, s, 1, slot).to_u64() }
-}
-
-pub fn index_parent(b: [u8], s: IndexShape, slot: u64) -> u64 { (cell(b, s, 0, slot) & NUMBER_MASK).to_u64() }
-pub fn index_is_folder(b: [u8], s: IndexShape, slot: u64) -> bool { cell(b, s, 0, slot) & FOLDER_BIT != 0 }
-pub fn index_is_hidden(b: [u8], s: IndexShape, slot: u64) -> bool { cell(b, s, 0, slot) & HIDDEN_BIT != 0 }
-pub fn index_changed(b: [u8], s: IndexShape, slot: u64) -> u32 { cell(b, s, 3, slot) }
-pub fn index_size(b: [u8], s: IndexShape, slot: u64) -> u64 { cell(b, s, 2, slot).to_u64() * UNIT }
-
-/// The slot of the file itself, for the slot of one of its other names.
-pub fn index_file(b: [u8], s: IndexShape, slot: u64) -> u64 {
-    let records = s.slots - s.links
-    if slot < records { return slot }
-    std.bytes.load_u32_le(b, INDEX_HEAD + (s.slots * COLUMNS + slot - records) * 4).to_u64()
-}
-
-pub fn index_name(b: [u8], s: IndexShape, slot: u64) -> str {
-    let from = s.names_at + name_start(b, s, slot)
-    let to = s.names_at + name_start(b, s, slot + 1)
-    if to > from { readable(b[from..to - 1]) } else { "" }
-}
-
-pub fn index_path(b: [u8], s: IndexShape, slot: u64) -> str {
-    let parts: Vec<str> = []
-    let at = slot
-    while parts.len() < 1000 {
-        let from = s.names_at + name_start(b, s, at)
-        let to = s.names_at + name_start(b, s, at + 1)
-        parts.push(if to > from { readable(b[from..to - 1]) } else { "?" })
-        if at == ROOT_RECORD { break }
-        at = index_parent(b, s, at)
-    }
-    parts.reverse()
-    std.text.join(parts, "\\")
 }
 
 /// Joins the threads' parts into the finished bytes. Empty when the drive's top folder is missing.
@@ -359,11 +316,8 @@ pub struct Hits {
 @derive(Copy)
 pub struct Query { most: u64, hidden: bool = true }
 
-priv fn Hits.offer(mut h: Hits, b: [u8], s: IndexShape, slot: u64, fit: u8, q: Query) {
-    if !q.hidden && index_is_hidden(b, s, slot) { return }
-    let most = q.most
+priv fn Hits.offer(mut h: Hits, hit: Hit, most: u64) {
     h.count += 1
-    let hit = Hit { slot: slot.to_u32(), units: cell(b, s, 2, slot), fit }
     if h.floor is .Some(least) { if hit_order(hit, least) == .Greater { return } }
     h.best.push(hit)
     if h.best.len() >= most * 2 { h.trim(most) }
@@ -436,103 +390,237 @@ pub fn next_match(names: [u8], from: u64, to: u64, word: [u8], first: FirstByte)
     to
 }
 
-/// The slot whose name covers `at`: the last one in `from..to` that starts at or before it.
-priv fn slot_at(b: [u8], s: IndexShape, from: u64, to: u64, at: u64) -> u64 {
-    let low = from
+/// An index on disk. It is read in pieces, so searching it takes little memory.
+pub struct IndexFile { path: str = "", size: u64 = 0, shape: IndexShape = IndexShape {} }
+
+/// Finds the index in `path`, if there is a whole one.
+pub fn find_index(path: str) -> Option<IndexFile> needs { Win, std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return .None }
+    let .Some(h) = open_to_read(path) else { return .None }
+    let head = Vec.filled<u8>(INDEX_HEAD, 0)
+    let ok = st.len > INDEX_HEAD && read_drive(h, 0, mut head.slice_mut(0, INDEX_HEAD))
+    let _ = Win.close(h)
+    if !ok { return .None }
+    let .Some(shape) = index_head(head, st.len) else { return .None }
+    .Some(IndexFile { path: path.clone(), size: st.len, shape })
+}
+
+/// Opens the file, unless a new scan has put another one in its place.
+pub fn IndexFile.open(f: IndexFile) -> Option<u64> needs { Win } {
+    let .Some(h) = open_to_read(f.path) else { return .None }
+    let head = Vec.filled<u8>(INDEX_HEAD, 0)
+    if read_drive(h, 0, mut head.slice_mut(0, INDEX_HEAD)) && index_head(head, f.size) == .Some(f.shape) { return .Some(h) }
+    let _ = Win.close(h)
+    .None
+}
+
+/// Room for part of the file, used again for the next part.
+priv struct Part { bytes: Vec<u8> = [], len: u64 = 0 }
+
+priv fn Part.read(mut p: Part, handle: u64, at: u64, len: u64) -> bool needs { Win } {
+    if p.bytes.len() < len { p.bytes = Vec.filled<u8>(if p.bytes.is_empty() { len } else { len + len / 4 }, 0) }
+    p.len = len
+    len == 0 || read_drive(handle, at, mut p.bytes.slice_mut(0, len))
+}
+
+/// Reads `count` numbers of a column.
+priv fn Part.column(mut p: Part, handle: u64, s: IndexShape, column: u64, from: u64, count: u64) -> bool needs { Win } {
+    p.read(handle, INDEX_HEAD + (column * s.slots + from) * 4, count * 4)
+}
+
+@inline
+priv fn Part.number(p: Part, i: u64) -> u32 { std.bytes.load_u32_le(p.bytes, i * 4) }
+
+/// What one thread found.
+priv struct SearchPart {
+    hits: Hits = Hits {}
+    /// With several words, every piece.
+    held: Vec<HeldPiece> = []
+    failed: bool = false
+}
+/// Which words the names of a piece hold, one number per name or none at all, and their folders.
+priv struct HeldPiece { from: u64, bits: Vec<u16>, ups: Part }
+
+/// The highest bit marks a name that starts with the first word.
+priv const STARTS: u16 = 0x8000
+
+/// The last name in `low..count` that starts at or before `at`.
+priv fn name_at(starts: Part, low: u64, count: u64, at: u64) -> u64 {
+    let low = low
     // Close by when matches are dense.
     for _ in 0..8 {
-        if low + 1 >= to || name_start(b, s, low + 1) > at { return low }
+        if low + 1 >= count || starts.number(low + 1).to_u64() > at { return low }
         low += 1
     }
-    let high = to
+    let high = count
     while low + 1 < high {
         let mid = (low + high) / 2
-        if name_start(b, s, mid) <= at { low = mid } else { high = mid }
+        if starts.number(mid).to_u64() <= at { low = mid } else { high = mid }
     }
     low
 }
 
-/// Which of the `wanted` words the folder `slot` and those above it hold.
-priv fn path_words(b: [u8], s: IndexShape, slot: u64, words: Vec<Vec<u8>>, wanted: u32) -> u32 {
-    let names = b[s.names_at..]
-    let bits: u32 = 0
-    let at = slot
-    for _ in 0..1000 {
-        let from = name_start(b, s, at)
-        let to = name_start(b, s, at + 1)
-        for w in 0..words.len() {
-            let bit = 1u32 << w.to_u32()
-            if wanted & bit != 0 && bits & bit == 0
-                && next_match(names, from, to, words[w], first_byte(words[w])) < to { bits |= bit }
-        }
-        if bits == wanted || at == ROOT_RECORD { break }
-        at = index_parent(b, s, at)
+/// Searches one piece after another until none is left.
+priv fn search_pieces(f: IndexFile, words: Vec<Vec<u8>>, q: Query, next: Atomic<u64>) -> SearchPart needs { Win } {
+    let out = SearchPart {}
+    let .Some(h) = f.open() else {
+        out.failed = true
+        return move out
     }
-    bits
-}
-
-/// Searches the slots `from..to`.
-priv fn search_piece(b: [u8], s: IndexShape, from: u64, to: u64, words: Vec<Vec<u8>>, q: Query) -> Hits {
-    let h = Hits {}
-    let names = b[s.names_at..]
-    let names_from = name_start(b, s, from)
-    let names_to = name_start(b, s, to)
+    defer { let _ = Win.close(h) }
+    let s = f.shape
     let single = words.len() == 1
-    let all = (1u32 << words.len().to_u32()) - 1
-    // One bit per word that each name holds.
-    let held = Vec.filled<u16>(if single { 0 } else { to - from }, 0)
-    // The highest bit marks a name that starts with the first word.
-    let starts: u16 = 0x8000
-    for w in 0..words.len() {
-        let first = first_byte(words[w])
-        let slot = from
-        let at = names_from
-        while at < names_to {
-            at = next_match(names, at, names_to, words[w], first)
-            if at >= names_to { break }
-            slot = slot_at(b, s, slot, to, at)
-            let at_start = w == 0 && name_start(b, s, slot) == at
-            if single {
-                h.offer(b, s, slot, if at_start { 3 } else { 2 }, q)
-            } else {
-                held[slot - from] |= (1u16 << w.to_u16()) | (if at_start { starts } else { 0 })
+    let starts = Part {}
+    let names = Part {}
+    let ups = Part {}
+    let units = Part {}
+    loop {
+        let from = next.fetch_add(1, .Relaxed) * PIECE_SLOTS
+        if from >= s.slots { break }
+        let count = std.num.min(PIECE_SLOTS, s.slots - from)
+        // One more start than names, to know where the last one ends.
+        let last = from + count == s.slots
+        let ok = starts.column(h, s, 1, from, if last { count } else { count + 1 })
+        if !ok {
+            out.failed = true
+            break
+        }
+        let base = starts.number(0).to_u64()
+        let end = if last { f.size - s.names_at } else { starts.number(count).to_u64() }
+        if end < base || end > f.size - s.names_at || !names.read(h, s.names_at + base, end - base) {
+            out.failed = true
+            break
+        }
+        let text = names.bytes.view_of()[0..names.len]
+        let bits: Vec<u16> = []
+        // Read only for pieces with a match, which for most words are few.
+        let details = false
+        for w in 0..words.len() {
+            let first = first_byte(words[w])
+            let i: u64 = 0
+            let at: u64 = 0
+            while at < text.len() {
+                at = next_match(text, at, text.len(), words[w], first)
+                if at >= text.len() { break }
+                i = name_at(starts, i, count, base + at)
+                let at_start = w == 0 && starts.number(i).to_u64() == base + at
+                if single {
+                    if !details {
+                        details = true
+                        if !units.column(h, s, 2, from, count) || (!q.hidden && !ups.column(h, s, 0, from, count)) {
+                            out.failed = true
+                            return move out
+                        }
+                    }
+                    if q.hidden || ups.number(i) & HIDDEN_BIT == 0 {
+                        out.hits.offer(Hit { slot: (from + i).to_u32(), units: units.number(i), fit: if at_start { 3 } else { 2 } }, q.most)
+                    }
+                } else {
+                    if bits.is_empty() { bits = Vec.filled<u16>(count, 0) }
+                    bits[i] |= (1u16 << w.to_u16()) | (if at_start { STARTS } else { 0 })
+                }
+                at = if i + 1 < count { starts.number(i + 1).to_u64() - base } else { text.len() }
             }
-            at = name_start(b, s, slot + 1)
+        }
+        if !single {
+            let above = Part {}
+            if !above.column(h, s, 0, from, count) {
+                out.failed = true
+                break
+            }
+            out.held.push(HeldPiece { from, bits: move bits, ups: move above })
         }
     }
-    // Brothers sit close together, so the last folder's answer is often the next one's too.
-    let known = NO_PARENT.to_u64()
-    let known_words: u32 = 0
-    for i in 0..held.len() {
-        let own = (held[i] & ~starts).to_u32()
-        if own == 0 { continue }
-        if own != all {
-            let up = index_parent(b, s, from + i)
-            if up != known {
-                known = up
-                known_words = path_words(b, s, up, words, all)
-            }
-            if own | known_words != all { continue }
-        }
-        let fit: u8 = if own == all { 2 } else { 0 }
-        h.offer(b, s, from + i, if held[i] & starts != 0 { fit + 1 } else { fit }, q)
-    }
-    h.trim(q.most)
-    move h
+    out.hits.trim(q.most)
+    move out
 }
 
-/// Everything whose path holds every word, with at least one in its own name, like `search`.
-pub fn search_index(b: [u8], s: IndexShape, words: Vec<Vec<u8>>, q: Query) -> Hits needs { std.tasks.Tasks } {
-    let all = Hits {}
-    if words.is_empty() || q.most == 0 { return move all }
-    let threads = std.num.max(std.tasks.Tasks.width(), 1)
-    let pieces = std.tasks.for_n_bounded(SEARCH_PIECES, threads) { i =>
-        search_piece(b, s, s.slots * i / SEARCH_PIECES, s.slots * (i + 1) / SEARCH_PIECES, words, q)
+/// Which of the words a folder and those above it hold, as far as `wanted` asks.
+priv fn words_above(folder: u64, pieces: Vec<HeldPiece>, wanted: u16) -> u16 {
+    let at = folder
+    let bits: u16 = 0
+    for _ in 0..1000 {
+        let piece = at / PIECE_SLOTS
+        // Only a damaged file has such a folder.
+        if piece >= pieces.len() || at % PIECE_SLOTS * 4 >= pieces[piece].ups.len { break }
+        if !pieces[piece].bits.is_empty() { bits |= pieces[piece].bits[at % PIECE_SLOTS] }
+        if bits & wanted == wanted || at == ROOT_RECORD { break }
+        at = (pieces[piece].ups.number(at % PIECE_SLOTS) & NUMBER_MASK).to_u64()
     }
-    for p in pieces {
-        all.count += p.count
-        for hit in p.best { all.best.push(hit) }
+    bits & wanted
+}
+
+/// With several words, some may be in the names of the folders above.
+priv fn join_pieces(f: IndexFile, pieces: Vec<HeldPiece>, all: u16, q: Query, next: Atomic<u64>) -> Option<Hits> needs { Win } {
+    let .Some(h) = f.open() else { return .None }
+    defer { let _ = Win.close(h) }
+    let units = Part {}
+    let hits = Hits {}
+    loop {
+        let p = next.fetch_add(1, .Relaxed)
+        if p >= pieces.len() { break }
+        if pieces[p].bits.is_empty() { continue }
+        let count = pieces[p].bits.len()
+        let details = false
+        // Brothers sit close together, so the last folder's answer is often the next one's too.
+        let last = NO_PARENT.to_u64()
+        let last_bits: u16 = 0
+        for i in 0..count {
+            let own = pieces[p].bits[i]
+            let mine = own & all
+            if mine == 0 { continue }
+            let up = pieces[p].ups.number(i)
+            if !q.hidden && up & HIDDEN_BIT != 0 { continue }
+            if mine != all {
+                let folder = (up & NUMBER_MASK).to_u64()
+                if folder != last {
+                    last = folder
+                    last_bits = words_above(folder, pieces, all)
+                }
+                if mine | last_bits != all { continue }
+            }
+            if !details {
+                details = true
+                if !units.column(h, f.shape, 2, pieces[p].from, count) { return .None }
+            }
+            let fit: u8 = if mine == all { 2 } else { 0 }
+            hits.offer(Hit { slot: (pieces[p].from + i).to_u32(), units: units.number(i), fit: if own & STARTS != 0 { fit + 1 } else { fit } }, q.most)
+        }
+    }
+    hits.trim(q.most)
+    .Some(move hits)
+}
+/// Everything whose path holds every word, with at least one in its own name, like `search`.
+/// Nothing when the file can't be read or was replaced.
+pub fn search_index(f: IndexFile, words: Vec<Vec<u8>>, q: Query) -> Option<Hits> needs { Win, std.tasks.Tasks } {
+    let all = Hits {}
+    if words.is_empty() || q.most == 0 { return .Some(move all) }
+    let threads = std.num.clamp(std.tasks.Tasks.width(), 1, MOST_SEARCHERS)
+    let next: Atomic<u64> = Atomic.new(0u64)
+    let found = std.tasks.for_n_bounded(threads, threads) { _ => search_pieces(f, words, q, next) }
+    for p in found { if p.failed { return .None } }
+    if words.len() == 1 {
+        for p in found {
+            all.count += p.hits.count
+            all.best.append_copy(p.hits.best)
+        }
+        all.trim(q.most)
+        return .Some(move all)
+    }
+    let pieces: Vec<HeldPiece> = []
+    for p in mut found {
+        let held = std.mem.take(mut p.held)
+        for piece in move held { pieces.push(move piece) }
+    }
+    pieces.sort_by { x, y => x.from.cmp(y.from) }
+    let wanted = (1u16 << words.len().to_u16()) - 1
+    let turn: Atomic<u64> = Atomic.new(0u64)
+    let joined = std.tasks.for_n_bounded(threads, threads) { _ => join_pieces(f, pieces, wanted, q, turn) }
+    for j in joined {
+        let .Some(hits) = j else { return .None }
+        all.count += hits.count
+        all.best.append_copy(hits.best)
     }
     all.trim(q.most)
-    move all
+    .Some(move all)
 }

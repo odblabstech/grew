@@ -20,18 +20,16 @@ pub fn make_index(file: str) -> bool needs { Win, std.tasks.Tasks, std.sys.Fs } 
     saved && (try std.sys.write_text("$file.txt", text)).is_ok()
 }
 
-/// `--probe FILE [--all] QUERY...`: loads an index and times each query. --all lists every result.
-pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+/// `--probe FILE [--all] QUERY...`: times each query on an index. --all lists every result.
+pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { Win, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
     let before = std.perf.rss_bytes() ?? 0
-    let start = std.perf.now_ns()
-    let read = try std.sys.Fs.read(file)
-    let .Some(b) = (move read).ok() else { return false }
-    let .Some(s) = index_shape(b) else { return false }
-    let loaded = std.perf.now_ns()
+    let .Some(index) = find_index(file) else { return false }
+    let s = index.shape
+    let l = Live { pages: Pages { file: move index }, current: true }
     let out = ""
     if !list_all {
-        out.push("load ${ms(loaded - start)} ms, memory ${mb(before)} -> ${mb(std.perf.rss_bytes() ?? 0)} MB, peak ${mb(std.perf.peak_rss_bytes() ?? 0)} MB\n")
-        out.push("${s.items} items in ${s.slots} slots, ${s.links} of them other names of a file, names ${mb(b.len() - s.names_at)} MB, total ${mb(index_size(b, s, ROOT_RECORD))} MB\n")
+        out.push("memory ${mb(before)} MB\n")
+        out.push("${s.items} items in ${s.slots} slots, ${s.links} of them other names of a file, names ${mb(l.pages.file.size - s.names_at)} MB, total ${mb(l.total())} MB\n")
     }
     for q in queries {
         let words = search_words(q)
@@ -39,20 +37,25 @@ pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { std.task
         let found = Hits {}
         for _ in 0..if list_all { 1u64 } else { REPEATS } {
             let t = std.perf.now_ns()
-            found = search_index(b, s, words, Query { most: if list_all { s.slots } else { 200 } })
+            found = search_index(l.pages.file, words, Query { most: if list_all { s.slots } else { 200 } }) ?? Hits {}
             times.push(std.perf.now_ns() - t)
         }
         if list_all {
-            for h in found.best { out.push("${index_path(b, s, h.slot.to_u64())}\n") }
+            let paths: Map<u32, str> = Map.new()
+            for h in found.best {
+                let it = l.pages.item(h.slot.to_u64())
+                out.push("${join_path(l.path(it.parent, mut paths), it.name)}\n")
+            }
             continue
         }
         let first = times[0]
         times.sort()
         out.push("'$q': ${found.count} found, first ${ms(first)} ms, middle ${ms(times[REPEATS / 2])} ms, slowest ${ms(times[REPEATS - 1])} ms\n")
         for h in found.best.view_of()[0..std.num.min(found.best.len(), 2)] {
-            out.push("    ${mb(index_size(b, s, h.slot.to_u64()))} MB\n")
+            out.push("    ${mb(l.pages.item(h.slot.to_u64()).bytes)} MB\n")
         }
     }
+    l.rest()
     if !list_all { out.push("memory after searching ${mb(std.perf.rss_bytes() ?? 0)} MB, peak ${mb(std.perf.peak_rss_bytes() ?? 0)} MB\n") }
     (try std.sys.Stdio.write_out(out)).is_ok()
 }

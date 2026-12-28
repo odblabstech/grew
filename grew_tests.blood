@@ -446,38 +446,59 @@ priv fn small_index() -> Vec<u8> {
     build_index([move p, move q], 64, 'C')
 }
 
-priv fn found_in(b: [u8], query: str) -> Vec<str> needs { std.tasks.Tasks } {
+/// An index as the window has it, but all in memory.
+priv fn in_memory(b: [u8]) -> Live { Live { pages: Pages.of(b, index_shape(b) ?? IndexShape {}), current: true } }
+
+priv fn path_at(b: [u8], slot: u64) -> str needs { Win } {
+    let l = in_memory(b)
+    let it = l.pages.item(slot)
+    let known: Map<u32, str> = Map.new()
+    join_path(l.path(it.parent, mut known), it.name)
+}
+
+/// Searches an index the way the window does, from a file.
+priv fn search_saved(b: Vec<u8>, query: str, q: Query) -> Hits needs { Win, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let .Some(dir) = (try std.r#test.TempDir.with_prefix("grew")).ok() else { return Hits {} }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let file = "${dir.path()}\\C.idx"
+    let _ = try std.sys.Fs.write(file, b)
+    let .Some(index) = find_index(file) else { return Hits {} }
+    search_index(index, search_words(query), q) ?? Hits {}
+}
+
+priv fn found_in(b: Vec<u8>, query: str) -> Vec<str> needs { Win, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let out: Vec<str> = []
-    if index_shape(b) is .Some(s) {
-        for h in search_index(b, s, search_words(query), Query { most: 50 }).best { out.push(index_path(b, s, h.slot.to_u64())) }
-    }
+    for h in search_saved(b, query, Query { most: 50 }).best { out.push(path_at(b, h.slot.to_u64())) }
     move out
 }
 
 test "an index holds every file, with folder sizes added up" {
-    let b = small_index()
-    let .Some(s) = index_shape(b) else { assert false; return }
-    assert s.items == 11
-    assert s.links == 3
-    // The file with three names counts once, in the folder of its first name.
-    assert index_size(b, s, 5) == 65536
-    assert index_size(b, s, 41) == 61440
-    assert index_size(b, s, 50) == 45056
-    assert index_path(b, s, 53) == "C:\\Videos\\Summer Trip\\big.iso"
-    assert index_path(b, s, 52) == "C:\\lost film"
+    provide { std.sys.Host, Win } {
+        let b = small_index()
+        let .Some(s) = index_shape(b) else { assert false; return }
+        assert s.items == 11
+        assert s.links == 3
+        // The file with three names counts once, in the folder of its first name.
+        let l = in_memory(b)
+        assert l.pages.item(5).bytes == 65536
+        assert l.pages.item(41).bytes == 61440
+        assert l.pages.item(50).bytes == 45056
+        assert path_at(b, 53) == "C:\\Videos\\Summer Trip\\big.iso"
+        assert path_at(b, 52) == "C:\\lost film"
+    }
 }
 
 test "every name of a hard-linked file is found" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
         let b = small_index()
-        let .Some(s) = index_shape(b) else { assert false; return }
         assert found_in(b, ".exe").len() == 3
         assert found_in(b, "second") == ["C:\\Videos\\Summer Trip\\second.exe"]
         assert found_in(b, "third") == ["C:\\third.exe"]
         assert found_in(b, "videos other") == ["C:\\Videos\\other name.iso"]
-        for h in search_index(b, s, search_words(".exe"), Query { most: 9 }).best {
-            assert index_file(b, s, h.slot.to_u64()) == 56
-            assert index_size(b, s, h.slot.to_u64()) == 8192
+        let l = in_memory(b)
+        for h in search_saved(b, ".exe", Query { most: 9 }).best {
+            assert l.pages.item(h.slot.to_u64()).record == 56
+            assert l.pages.item(h.slot.to_u64()).bytes == 8192
         }
     }
 }
@@ -491,7 +512,7 @@ test "a damaged index is refused" {
 }
 
 test "the index is searched like a scan" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
         let b = small_index()
         assert found_in(b, "film") == ["C:\\Videos\\film.mkv", "C:\\Videos\\Summer Trip\\FILM two.mp4", "C:\\lost film"]
         assert found_in(b, "videos film") == ["C:\\Videos\\film.mkv", "C:\\Videos\\Summer Trip\\FILM two.mp4"]
@@ -630,7 +651,7 @@ priv fn hide(mut b: Vec<u8>, at: u64) {
 }
 
 test "the best names come first, then the largest" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
         let p = IndexPart {}
         feed_index(mut p, 5, record(0, true, 5, ".", 0))
         feed_index(mut p, 20, record(0, true, 5, "note", 0))
@@ -642,14 +663,13 @@ test "the best names come first, then the largest" {
         assert found_in(b, "note 2") == ["C:\\note 2.txt", "C:\\2nd note.txt", "C:\\note\\video 2.mkv"]
         assert found_in(b, "note") == ["C:\\note", "C:\\note 2.txt", "C:\\my notes.zip", "C:\\2nd note.txt"]
         // Keeping only a few must not lose the best.
-        let .Some(s) = index_shape(b) else { assert false; return }
-        let one = search_index(b, s, search_words("note 2"), Query { most: 1 })
+        let one = search_saved(b, "note 2", Query { most: 1 })
         assert one.best[0].slot == 22 && one.count == 3
     }
 }
 
 test "search leaves out what is hidden, and all inside it" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
         let p = IndexPart {}
         let root = record(0, true, 5, ".", 0)
         // Windows marks the drive's top as hidden; that must not hide everything.
@@ -662,13 +682,13 @@ test "search leaves out what is hidden, and all inside it" {
         feed_index(mut p, 22, record(0, false, 21, "inner note.txt", 4096))
         feed_index(mut p, 23, record(0, false, 5, "note.txt", 4096))
         let b = build_index([move p], 64, 'C')
-        let .Some(s) = index_shape(b) else { assert false; return }
-        let words = search_words("note")
-        assert search_index(b, s, words, Query { most: 9, hidden: false }).count == 1
-        assert search_index(b, s, words, Query { most: 9, hidden: true }).count == 2
-        assert index_path(b, s, 22) == "C:\\AppData\\Local\\inner note.txt"
-        assert index_is_folder(b, s, 21) && !index_is_folder(b, s, 22)
-        assert !index_is_hidden(b, s, 5)
+        assert search_saved(b, "note", Query { most: 9, hidden: false }).count == 1
+        assert search_saved(b, "note", Query { most: 9, hidden: true }).count == 2
+        assert search_saved(b, "local note", Query { most: 9, hidden: false }).count == 0
+        assert search_saved(b, "local note", Query { most: 9, hidden: true }).count == 1
+        assert path_at(b, 22) == "C:\\AppData\\Local\\inner note.txt"
+        let l = in_memory(b)
+        assert l.pages.item(21).folder && !l.pages.item(22).folder
     }
 }
 
@@ -676,7 +696,7 @@ test "search leaves out what is hidden, and all inside it" {
 priv fn small_live() -> Live {
     let b = small_index()
     let shape = index_shape(b) ?? IndexShape {}
-    Live { pages: Pages.of(b, shape) }
+    Live { pages: Pages.of(b, shape), current: true }
 }
 
 priv fn seen(name: str, folder: bool, units: u32) -> Looked {
@@ -823,4 +843,19 @@ test "an index remembers its place in the log" {
     let .Some(s) = index_shape(b) else { assert false; return }
     assert s.mark.id == 0x01DC_0000_0000_0007 && s.mark.usn == 5_000_000_000
     assert index_head(b.view_of()[0..40], b.len()) == .Some(s)
+}
+
+test "typing on only looks through the earlier results" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let b = small_index()
+        let before = Narrow { words: search_words("film"), hidden: false, hits: search_saved(b, "film", Query { most: 9, hidden: false }).best }
+        let l = in_memory(b)
+        for query in ["film", "films", "film.", "film two", "film videos", "film trip mp4", "film c:", "film absent"] {
+            assert before.covers(search_words(query), false)
+            assert l.narrow(before, search_words(query)).best == search_saved(b, query, Query { most: 9, hidden: false }).best
+        }
+        assert !before.covers(search_words("fil"), false)
+        assert !before.covers(search_words("two film"), false)
+        assert !before.covers(search_words("film"), true)
+    }
 }
