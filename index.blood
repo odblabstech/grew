@@ -1,15 +1,16 @@
 /// Every file and folder of a drive, small on disk and quick to search.
 ///
-/// A header is followed by
-/// four columns of 32-bit numbers with one slot per record of the file table, then all names, each
-/// ended by a zero byte and in slot order. An empty slot's name starts where the next one does.
+/// A header is followed by four columns of 32-bit numbers with one slot per record of the file table:
+/// parent, name, size and time of change. Most names are used many times, so each different one is
+/// stored once and has a number: a list says where each starts, and the names themselves come last,
+/// each ended by a zero byte. Name 0 is empty, for slots without a file.
 ///
 /// A hard-linked file has several names. The first has the file's own slot; the others get slots
 /// after the last record, and a list between the columns and the names says whose they are. They
 /// show the file's size, but folders count it once.
 namespace grew
 
-priv const INDEX_MAGIC: u32 = 0x3258_5247
+priv const INDEX_MAGIC: u32 = 0x3358_5247
 pub const INDEX_HEAD: u64 = 40
 priv const COLUMNS: u64 = 4
 /// Marks a folder in the parent column; Windows' record numbers here stay far below it.
@@ -84,6 +85,9 @@ pub fn unix_seconds(filetime: u64) -> u32 {
 @derive(Copy, Eq)
 pub struct IndexShape {
     slots: u64 = 0
+    /// How many different names there are, and where the list of their starts and they themselves are.
+    different: u64 = 0
+    starts_at: u64 = 0
     names_at: u64 = 0
     items: u64 = 0
     links: u64 = 0
@@ -100,10 +104,12 @@ pub fn index_head(b: [u8], size: u64) -> Option<IndexShape> {
     let slots = std.bytes.load_u32_le(b, 4).to_u64()
     let names = std.bytes.load_u32_le(b, 8).to_u64()
     let links = std.bytes.load_u32_le(b, 16).to_u64()
-    let names_at = INDEX_HEAD + (slots * COLUMNS + links) * 4
-    if slots <= ROOT_RECORD + links || size != names_at + names { return .None }
+    let different = std.bytes.load_u32_le(b, 20).to_u64()
+    let starts_at = INDEX_HEAD + (slots * COLUMNS + links) * 4
+    let names_at = starts_at + different * 4
+    if different == 0 || slots <= ROOT_RECORD + links || size != names_at + names { return .None }
     .Some(IndexShape {
-        slots, names_at, links
+        slots, different, starts_at, names_at, links
         items: std.bytes.load_u32_le(b, 12).to_u64()
         mark: JournalMark { id: std.bytes.load_u64_le(b, 24), usn: std.bytes.load_u64_le(b, 32) }
     })
@@ -114,6 +120,53 @@ pub fn set_mark(mut b: Vec<u8>, mark: JournalMark) {
     if b.len() < INDEX_HEAD { return }
     b.put_u64_le(24, mark.id)
     b.put_u64_le(32, mark.usn)
+}
+
+/// Gives every different name a number.
+priv struct Names {
+    /// Numbers of names, at a place worked out from the name; 0 is free.
+    table: Vec<u32>
+    starts: Vec<u32>
+    bytes: Vec<u8>
+}
+
+/// Room for `count` names. The empty one has number 0.
+priv fn Names.with_room(count: u64) -> Names {
+    let size: u64 = 1024
+    while size * 3 < count * 4 { size *= 2 }
+    Names { table: Vec.filled<u32>(size, 0), starts: [0], bytes: [0] }
+}
+
+/// The number of a name.
+pub fn Names.add(mut n: Names, name: [u8]) -> u32 {
+    let mix: u64 = name.len()
+    let i: u64 = 0
+    while i + 8 <= name.len() {
+        mix = std.u64.wrapping_mul(mix ^ std.bytes.load_u64_le(name, i), 0x9E37_79B9_7F4A_7C15)
+        mix ^= mix >> 32
+        i += 8
+    }
+    while i < name.len() {
+        mix = std.u64.wrapping_mul(mix ^ name[i].to_u64(), 0x9E37_79B9_7F4A_7C15)
+        mix ^= mix >> 32
+        i += 1
+    }
+    let mask = n.table.len() - 1
+    let at = mix & mask
+    loop {
+        let id = n.table[at].to_u64()
+        if id == 0 { break }
+        let from = n.starts[id].to_u64()
+        let end = if id + 1 < n.starts.len() { n.starts[id + 1].to_u64() } else { n.bytes.len() }
+        if end - from == name.len() + 1 && std.bytes.eq(n.bytes.view_of()[from..end - 1], name) { return id.to_u32() }
+        at = (at + 1) & mask
+    }
+    let id = n.starts.len().to_u32()
+    n.table[at] = id
+    n.starts.push(n.bytes.len().to_u32())
+    for c in name { n.bytes.push(c) }
+    n.bytes.push(0)
+    id
 }
 
 /// Joins the threads' parts into the finished bytes. Empty when the drive's top folder is missing.
@@ -155,26 +208,37 @@ pub fn build_index(move parts: Vec<IndexPart>, records: u64, letter: u16) -> Vec
     let slots = records + links.len()
     if records <= ROOT_RECORD || row_of[ROOT_RECORD] == NO_PARENT { return [] }
     // Records without any name are Windows' own bookkeeping.
-    let names: u64 = 3
-    let items: u64 = 0
-    for r in rows {
-        if r.name_len > 0 && r.slot.to_u64() != ROOT_RECORD { names += r.name_len.to_u64() + 1 }
-        if r.name_len > 0 { items += 1 }
+    let items = links.len()
+    for r in rows { if r.name_len > 0 { items += 1 } }
+    let names = Names.with_room(items)
+    let name_of = Vec.filled<u32>(slots, 0)
+    for slot in 0..slots {
+        let i = if slot < records { row_of[slot] } else { 0 }
+        if i == NO_PARENT { continue }
+        let r = if slot < records { rows[i.to_u64()] } else { links[slot - records] }
+        if r.name_len == 0 { continue }
+        let from = r.name_at.to_u64()
+        name_of[slot] = if slot == ROOT_RECORD {
+            names.add([letter.to_u8(), ':'])
+        } else {
+            names.add(parts[r.part.to_u64()].names.view_of()[from..from + r.name_len.to_u64()])
+        }
     }
-    for l in links { names += l.name_len.to_u64() + 1 }
-    items += links.len()
-    let names_at = INDEX_HEAD + (slots * COLUMNS + links.len()) * 4
-    let out = Vec.filled<u8>(names_at + names, 0)
+    let starts_at = INDEX_HEAD + (slots * COLUMNS + links.len()) * 4
+    let names_at = starts_at + names.starts.len() * 4
+    let out = Vec.filled<u8>(names_at + names.bytes.len(), 0)
+    for i in 0..names.starts.len() { out.put_u32_le(starts_at + i * 4, names.starts[i]) }
+    for i in 0..names.bytes.len() { out[names_at + i] = names.bytes[i] }
+    for slot in 0..slots { out.put_u32_le(INDEX_HEAD + (slots + slot) * 4, name_of[slot]) }
     out.put_u32_le(0, INDEX_MAGIC)
     out.put_u32_le(4, slots.to_u32())
-    out.put_u32_le(8, names.to_u32())
+    out.put_u32_le(8, names.bytes.len().to_u32())
+    out.put_u32_le(20, names.starts.len().to_u32())
     out.put_u32_le(12, items.to_u32())
     out.put_u32_le(16, links.len().to_u32())
-    let at: u64 = 0
     let total = Vec.filled<u64>(records, 0)
     for slot in 0..records {
         let cell_at = INDEX_HEAD + slot * 4
-        out.put_u32_le(cell_at + slots * 4, at.to_u32())
         let i = row_of[slot]
         if i == NO_PARENT || rows[i.to_u64()].name_len == 0 {
             out.put_u32_le(cell_at, NO_PARENT)
@@ -185,17 +249,7 @@ pub fn build_index(move parts: Vec<IndexPart>, records: u64, letter: u16) -> Vec
         out.put_u32_le(cell_at, up | (if r.folder { FOLDER_BIT } else { 0 }))
         out.put_u32_le(cell_at + slots * 12, r.changed)
         total[slot] += r.disk
-        if slot == ROOT_RECORD {
-            out[names_at + at] = letter.to_u8()
-            out[names_at + at + 1] = ':'
-            at += 3
-            continue
-        }
-        let from = r.name_at.to_u64()
-        let len = r.name_len.to_u64()
-        let name = parts[r.part.to_u64()].names.view_of()[from..from + len]
-        for k in 0..len { out[names_at + at + k] = name[k] }
-        at += len + 1
+        if slot == ROOT_RECORD { continue }
         // Every folder above holds this file too. The limit guards against a loop.
         if r.disk > 0 {
             let p = up.to_u64()
@@ -222,14 +276,8 @@ pub fn build_index(move parts: Vec<IndexPart>, records: u64, letter: u16) -> Vec
         let up = parent_of(l, rows, row_of)
         let hidden = file.hidden || shade_of(up.to_u64(), rows, row_of, mut shade) == 2
         out.put_u32_le(cell_at, up | (if hidden { HIDDEN_BIT } else { 0 }))
-        out.put_u32_le(cell_at + slots * 4, at.to_u32())
         out.put_u32_le(cell_at + slots * 12, file.changed)
         out.put_u32_le(INDEX_HEAD + (slots * COLUMNS + i) * 4, l.slot)
-        let from = l.name_at.to_u64()
-        let len = l.name_len.to_u64()
-        let name = parts[l.part.to_u64()].names.view_of()[from..from + len]
-        for k in 0..len { out[names_at + at + k] = name[k] }
-        at += len + 1
     }
     for slot in 0..slots {
         let whose = if slot < records { slot } else { links[slot - records].slot.to_u64() }
@@ -431,14 +479,20 @@ priv fn Part.column(mut p: Part, handle: u64, s: IndexShape, column: u64, from: 
 @inline
 priv fn Part.number(p: Part, i: u64) -> u32 { std.bytes.load_u32_le(p.bytes, i * 4) }
 
-/// What one thread found.
+/// Which words the names of a piece hold, one number per name.
+priv struct NamePiece { piece: u64, bits: Vec<u16> }
+
+/// What one thread found among the names. Pieces without a match are left out.
+priv struct NamePart { held: Vec<NamePiece> = [], failed: bool = false }
+
+/// What one thread found among the files.
 priv struct SearchPart {
     hits: Hits = Hits {}
     /// With several words, every piece.
     held: Vec<HeldPiece> = []
     failed: bool = false
 }
-/// Which words the names of a piece hold, one number per name or none at all, and their folders.
+/// Which words the names of a piece of slots hold, or nothing at all, and their folders.
 priv struct HeldPiece { from: u64, bits: Vec<u16>, ups: Part }
 
 /// The highest bit marks a name that starts with the first word.
@@ -460,28 +514,25 @@ priv fn name_at(starts: Part, low: u64, count: u64, at: u64) -> u64 {
     low
 }
 
-/// Searches one piece after another until none is left.
-priv fn search_pieces(f: IndexFile, words: Vec<Vec<u8>>, q: Query, next: Atomic<u64>) -> SearchPart needs { Win } {
-    let out = SearchPart {}
+/// Looks for the words in one piece of the different names after another until none is left.
+priv fn look_in_names(f: IndexFile, words: Vec<Vec<u8>>, next: Atomic<u64>) -> NamePart needs { Win } {
+    let out = NamePart {}
     let .Some(h) = f.open() else {
         out.failed = true
         return move out
     }
     defer { let _ = Win.close(h) }
     let s = f.shape
-    let single = words.len() == 1
     let starts = Part {}
     let names = Part {}
-    let ups = Part {}
-    let units = Part {}
     loop {
-        let from = next.fetch_add(1, .Relaxed) * PIECE_SLOTS
-        if from >= s.slots { break }
-        let count = std.num.min(PIECE_SLOTS, s.slots - from)
+        let piece = next.fetch_add(1, .Relaxed)
+        let from = piece * PIECE_SLOTS
+        if from >= s.different { break }
+        let count = std.num.min(PIECE_SLOTS, s.different - from)
         // One more start than names, to know where the last one ends.
-        let last = from + count == s.slots
-        let ok = starts.column(h, s, 1, from, if last { count } else { count + 1 })
-        if !ok {
+        let last = from + count == s.different
+        if !starts.read(h, s.starts_at + from * 4, (if last { count } else { count + 1 }) * 4) {
             out.failed = true
             break
         }
@@ -493,8 +544,6 @@ priv fn search_pieces(f: IndexFile, words: Vec<Vec<u8>>, q: Query, next: Atomic<
         }
         let text = names.bytes.view_of()[0..names.len]
         let bits: Vec<u16> = []
-        // Read only for pieces with a match, which for most words are few.
-        let details = false
         for w in 0..words.len() {
             let first = first_byte(words[w])
             let i: u64 = 0
@@ -504,22 +553,60 @@ priv fn search_pieces(f: IndexFile, words: Vec<Vec<u8>>, q: Query, next: Atomic<
                 if at >= text.len() { break }
                 i = name_at(starts, i, count, base + at)
                 let at_start = w == 0 && starts.number(i).to_u64() == base + at
-                if single {
-                    if !details {
-                        details = true
-                        if !units.column(h, s, 2, from, count) || (!q.hidden && !ups.column(h, s, 0, from, count)) {
-                            out.failed = true
-                            return move out
-                        }
-                    }
-                    if q.hidden || ups.number(i) & HIDDEN_BIT == 0 {
-                        out.hits.offer(Hit { slot: (from + i).to_u32(), units: units.number(i), fit: if at_start { 3 } else { 2 } }, q.most)
-                    }
-                } else {
-                    if bits.is_empty() { bits = Vec.filled<u16>(count, 0) }
-                    bits[i] |= (1u16 << w.to_u16()) | (if at_start { STARTS } else { 0 })
-                }
+                if bits.is_empty() { bits = Vec.filled<u16>(count, 0) }
+                bits[i] |= (1u16 << w.to_u16()) | (if at_start { STARTS } else { 0 })
                 at = if i + 1 < count { starts.number(i + 1).to_u64() - base } else { text.len() }
+            }
+        }
+        if !bits.is_empty() { out.held.push(NamePiece { piece, bits: move bits }) }
+    }
+    move out
+}
+
+/// Finds the files with the names that hold a word, one piece of slots after another. With a single
+/// word that is all; with several, `join_pieces` still has to look at the folders above.
+priv fn search_slots(f: IndexFile, names: Vec<Vec<u16>>, single: bool, q: Query, next: Atomic<u64>) -> SearchPart needs { Win } {
+    let out = SearchPart {}
+    let .Some(h) = f.open() else {
+        out.failed = true
+        return move out
+    }
+    defer { let _ = Win.close(h) }
+    let s = f.shape
+    let used = Part {}
+    let ups = Part {}
+    let units = Part {}
+    loop {
+        let from = next.fetch_add(1, .Relaxed) * PIECE_SLOTS
+        if from >= s.slots { break }
+        let count = std.num.min(PIECE_SLOTS, s.slots - from)
+        if !used.column(h, s, 1, from, count) {
+            out.failed = true
+            break
+        }
+        let bits: Vec<u16> = []
+        // Read only for pieces with a match, which for most words are few.
+        let details = false
+        for i in 0..count {
+            let name = used.number(i).to_u64()
+            let piece = name / PIECE_SLOTS
+            if piece >= names.len() || names[piece].is_empty() { continue }
+            let own = names[piece][name % PIECE_SLOTS]
+            if own == 0 { continue }
+            if !single {
+                if bits.is_empty() { bits = Vec.filled<u16>(count, 0) }
+                bits[i] = own
+                continue
+            }
+            if !details {
+                details = true
+                if !units.column(h, s, 2, from, count) || (!q.hidden && !ups.column(h, s, 0, from, count)) {
+                    out.failed = true
+                    return move out
+                }
+            }
+            if q.hidden || ups.number(i) & HIDDEN_BIT == 0 {
+                out.hits.offer(Hit { slot: (from + i).to_u32(), units: units.number(i), fit: if own & STARTS != 0 { 3 } else { 2 } }, q.most)
             }
         }
         if !single {
@@ -534,7 +621,6 @@ priv fn search_pieces(f: IndexFile, words: Vec<Vec<u8>>, q: Query, next: Atomic<
     out.hits.trim(q.most)
     move out
 }
-
 /// Which of the words a folder and those above it hold, as far as `wanted` asks.
 priv fn words_above(folder: u64, pieces: Vec<HeldPiece>, wanted: u16) -> u16 {
     let at = folder
@@ -596,10 +682,25 @@ pub fn search_index(f: IndexFile, words: Vec<Vec<u8>>, q: Query) -> Option<Hits>
     let all = Hits {}
     if words.is_empty() || q.most == 0 { return .Some(move all) }
     let threads = std.num.clamp(std.tasks.Tasks.width(), 1, MOST_SEARCHERS)
+    let next_name: Atomic<u64> = Atomic.new(0u64)
+    let looked = std.tasks.for_n_bounded(threads, threads) { _ => look_in_names(f, words, next_name) }
+    let names: Vec<Vec<u16>> = []
+    for _ in 0..(f.shape.different + PIECE_SLOTS - 1) / PIECE_SLOTS { names.push([]) }
+    let any = false
+    for p in mut looked {
+        if p.failed { return .None }
+        let held = std.mem.take(mut p.held)
+        for piece in move held {
+            any = true
+            names[piece.piece] = piece.bits.clone()
+        }
+    }
+    if !any { return .Some(move all) }
     let next: Atomic<u64> = Atomic.new(0u64)
-    let found = std.tasks.for_n_bounded(threads, threads) { _ => search_pieces(f, words, q, next) }
+    let single = words.len() == 1
+    let found = std.tasks.for_n_bounded(threads, threads) { _ => search_slots(f, names, single, q, next) }
     for p in found { if p.failed { return .None } }
-    if words.len() == 1 {
+    if single {
         for p in found {
             all.count += p.hits.count
             all.best.append_copy(p.hits.best)

@@ -80,8 +80,10 @@ priv fn Pages.cell(mut p: Pages, column: u64, slot: u64) -> u32 needs { Win } {
 
 priv fn Pages.name(mut p: Pages, slot: u64) -> Vec<u8> needs { Win } {
     let names = p.file.size - p.file.shape.names_at
-    let from = p.cell(1, slot).to_u64()
-    let to = if slot + 1 == p.file.shape.slots { names } else { p.cell(1, slot + 1).to_u64() }
+    let name = p.cell(1, slot).to_u64()
+    if name >= p.file.shape.different { return [] }
+    let from = p.number(p.file.shape.starts_at + name * 4).to_u64()
+    let to = if name + 1 == p.file.shape.different { names } else { p.number(p.file.shape.starts_at + name * 4 + 4).to_u64() }
     let out: Vec<u8> = []
     if to <= from || to > names { return move out }
     // The last byte of a name is its zero.

@@ -7,7 +7,7 @@ namespace grew
 
 /// Raise this when the scanner or the format of its result changes: the installed copy is then
 /// replaced, which asks for permission again.
-pub const SCANNER_VERSION: str = "3"
+pub const SCANNER_VERSION: str = "4"
 
 priv const HOME: str = "C:\\Program Files\\Grew"
 priv const TASK: str = "Grew scan"

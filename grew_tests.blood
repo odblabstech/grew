@@ -859,3 +859,22 @@ test "typing on only looks through the earlier results" {
         assert !before.covers(search_words("film"), true)
     }
 }
+
+test "a name used many times is stored once" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let p = IndexPart {}
+        feed_index(mut p, 5, record(0, true, 5, ".", 0))
+        // Names of all lengths, and enough of them to fill several pieces.
+        for i in 0..20_000 { feed_index(mut p, 100 + i, record(0, false, 5, "file number ${i % 10_000}.txt", 4096)) }
+        feed_index(mut p, 50, record(0, false, 5, "File number 1.txt", 4096))
+        let b = build_index([move p], 30_000, 'C')
+        let .Some(s) = index_shape(b) else { assert false; return }
+        // The empty name, the drive's top, and one with a capital that is a name of its own.
+        assert s.different == 10_003
+        assert path_at(b, 100) == "C:\\file number 0.txt" && path_at(b, 10_100) == "C:\\file number 0.txt"
+        assert path_at(b, 20_099) == "C:\\file number 9999.txt"
+        assert search_saved(b, "number", Query { most: 9 }).count == 20_001
+        assert search_saved(b, "number 9999", Query { most: 9 }).count == 2
+        assert found_in(b, "file number 1.txt").len() == 50
+    }
+}

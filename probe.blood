@@ -29,7 +29,7 @@ pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { Win, std
     let out = ""
     if !list_all {
         out.push("memory ${mb(before)} MB\n")
-        out.push("${s.items} items in ${s.slots} slots, ${s.links} of them other names of a file, names ${mb(l.pages.file.size - s.names_at)} MB, total ${mb(l.total())} MB\n")
+        out.push("${s.items} items in ${s.slots} slots, ${s.links} of them other names of a file, ${s.different} different names of ${mb(l.pages.file.size - s.names_at)} MB, total ${mb(l.total())} MB\n")
     }
     for q in queries {
         let words = search_words(q)

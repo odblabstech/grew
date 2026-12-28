@@ -7,15 +7,19 @@ pub fn size(bytes: u64) -> str {
 
 /// Scans a drive by its file table when allowed, or any folder by walking it.
 /// With `index_file`, a table scan also saves the full index there.
-priv fn scan(path: str, walk_only: bool, threads: u64, index_file: str) -> (Tree, bool) needs { Win, std.tasks.Tasks, std.sys.Fs } {
+priv fn scan(path: str, walk_only: bool, threads: u64, index_file: str) -> (Tree, bool) needs { Win, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     let whole_drive = path.len() <= 3 && path.len() >= 2 && path.byte(1) == ':'
     if whole_drive && !walk_only {
         if index_file.len() > 0 {
             if read_for_both(path.byte(0).to_u16()) is .Some((tree, parts, records, mark)) {
                 let index = build_index(move parts, records, path.byte(0).to_u16())
                 set_mark(mut index, mark)
-                // Without it, search only knows large files, but the scan is still good.
-                let _ = try std.sys.Fs.write_atomic(index_file, index)
+                // Windows refuses while a search reads the old one, which takes a moment. Without a new
+                // one the window goes on with the old, so the scan is still good.
+                for _ in 0..40 {
+                    if (try std.sys.Fs.write_atomic(index_file, index)).is_ok() { break }
+                    std.time.sleep(std.time.millis(50))
+                }
                 return (move tree, true)
             }
         } else if read_table(path.byte(0).to_u16()) is .Some(tree) { return (move tree, true) }
