@@ -20,24 +20,29 @@ priv const ROUND_NS: u64 = 12_000_000
 priv const MOST_CHANGES_FOLLOWED: u64 = 100_000
 /// The oldest a scan may get, in seconds. A new one a day also gives "What grew" its history.
 priv const OLDEST_SCAN: u64 = 86_400
+/// The oldest a scan may be when "What grew" is opened, in seconds.
+priv const STALE_SCAN: u64 = 600
 /// The least time between scans that nobody asked for.
 priv const AUTO_SCAN_NS: u64 = 600_000_000_000
 
 @derive(Copy, Eq)
-pub enum Tab { Browse, Growth, Files }
+pub enum Tab { Browse, Growth, Files, Settings }
 
 @derive(Copy, Eq)
 pub enum Phase { Idle, Asking, SettingUp, Scanning }
 
 @derive(Eq)
 pub enum Msg {
-    /// Opens a folder by its path, or by its row in the scan.
-    Go(str), Open(u32), Back, Ahead, Up, Reload
+    /// Opens a folder.
+    Go(str), Back, Ahead, Up, Reload
     /// A click on a line of the list; two open it.
     Pick(u32), OpenPicked, Reveal(u32), Step(i32), Edge(bool)
     Wheel(f32, f32), Thumb(f32, f32), Drop, Fit(f32)
     SortBy(Sort), Hidden, Show(Tab), Search(str), Clear, Focus
     Scan(bool), Ask, Tick, Forget, Recheck
+    Range(Period), Bar(u64), WholeRange, Small
+    /// Opens a folder, or the nearest one above it that still exists.
+    Visit(str), Daily, SavedScans
 }
 
 @derive(Copy)
@@ -100,10 +105,25 @@ pub struct State {
     total: u64 = 0
     /// Folders the user can and can't reach.
     known: Map<str, bool> = Map.new()
-    /// Worked out when its tab is first opened.
-    growth: Option<Growth> = .None
-    growth_since: str = ""
+    /// What grew, worked out when its tab is first opened.
     compared: bool = false
+    period: Period = .Week
+    today: u64 = 0
+    slots: Vec<Slot> = []
+    /// The chosen bar, or none for the whole chart.
+    bar: Option<u64> = .None
+    net: i64 = 0
+    lines: Vec<Line> = []
+    /// Small changes are listed too.
+    small_too: bool = false
+    /// Windows has the daily scan planned.
+    daily: bool = false
+    /// The switch was moved and Windows hasn't caught up yet.
+    switching: bool = false
+    /// The saved scans, for people.
+    history: str = ""
+    /// Bytes free on the drive, or 0.
+    free: u64 = 0
     phase: Phase = .Idle
     /// Scans can run without asking Windows.
     ready: bool = false
@@ -111,6 +131,8 @@ pub struct State {
     /// The file the scanner will replace, and when it was last written.
     result: str = ""
     result_stamp: i64 = 0
+    /// When the installed scanner's result that was last taken in was written.
+    seen_result: i64 = 0
     /// When the current phase began.
     scan_start: u64 = 0
     seconds: u64 = 0
@@ -172,7 +194,10 @@ priv fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.
         s.add_large()
     } else {
         s.things = []
-        if !s.compared { s.find_growth() }
+        if s.tab == .Settings {
+            s.count_history()
+            if !s.switching { s.daily = daily_on() }
+        } else if !s.compared { s.find_growth() }
     }
     s.largest = 1
     for t in s.things { s.largest = std.num.max(s.largest, t.size) }
@@ -318,6 +343,8 @@ priv fn local_time(taken: u64) -> str needs { std.sys.Clock } {
     time_text(taken.to_i64() + shift)
 }
 
+priv fn State.fresh_file(s: State) -> str { "${s.dir}\\${DRIVE[0..1]}.new" }
+
 /// Shows a scan, staying in the folder that is open.
 priv fn State.show(mut s: State, move shot: Snapshot) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     s.when = local_time(shot.taken)
@@ -328,75 +355,88 @@ priv fn State.show(mut s: State, move shot: Snapshot) needs { Win, std.sys.Fs, s
     s.live.current = false
     s.busy = true
     s.known = Map.new()
-    s.growth = .None
     s.compared = false
     s.refresh_kept()
 }
 
-/// Days, counted from 1970, with a saved scan of the drive.
-priv fn State.saved_days(s: State) -> Vec<u64> needs { std.sys.Fs } {
-    let days: Vec<u64> = []
-    let entries = std.sys.Fs.list(s.dir) ?? []
-    for e in entries {
-        if e.name.len() > 7 && e.name.starts_with("${DRIVE[0..1]}-") && e.name.ends_with(".grew") {
-            let day = std.num.parse_u64(e.name[2..e.name.len() - 5]) ?? 0
-            // Only names this program writes itself.
-            if day > 0 && s.day_file(day).ends_with("\\${e.name}") { days.push(day) }
-        }
-    }
-    move days
-}
-
-priv fn State.day_file(s: State, day: u64) -> str { "${s.dir}\\${DRIVE[0..1]}-$day.grew" }
-
-priv fn State.fresh_file(s: State) -> str { "${s.dir}\\${DRIVE[0..1]}.new" }
-
-priv fn read_snapshot(path: str) -> Option<Snapshot> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read(path) ?? []
-    Snapshot.decode(bytes)
-}
-
+/// Opens with the newest scan there is. The daily one may have run while the window was closed.
 pub fn State.load_last(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let newest: u64 = 0
-    for d in s.saved_days() { newest = std.num.max(newest, d) }
-    if newest > 0 {
-        if read_snapshot(s.day_file(newest)) is .Some(shot) {
-            s.show(move shot)
-            return
-        }
+    s.seen_result = stamp(TASK_RESULT)
+    let mine = read_past(last_file(s.dir), 0)
+    if read_past(TASK_RESULT, 0) is .Some(found) {
+        let newer = if mine is .Some(m) { found.taken > m.taken } else { true }
+        if newer && s.take_result(TASK_RESULT) { return }
     }
-    s.refresh()
+    let days = saved_days(s.dir)
+    let shot = read_snapshot(last_file(s.dir))
+    if shot.is_none() && !days.is_empty() { shot = read_snapshot(day_file(s.dir, days[days.len() - 1])) }
+    if move shot is .Some(found) { s.show(move found) } else { s.refresh() }
 }
 
-/// Compares the shown scan with an older one made the same way.
+/// Saves and shows a finished scan. False when it can't be read.
+priv fn State.take_result(mut s: State, path: str) -> bool needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    let .Some(shot) = Snapshot.decode(bytes) else { return false }
+    if !keep_scan(s.dir, bytes) { s.problem = "This scan couldn't be saved for next time." }
+    s.show(move shot)
+    true
+}
+
+/// Works out the bars, and what changed in the chosen one or in all of them.
 priv fn State.find_growth(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } {
     s.compared = true
-    let days = s.saved_days()
-    let found: Option<Growth> = .None
-    if s.shot is .Some(shot) {
-        for day in compare_order(days, shot.taken / 86_400) {
-            if read_snapshot(s.day_file(day)) is .Some(old) {
-                if old.by_table == shot.by_table {
-                    let g = compare(old, shot)
-                    let kept: Vec<Change> = []
-                    let changes = std.mem.take(mut g.changes)
-                    for c in move changes {
-                        if can_reach(shot.path(c.folder.to_u64()), mut s.known) { kept.push(move c) }
-                    }
-                    g.changes = move kept
-                    found = .Some(move g)
-                    break
-                }
-            }
+    s.today = day_of(now_seconds())
+    s.slots = []
+    s.lines = []
+    s.net = 0
+    let .Some(shot) = std.mem.take(mut s.shot) else { return }
+    s.slots = make_slots(s.period, read_pasts(s.dir, shot.by_table), shot.rows[0].total, s.today)
+    let first: u64 = 0
+    let until: u64 = 0
+    if s.bar is .Some(i) {
+        first = s.slots[i].first
+        until = s.slots[i].until
+    } else {
+        for slot in s.slots {
+            if first == 0 { first = slot.first }
         }
     }
-    if found is .Some(g) { s.growth_since = local_time(g.since) }
-    s.growth = move found
+    if first != 0 {
+        if read_snapshot(day_file(s.dir, first)) is .Some(old) {
+            let later: Option<Snapshot> = if until == 0 { .None } else { read_snapshot(day_file(s.dir, until)) }
+            let g = if later is .Some(new) { compare(old, new) } else { compare(old, shot) }
+            s.net = g.net
+            let known: Map<str, bool> = Map.new()
+            let seen: Vec<Change> = []
+            for c in move g.changes {
+                // What is gone counts as the folder it was in.
+                if can_reach(nearest(c.path), mut known) { seen.push(move c) }
+            }
+            s.lines = lines_of(seen)
+        }
+    }
+    s.shot = .Some(move shot)
 }
 
-/// When a file was last written, or 0 if it isn't there.
-priv fn stamp(path: str) -> i64 needs { std.sys.Fs } {
-    if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.modified.ns } else { 0 }
+/// The path, or the nearest folder above it that still exists.
+priv fn nearest(path: str) -> str needs { Win } {
+    let at = path.clone()
+    while !folder_of(at).is_empty() && !is_there(at) { at = folder_of(at) }
+    move at
+}
+
+/// Counts the saved scans, for the settings.
+priv fn State.count_history(mut s: State) needs { std.sys.Fs } {
+    let days = saved_days(s.dir)
+    let bytes: u64 = 0
+    for d in days { if (try std.sys.Fs.stat(day_file(s.dir, d))).ok() is .Some(st) { bytes += st.len } }
+    s.history = if days.is_empty() {
+        "None yet."
+    } else if days.len() == 1 {
+        "1 scan, from ${short_date(days[0])}, ${file_size(bytes)}."
+    } else {
+        "${days.len()} scans since ${short_date(days[0])}, ${file_size(bytes)}."
+    }
 }
 
 priv fn State.fail(mut s: State, problem: str) {
@@ -444,17 +484,10 @@ priv fn State.check_scan(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, s
         }
         return
     }
-    let bytes = std.sys.Fs.read(s.result) ?? []
-    if Snapshot.decode(bytes) is .Some(shot) {
-        s.phase = .Idle
-        // One scan is kept per day, to compare later.
-        let today = shot.taken / 86_400
-        let _ = try std.sys.Fs.make_dir_all(s.dir)
-        let kept = try std.sys.Fs.write_atomic(s.day_file(today), bytes)
-        if kept.is_err() { s.problem = "This scan couldn't be saved for next time." }
+    s.phase = .Idle
+    s.seen_result = stamp(TASK_RESULT)
+    if s.take_result(s.result.clone()) {
         let _ = try std.sys.Fs.remove(s.fresh_file())
-        for day in surplus(s.saved_days(), today) { let _ = try std.sys.Fs.remove(s.day_file(day)) }
-        s.show(move shot)
     } else {
         s.fail("The scan's result couldn't be read.")
     }
@@ -464,6 +497,7 @@ priv fn State.check_setup(mut s: State) needs { Win, std.sys.Fs } {
     if scanner_ready() {
         s.ready = true
         s.start_scan()
+        if !daily_on() && !daily_refused(s.dir) { s.daily = set_daily(s.dir, s.user, true) }
     } else if std.perf.now_ns() - s.scan_start > SETUP_GIVE_UP_NS {
         s.refused = true
         s.fail("The permission couldn't be set up. You can scan without it, which takes a few times longer.")
@@ -532,6 +566,15 @@ priv fn State.rest(mut s: State) {
 /// Looks for changes on the drive, and takes them in.
 priv fn State.follow(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if s.phase != .Idle { return }
+    let free = free_bytes()
+    if size(free) != size(s.free) { s.news = true }
+    s.free = free
+    // The daily scan ran while the window was open.
+    let result = stamp(TASK_RESULT)
+    if result != 0 && result != s.seen_result {
+        s.seen_result = result
+        let _ = s.take_result(TASK_RESULT)
+    }
     let written = stamp(TASK_INDEX)
     if s.live.volume == 0 || written != s.live_stamp {
         s.live.stop()
@@ -623,7 +666,7 @@ priv fn State.refresh_kept(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock,
 /// Scans without being asked when only that helps. It needs the permission, so Windows never asks.
 priv fn State.scan_alone(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } {
     if !s.ready || s.phase != .Idle { return }
-    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let now = now_seconds()
     let old = if s.shot is .Some(shot) { now > shot.taken + OLDEST_SCAN } else { true }
     if !s.lost && !old && s.live.items.len() < MOST_CHANGES_FOLLOWED { return }
     if s.last_auto != 0 && std.perf.now_ns() - s.last_auto < AUTO_SCAN_NS { return }
@@ -637,10 +680,6 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
         .Go(path) => {
             s.go(move path)
             s.rest()
-        }
-        .Open(row) => {
-            let path: Option<str> = if s.shot is .Some(shot) { .Some(shot.path(row.to_u64())) } else { .None }
-            if path is .Some(p) { s.go(move p) }
         }
         .Back => {
             let last = s.back.len()
@@ -730,9 +769,47 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             s.tab = tab
             s.query = ""
             s.y = 0.0
+            s.problem = ""
             s.refresh()
             s.rest()
+            // The chart ends with the last scan, so an old one would leave out what just happened.
+            if tab == .Growth && s.ready && s.phase == .Idle {
+                if s.shot is .Some(shot) { if now_seconds() > shot.taken + STALE_SCAN { s.start_scan() } }
+            }
         }
+        .Range(period) => {
+            s.period = period
+            s.bar = .None
+            s.small_too = false
+            s.compared = false
+            s.refresh()
+        }
+        .Bar(i) => {
+            if i >= s.slots.len() || !s.slots[i].known() { return }
+            // A second click shows everything again.
+            s.bar = if s.bar == .Some(i) { .None } else { .Some(i) }
+            s.small_too = false
+            s.compared = false
+            s.refresh()
+        }
+        .WholeRange => {
+            s.bar = .None
+            s.compared = false
+            s.refresh()
+        }
+        .Small => s.small_too = !s.small_too
+        .Visit(path) => {
+            s.go(nearest(path))
+            s.rest()
+        }
+        .Daily => {
+            if s.switching || !s.ready { return }
+            s.problem = ""
+            s.daily = !s.daily
+            s.switching = set_daily(s.dir, s.user, s.daily)
+            if s.switching { cmds.after(std.time.millis(1500), .Recheck) } else { s.check_daily() }
+        }
+        .SavedScans => s.go(s.dir.clone())
         .Search(query) => {
             s.query = move query
             s.y = 0.0
@@ -774,11 +851,28 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
         .Forget => {
             if s.phase == .Idle && ask_removal() { cmds.after(std.time.millis(1500), .Recheck) }
         }
-        .Recheck => s.ready = scanner_ready()
+        .Recheck => {
+            s.ready = scanner_ready()
+            s.check_daily()
+        }
     }
 }
 
-priv fn data_home() -> str needs { std.sys.Env } { std.os.env("LOCALAPPDATA") ?? "." }
+/// Shows what Windows really has planned, also when it didn't do what was asked.
+priv fn State.check_daily(mut s: State) needs { Win } {
+    let on = daily_on()
+    if s.ready && on != s.daily {
+        s.problem = "Windows didn't ${if s.daily { "turn on" } else { "turn off" }} the daily scan."
+    }
+    s.daily = on
+    s.switching = false
+}
+
+/// What the user can still store on the drive, or 0 when Windows doesn't say.
+priv fn free_bytes() -> u64 needs { Win } {
+    let (free, whole, unused): (u64, u64, u64) = (0, 0, 0)
+    if Win.free_space(std.sys.utf8_to_utf16_nul("$DRIVE\\"), mut free, mut whole, mut unused) == 0 { 0 } else { free }
+}
 
 /// The account the task will run as, PC\name.
 priv fn account() -> str needs { std.sys.Env } {
@@ -794,12 +888,11 @@ pub fn run_window(folder: str) -> u8 needs { Win, ui.WindowHost, std.sys.Fs, std
     // Smoothing letters in grey, like newer Windows apps do. Colour would take three more copies of all
     // letters at 16 MB each.
     let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_CLEARTYPE"), std.sys.utf8_to_utf16_nul("0"))
-    let base = data_home()
     let places = find_places()
     let asked = folder.replace("/", "\\")
     while asked.ends_with("\\") { asked = asked[0..asked.len() - 1].clone() }
     let place = if !asked.is_empty() { move asked } else if places.is_empty() { DRIVE.clone() } else { places[0].path.clone() }
-    let s = State { dir: "$base\\grew", user: account(), ready: scanner_ready(), places: move places, place: move place }
+    let s = State { dir: history_dir(), user: account(), ready: scanner_ready(), daily: daily_on(), free: free_bytes(), places: move places, place: move place }
     s.load_last()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()

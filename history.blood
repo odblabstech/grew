@@ -1,0 +1,231 @@
+/// Past scans of the drive: the first one of each day, and the newest of all.
+///
+/// Keeping the first scan of a day makes the change on that day the difference with the next one kept,
+/// also when the PC was off for a while in between.
+namespace grew
+
+priv const DAY: u64 = 86_400
+/// How long every day is kept, and then every week. The first scan of each month stays.
+priv const KEEP_DAYS: u64 = 14
+priv const KEEP_WEEKS: u64 = 70
+
+/// A saved scan, as far as the chart needs to know it.
+@derive(Copy, Eq)
+pub struct Past { day: u64, taken: u64, total: u64, by_table: bool }
+
+@derive(Copy, Eq)
+pub enum Period { Week, Month, Year }
+
+/// One bar of the chart: a day, a week or a month.
+@derive(Copy, Eq)
+pub struct Slot {
+    /// Its first day, counted from 1970.
+    begin: u64
+    /// The day of the scan it starts with, or 0 when it has none.
+    first: u64 = 0
+    /// The day of the scan it ends with, or 0 for the newest scan.
+    until: u64 = 0
+    net: i64 = 0
+}
+
+pub fn Slot.known(s: Slot) -> bool { s.first != 0 }
+
+/// The day in the PC's time zone, counted from 1970.
+pub fn day_of(taken: u64) -> u64 needs { std.sys.Clock } {
+    let shift = std.sys.Clock.zone_offset(std.time.Timestamp { ns: taken.to_i64() * 1_000_000_000 }) ?? 0
+    std.num.max(taken.to_i64() + shift, 0).to_u64() / DAY
+}
+
+pub fn now_seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// Where the user's scans are saved.
+pub fn history_dir() -> str needs { std.sys.Env } { "${std.os.env("LOCALAPPDATA") ?? "."}\\grew" }
+
+pub fn day_file(dir: str, day: u64) -> str { "$dir\\${DRIVE[0..1]}-$day.grew" }
+
+/// The newest scan, which the window opens with.
+pub fn last_file(dir: str) -> str { "$dir\\${DRIVE[0..1]}-last.grew" }
+
+/// Days with a saved scan of the drive, oldest first.
+pub fn saved_days(dir: str) -> Vec<u64> needs { std.sys.Fs } {
+    let days: Vec<u64> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.name.len() > 7 && e.name.starts_with("${DRIVE[0..1]}-") && e.name.ends_with(".grew") {
+            let day = std.num.parse_u64(e.name[2..e.name.len() - 5]) ?? 0
+            // Only names this program writes itself.
+            if day > 0 && day_file(dir, day).ends_with("\\${e.name}") { days.push(day) }
+        }
+    }
+    days.sort()
+    move days
+}
+
+/// When a file was last written, or 0 if it isn't there.
+pub fn stamp(path: str) -> i64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.modified.ns } else { 0 }
+}
+
+pub fn read_snapshot(path: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    Snapshot.decode(bytes)
+}
+
+/// Reads only the start of a saved scan.
+pub fn read_past(path: str, day: u64) -> Option<Past> needs { std.sys.Fs } {
+    let .Some(fd) = (try std.sys.Fs.open(path, .Read)).ok() else { return .None }
+    let start = (try std.sys.Fs.read_exact_at(fd, 0, START_BYTES)).ok()
+    std.sys.Fs.close_quiet(move fd)
+    if start is .Some(b) { past_of(b, day) } else { .None }
+}
+
+/// The saved scans that compare with one made this way, oldest first.
+pub fn read_pasts(dir: str, by_table: bool) -> Vec<Past> needs { std.sys.Fs } {
+    let out: Vec<Past> = []
+    for day in saved_days(dir) {
+        if read_past(day_file(dir, day), day) is .Some(p) { if p.by_table == by_table { out.push(p) } }
+    }
+    move out
+}
+
+/// Saves a finished scan as the newest, and for its day if it is the first. False when it couldn't.
+pub fn keep_scan(dir: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(p) = past_of(bytes, 0) else { return false }
+    // It fails when the folder is there already.
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let ok = (try std.sys.Fs.write_atomic(last_file(dir), bytes)).is_ok()
+    let day = day_of(p.taken)
+    let path = day_file(dir, day)
+    let first = if read_past(path, day) is .Some(old) { !old.by_table && p.by_table } else { true }
+    if first { ok = (try std.sys.Fs.write_atomic(path, bytes)).is_ok() && ok }
+    for old in surplus(saved_days(dir), day) { let _ = try std.sys.Fs.remove(day_file(dir, old)) }
+    ok
+}
+
+/// The daily scan, without a window: runs the installed scanner and saves what it finds.
+pub fn run_daily() -> bool needs { Win, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let dir = history_dir()
+    let today = day_of(now_seconds())
+    if read_past(day_file(dir, today), today) is .Some(p) { if p.by_table { return true } }
+    let before = stamp(TASK_RESULT)
+    if !run_scanner() { return false }
+    for _ in 0..600 {
+        std.time.sleep(std.time.millis(200))
+        let now = stamp(TASK_RESULT)
+        if now != 0 && now != before { return keep_scan(dir, std.sys.Fs.read(TASK_RESULT) ?? []) }
+    }
+    false
+}
+
+/// Counts the weeks from Monday; 1970 began on a Thursday.
+priv fn week_of(day: u64) -> u64 { (day + 3) / 7 }
+
+priv fn date_of(day: u64) -> std.time.Date { std.time.civil_from_days(std.num.min(day, 1_000_000).to_i64()) }
+
+priv fn month_of(day: u64) -> i64 {
+    let d = date_of(day)
+    d.year.to_i64() * 12 + d.month.to_i64()
+}
+
+/// Saved days that can go: all are kept for two weeks, then the first of each week, then of each month.
+pub fn surplus(days: Vec<u64>, today: u64) -> Vec<u64> {
+    let oldest_first = days.clone()
+    oldest_first.sort()
+    let out: Vec<u64> = []
+    let week: u64 = 0
+    let month: i64 = 0
+    for d in oldest_first {
+        let age = if today > d { today - d } else { 0 }
+        let first_of_week = week_of(d) != week
+        let first_of_month = month_of(d) != month
+        week = week_of(d)
+        month = month_of(d)
+        if age > KEEP_DAYS && !(first_of_week && age <= KEEP_WEEKS) && !first_of_month { out.push(d) }
+    }
+    move out
+}
+
+/// The first day of each bar: seven days, five weeks from Monday, or twelve months.
+pub fn slot_days(period: Period, today: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match period {
+        .Week => { for back in 0..7 { out.push(today - 6 + back) } }
+        .Month => {
+            let monday = week_of(today) * 7 - 3
+            for back in 0..5 { out.push(monday - 28 + back * 7) }
+        }
+        .Year => {
+            let d = date_of(today)
+            let first = std.time.Date { year: d.year, month: d.month, day: 1 }
+            for back in 0i64..12i64 { out.push(std.time.days_from_civil(std.time.add_months(first, back - 11)).to_u64()) }
+        }
+    }
+    move out
+}
+
+/// The bars of the chart. `pasts` are the saved scans, oldest first, and `total` is the size now.
+pub fn make_slots(period: Period, pasts: Vec<Past>, total: u64, today: u64) -> Vec<Slot> {
+    let days = slot_days(period, today)
+    let out: Vec<Slot> = []
+    for i in 0..days.len() {
+        let end = if i + 1 < days.len() { days[i + 1] } else { std.u64.MAX }
+        let slot = Slot { begin: days[i] }
+        let before: u64 = 0
+        let after = total
+        for p in pasts {
+            if p.day >= end {
+                slot.until = p.day
+                after = p.total
+                break
+            }
+            if p.day >= days[i] && slot.first == 0 {
+                slot.first = p.day
+                before = p.total
+            }
+        }
+        if slot.known() { slot.net = after.to_i64() - before.to_i64() } else { slot.until = 0 }
+        out.push(slot)
+    }
+    move out
+}
+
+/// What stands under a bar.
+pub fn slot_label(period: Period, begin: u64, today: u64) -> str {
+    let d = date_of(begin)
+    match period {
+        .Week => if begin == today { "Today" } else { "${std.time.weekday_short(std.time.weekday(d))} ${d.day.to_u64()}" }
+        .Month => if begin + 7 > today { "This week" } else { short_date(begin) }
+        .Year => std.time.month_short(d.month).clone()
+    }
+}
+
+/// "14 Dec".
+pub fn short_date(day: u64) -> str {
+    let d = date_of(day)
+    "${d.day.to_u64()} ${std.time.month_short(d.month)}"
+}
+
+/// When a bar was, to end a sentence with.
+pub fn slot_when(period: Period, s: Slot, today: u64) -> str {
+    let d = date_of(s.begin)
+    match period {
+        .Week => {
+            let name = std.time.weekday_long(std.time.weekday(d))
+            // Days without a scan are part of the one before.
+            if s.until > s.begin + 1 { return "from ${short_date(s.begin)} to ${short_date(s.until)}" }
+            if s.begin == today { "today" } else { "on $name" }
+        }
+        .Month => if s.begin + 7 > today { "this week" } else { "in the week of ${short_date(s.begin)}" }
+        .Year => "in ${std.time.month_long(d.month)}"
+    }
+}
+
+/// When the whole chart was. A history that is shorter than the chart says when it began.
+pub fn period_when(period: Period, slots: Vec<Slot>) -> str {
+    for i in 0..slots.len() {
+        if !slots[i].known() { continue }
+        if i > 0 { return "since ${short_date(slots[i].first)}" }
+        break
+    }
+    match period { .Week => "in the last 7 days", .Month => "in the last 5 weeks", .Year => "in the last 12 months" }
+}

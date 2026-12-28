@@ -7,7 +7,7 @@ Package {
             "CreateFileW", "CloseHandle", "GetFileInformationByHandleEx",
             "DeviceIoControl", "NtReadFile", "memchr",
             "SetEnvironmentVariableW", "GetModuleFileNameW", "ShellExecuteW",
-            "GetFileAttributesW", "SHGetFolderPathW", "GetLogicalDrives",
+            "GetFileAttributesW", "SHGetFolderPathW", "GetLogicalDrives", "GetDiskFreeSpaceExW",
             "OpenFileById", "GetLastError",
         ]
         // libvcruntime puts Microsoft's C++ runtime inside the exe; not every PC has it installed.

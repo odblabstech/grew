@@ -7,11 +7,15 @@ namespace grew
 
 /// Raise this when the scanner or the format of its result changes: the installed copy is then
 /// replaced, which asks for permission again.
-pub const SCANNER_VERSION: str = "4"
+pub const SCANNER_VERSION: str = "5"
 
 priv const HOME: str = "C:\\Program Files\\Grew"
 priv const TASK: str = "Grew scan"
+/// The timer. It belongs to the user, has no special rights and only starts the scan above.
+priv const DAILY: str = "Grew daily scan"
 priv const SYSTEM: str = "C:\\Windows\\System32"
+/// Its presence means the user turned the daily scan off, so setting up again leaves it off.
+priv const DAILY_OFF: str = "daily.off"
 /// Where the task leaves its result.
 pub const TASK_RESULT: str = "C:\\Program Files\\Grew\\data\\C.new"
 /// The full index, which the scanner leaves next to it.
@@ -31,6 +35,53 @@ pub fn ask_removal() -> bool needs { Win } { start_hidden("--uninstall", true) }
 /// Starts the installed scanner. No question, because the task already has permission.
 pub fn run_scanner() -> bool needs { Win } { open_hidden("$SYSTEM\\schtasks.exe", "/run /tn \"$TASK\"") }
 
+/// Whether Windows has the daily scan planned. Windows keeps a file for each task.
+pub fn daily_on() -> bool needs { Win } { is_there("$SYSTEM\\Tasks\\$DAILY") }
+
+pub fn daily_refused(dir: str) -> bool needs { Win } { is_there("$dir\\$DAILY_OFF") }
+
+/// Adds the daily scan to Windows' tasks or takes it away, which needs no permission. Windows takes a
+/// moment, so look with `daily_on` after a while.
+pub fn set_daily(dir: str, user: str, on: bool) -> bool needs { Win, std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    if !on {
+        let noted = try std.sys.Fs.write("$dir\\$DAILY_OFF", [])
+        return open_hidden("$SYSTEM\\schtasks.exe", "/delete /f /tn \"$DAILY\"") && noted.is_ok()
+    }
+    let _ = try std.sys.Fs.remove("$dir\\$DAILY_OFF")
+    let plan = "$dir\\daily.xml"
+    if !valid_user(user) || (try std.sys.Fs.write(plan, task_file(daily_xml(user)))).is_err() { return false }
+    open_hidden("$SYSTEM\\schtasks.exe", "/create /f /tn \"$DAILY\" /xml \"$plan\"")
+}
+
+/// Just after midnight, or as soon as the PC is on again after that.
+pub fn daily_xml(user: str) -> str {
+    let who = escape(user)
+    let lines: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">",
+        "<RegistrationInfo><Description>Starts the task \"$TASK\" once a day. Grew's Settings turn it on and off.</Description></RegistrationInfo>",
+        "<Triggers><CalendarTrigger><StartBoundary>2026-01-01T00:01:00</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>",
+        "<Principals><Principal id=\"Author\"><UserId>$who</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>",
+        "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+        "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+        "<StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings>",
+        "<Actions Context=\"Author\"><Exec><Command>\"$HOME\\grew.exe\"</Command><Arguments>--daily</Arguments></Exec></Actions>",
+        "</Task>",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn escape(user: str) -> str { user.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// The bytes of a task's file, which Windows wants in UTF-16.
+priv fn task_file(xml: str) -> Vec<u8> {
+    let out: Vec<u8> = [0xFF, 0xFE]
+    let units = std.sys.utf8_to_utf16_nul(xml)
+    for i in 0..units.len() - 1 { out.push_u16_le(units[i]) }
+    move out
+}
+
 /// The name goes into a command line, so nothing that means something there.
 pub fn valid_user(user: str) -> bool {
     for bad in ["\"", "%", "\n", "\r"] { if user.contains(bad) { return false } }
@@ -38,7 +89,7 @@ pub fn valid_user(user: str) -> bool {
 }
 
 pub fn task_xml(user: str) -> str {
-    let who = user.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let who = escape(user)
     let lines: Vec<str> = [
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
         "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">",
@@ -59,10 +110,7 @@ pub fn task_xml(user: str) -> str {
 /// file comes last, and only if every step worked.
 pub fn install(user: str) -> bool needs { Win, std.sys.Fs, std.sys.Process } {
     if !valid_user(user) { return false }
-    let xml: Vec<u8> = [0xFF, 0xFE]
-    let units = std.sys.utf8_to_utf16_nul(task_xml(user))
-    for i in 0..units.len() - 1 { xml.push_u16_le(units[i]) }
-    let copied = try copy_scanner(xml)
+    let copied = try copy_scanner(task_file(task_xml(user)))
     if copied.is_err() { return false }
     let data = "\"$HOME\\data\""
     // System and administrators may write; the user may only read. Other accounts see nothing.
@@ -83,5 +131,5 @@ priv fn copy_scanner(xml: Vec<u8>) needs { std.sys.Fs, std.sys.Process } fails {
 /// Runs as administrator: takes the permission and everything installed away again.
 pub fn uninstall() -> bool needs { Win, std.sys.Fs } {
     let _ = try std.sys.Fs.remove("$HOME\\version.txt")
-    open_hidden("$SYSTEM\\cmd.exe", "/d /s /c \"$SYSTEM\\schtasks.exe /delete /f /tn \"$TASK\" & rmdir /s /q \"$HOME\"\"")
+    open_hidden("$SYSTEM\\cmd.exe", "/d /s /c \"$SYSTEM\\schtasks.exe /delete /f /tn \"$TASK\" & $SYSTEM\\schtasks.exe /delete /f /tn \"$DAILY\" & rmdir /s /q \"$HOME\"\"")
 }

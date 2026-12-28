@@ -158,6 +158,19 @@ pub fn Snapshot.encode(s: Snapshot) -> Vec<u8> {
     move out
 }
 
+/// How much of a saved scan `past_of` needs.
+pub const START_BYTES: u64 = 78
+
+/// When and how a saved scan was made and how much it found, from its first bytes.
+pub fn past_of(b: [u8], day: u64) -> Option<Past> {
+    if b.len() < START_BYTES { return .None }
+    let magic = std.bytes.load_u32_le(b, 0)
+    if magic != MAGIC_TABLE && magic != MAGIC_WALK { return .None }
+    // The first row is the whole drive.
+    let total = std.bytes.load_u64_le(b, HEAD_BYTES + 16)
+    .Some(Past { day, taken: std.bytes.load_u64_le(b, 4), total, by_table: magic == MAGIC_TABLE })
+}
+
 /// `.None` for anything damaged or from another version.
 pub fn Snapshot.decode(b: [u8]) -> Option<Snapshot> {
     if b.len() < HEAD_BYTES { return .None }

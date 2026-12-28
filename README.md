@@ -14,7 +14,8 @@ Early work: expect rough edges. Blood's Windows support is experimental too.
   hidden things unless you ask for them.
 - Scans a whole NTFS drive by reading its file table, or any folder by walking it.
 - Lists the largest files.
-- Keeps past scans and shows what grew between them.
+- Shows what grew: a chart by day, week or month, and which apps and folders added or freed space.
+  Click a bar to see only that day, week or month.
 
 On one test PC with 2.1 million files, the file table took about 2.4 seconds to scan and the
 folder walk about 9 to 11 seconds.
@@ -62,6 +63,16 @@ This works on C: once you have given the permission below. Without it, only the 
 On other drives, press F5. A second name (hard link) given to an existing file isn't found by search
 until the next scan.
 
+## The daily scan
+
+What grew needs a scan from each day. Once you have given the permission below, a Windows task called
+"Grew daily scan" starts one just after midnight, or when the PC is next on, also while Grew is closed.
+On the test PC it took about 4 seconds. It keeps the first scan of each day, so the bar of a day shows
+what changed until the next scan; days when the PC was off say "no scan".
+
+You can turn it off under Settings, which removes the task from Windows. Nothing then runs while Grew is
+closed, and What grew misses the days when you don't open it. Everything else works the same.
+
 To scan from a terminal:
 
 ```
@@ -75,13 +86,16 @@ redirected, for example `grew C:\ | more`.
 
 Windows only lets administrators read the file table. If you agree, Grew asks once, installs a copy
 of itself in `C:\Program Files\Grew` and adds a Windows task called "Grew scan", which later scans
-start. "Remove permission" in the app is there to take both away again. Without permission, Grew can
-still browse and walk folders, but search only knows large files and folders.
+start. The daily scan is a second task without administrator rights that only starts the first one.
+Settings shows what is on, and "Remove" there is meant to take the copy and both tasks away again.
+Without permission, Grew can still browse and walk folders, but search only knows large files and
+folders, and there is no daily scan.
 
 ## Your data
 
 Scans contain file and folder names. They are saved in `%LOCALAPPDATA%\grew` and
-`C:\Program Files\Grew\data` on your PC, and Grew has no code that sends them anywhere. The full index
+`C:\Program Files\Grew\data` on your PC, and Grew has no code that sends them anywhere. Every day is kept
+for two weeks, then one scan a week for ten weeks, then one a month; each was about 1.6 MB on the test PC. The full index
 there includes names from folders your account can't open; Grew doesn't show them, but another
 program running as you could read that file.
 

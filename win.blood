@@ -30,6 +30,7 @@ pub shareable extern service Win {
     /// `out` must have room for 260 units.
     fn special_folder(window: u64, id: i32, token: u64, flags: u32, @ptr mut out: [u16]) -> i32 = "SHGetFolderPathW"
     fn drives() -> u32 = "GetLogicalDrives"
+    fn free_space(@ptr folder: [u16], mut free: u64, mut whole: u64, mut unused: u64) -> i32 = "GetDiskFreeSpaceExW"
     /// The same as `shell`, starting in a folder.
     fn shell_in(window: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], @ptr folder: [u16], show: i32) -> u64 = "ShellExecuteW"
     /// Finds a byte, which is also how we learn where a buffer sits in memory.

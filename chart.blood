@@ -1,0 +1,183 @@
+/// The "What grew" tab: when the drive changed, as a chart, and what changed, as a list.
+namespace grew
+
+priv const MB: i64 = 1_048_576
+/// Room for the bars, and for an amount above and below them.
+priv const BARS: f32 = 104.0
+priv const AMOUNT: f32 = 18.0
+priv const BAR: f32 = 40.0
+priv const LINE_BAR: f32 = 140.0
+priv const LINE_AMOUNT: f32 = 80.0
+
+/// "+1.2 GB". Less than a megabyte isn't worth a number.
+pub fn change_text(delta: i64) -> str {
+    let amount = std.i64.abs(delta).to_u64()
+    if std.i64.abs(delta) < MB { "0" } else if delta > 0 { "+${size(amount)}" } else { "−${size(amount)}" }
+}
+
+/// "C: grew by 12.3 GB in the last 7 days".
+pub fn growth_title(net: i64, when: str) -> str {
+    if std.i64.abs(net) < MB { return "$DRIVE stayed the same size $when" }
+    "$DRIVE ${if net > 0 { "grew" } else { "shrank" }} by ${size(std.i64.abs(net).to_u64())} $when"
+}
+
+pub fn draw_growth(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.slots.is_empty() {
+        draw_empty("clock.arrow.circlepath", "No scan yet", "Scan $DRIVE once, and from then on Grew shows what changed.", l, mut v)
+        return
+    }
+    let head = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let when = if s.bar is .Some(i) { slot_when(s.period, s.slots[i], s.today) } else { period_when(s.period, s.slots) }
+    v.row("top", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.col("summary", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("title", growth_title(s.net, when), head)
+            v.text("info", growth_info(s), l.muted)
+        }
+        if s.bar.is_some() { ui.kit.button(mut v, "all", "Show all", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .WholeRange) }
+        let chosen: u64 = match s.period { .Week => 0, .Month => 1, .Year => 2 }
+        choices(mut v, l, "period", ["Week", "Month", "Year"], chosen, 210.0) { i =>
+            .Range(if i == 0 { .Week } else if i == 1 { .Month } else { .Year })
+        }
+    }
+    draw_chart(s, l, mut v)
+    draw_lines(s, l, mut v)
+}
+
+priv fn growth_info(s: State) -> str {
+    let known: u64 = 0
+    for slot in s.slots { if slot.known() { known += 1 } }
+    if s.phase == .Scanning { return "Looking at what changed…" }
+    if known < 2 && s.bar.is_none() {
+        return if s.daily {
+            "Grew scans once a day from now on, so this fills up by itself."
+        } else {
+            "The daily scan is off, so only days when you scan show up here."
+        }
+    }
+    let added: i64 = 0
+    let freed: i64 = 0
+    for c in s.lines { if c.delta > 0 { added += c.delta } else { freed -= c.delta } }
+    let sums = if freed < MB {
+        "${size(added.to_u64())} added."
+    } else if added < MB {
+        "${size(freed.to_u64())} freed."
+    } else {
+        "${size(added.to_u64())} added, ${size(freed.to_u64())} freed."
+    }
+    if s.bar.is_some() { return move sums }
+    let one = match s.period { .Week => "day", .Month => "week", .Year => "month" }
+    "$sums Click a $one to see only that $one."
+}
+
+/// One bar for each day, week or month: up for growth, down for what was freed.
+priv fn draw_chart(s: State, l: Look, mut v: ui.View<Msg>) {
+    let up: i64 = 0
+    let down: i64 = 0
+    for slot in s.slots {
+        up = std.num.max(up, slot.net)
+        down = std.num.max(down, -slot.net)
+    }
+    // Small changes would look dramatic if they always filled the chart.
+    let scale = BARS / std.num.max(up + down, 100 * MB).to_f32()
+    // With nothing below it, the line sits at the bottom, and the other way round.
+    let above = if up + down == 0 { BARS } else { BARS * up.to_f32() / (up + down).to_f32() }
+    let zero = AMOUNT + above
+    let line = v.style(ui.Style { bg: .Some(l.t.border) })
+    v.stack("chart", ui.Box { h: .Fixed(BARS + AMOUNT * 2.0 + 34.0), style: l.list }) { mut v =>
+        v.col("ground", ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            v.spacer("above", .Fill, .Fixed(zero))
+            v.rect("zero", ui.Box { h: .Fixed(1.0), style: line })
+        }
+        v.row("bars", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..s.slots.len() { draw_bar(s, i, zero, scale, l, mut v) }
+        }
+    }
+}
+
+/// The day of the first scan in the chart.
+priv fn first_known(slots: Vec<Slot>) -> u64 {
+    for slot in slots { if slot.known() { return slot.first } }
+    std.u64.MAX
+}
+
+priv fn draw_bar(s: State, i: u64, zero: f32, scale: f32, l: Look, mut v: ui.View<Msg>) {
+    let slot = s.slots[i]
+    let chosen = s.bar == .Some(i)
+    let tall = std.num.max(std.i64.abs(slot.net).to_f32() * scale, 2.0)
+    let amount = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center) })
+    let under = v.style(ui.Style { color: .Some(if chosen { l.t.text } else { l.t.muted }), font: ui.Font.aligned(12.0, 0, .Center) })
+    // Bars that aren't chosen step back.
+    let color = (if slot.net > 0 { l.t.accent } else { l.freed }).with_alpha(if s.bar.is_some() && !chosen { 0.5 } else { 1.0 })
+    let fill = v.style(ui.Style { radius: 3.0, bg: .Some(color) })
+    let clear = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.05)) })
+    let lit = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.09)) })
+    v.col_ix(i, ui.Box { h: .Fill, align: .Center, style: if chosen { lit } else if slot.known() { clear } else { ui.StyleId.none() } }) { mut v =>
+        let label = slot_label(s.period, slot.begin, s.today)
+        if slot.known() {
+            v.on_click(.Bar(i))
+            v.describe_click_label("$label ${change_text(slot.net)}")
+        }
+        v.col("room", ui.Box { h: .Fixed(BARS + AMOUNT * 2.0), align: .Center }) { mut v =>
+            if slot.known() {
+                let grew = slot.net >= MB
+                v.spacer("above", .Fill, .Fixed(if grew { zero - tall - AMOUNT } else { zero + 1.0 }))
+                if grew { v.text_box("amount", change_text(slot.net), .Fill, .Fixed(AMOUNT), amount) }
+                if std.i64.abs(slot.net) >= MB { v.rect("bar", ui.Box { w: .Fixed(BAR), h: .Fixed(tall), style: fill }) }
+                if !grew { v.text_box("amount", change_text(slot.net), .Fill, .Fixed(AMOUNT), amount) }
+            } else if s.period == .Week && slot.begin > first_known(s.slots) {
+                // Its changes are in the day before.
+                v.spacer("above", .Fill, .Fixed(zero + 1.0))
+                v.text_box("none", "no scan", .Fill, .Fixed(AMOUNT), under)
+            }
+        }
+        v.text_box("label", label, .Fill, .Hug, under)
+    }
+}
+
+priv fn draw_lines(s: State, l: Look, mut v: ui.View<Msg>) {
+    let shown = shown_lines(s.lines)
+    let largest: i64 = 1
+    if !s.lines.is_empty() { largest = std.i64.abs(s.lines[0].delta) }
+    let rest = s.net
+    for i in 0..shown { rest -= s.lines[i].delta }
+    let small = s.lines.len() - shown
+    v.scroll("lines", ui.Box { h: .Fill, style: l.list }) { mut v =>
+        for i in 0..shown { draw_change(i, s.lines[i], largest, l, mut v) }
+        if small > 0 {
+            v.row("small", ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0, style: l.open }) { mut v =>
+                v.on_click(.Small)
+                v.text_box("n", if small == 1 { "1 smaller change" } else { "$small smaller changes" }, .Fill, .Hug, l.muted)
+                v.text_box("size", change_text(rest), .Fixed(LINE_AMOUNT), .Hug, l.number)
+                mark(mut v, "arrow", if s.small_too { "chevron.up" } else { "chevron.down" }, 10.0, l.t.muted)
+            }
+            if s.small_too {
+                for i in shown..s.lines.len() {
+                    rest -= s.lines[i].delta
+                    draw_change(i, s.lines[i], largest, l, mut v)
+                }
+            }
+        }
+        // What is left is spread too thin to name.
+        if (small == 0 || s.small_too) && (s.lines.is_empty() || std.i64.abs(rest) >= MB) {
+            v.row("rest", ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0, style: l.still }) { mut v =>
+                v.text_box("n", if s.lines.is_empty() { "Only changes under 20 MB" } else { "Changes under 20 MB" }, .Fill, .Hug, l.muted)
+                v.text_box("size", change_text(rest), .Fixed(LINE_AMOUNT), .Hug, l.number)
+                v.spacer("arrow", .Fixed(10.0), .Fixed(10.0))
+            }
+        }
+    }
+}
+
+priv fn draw_change(i: u64, c: Line, largest: i64, l: Look, mut v: ui.View<Msg>) {
+    v.row_ix(i, ui.Box { h: .Fixed(46.0), align: .Center, gap: 12.0, style: l.open }) { mut v =>
+        v.on_click(.Visit(c.path.clone()))
+        v.col("name", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("n", shorten(c.title, 44), l.name)
+            v.text("p", shorten(c.detail, 78), l.small)
+        }
+        bar(mut v, l, LINE_BAR, std.i64.abs(c.delta).to_f32() / largest.to_f32(), if c.delta > 0 { l.t.accent } else { l.freed })
+        v.text_box("size", change_text(c.delta), .Fixed(LINE_AMOUNT), .Hug, l.number)
+        mark(mut v, "arrow", "chevron.right", 10.0, l.t.muted)
+    }
+}

@@ -1,0 +1,62 @@
+/// The settings: what Grew does by itself, what it was allowed to do, and what it keeps.
+namespace grew
+
+pub fn draw_settings(s: State, l: Look, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(l.t.surface), radius: 10.0, border_w: 1.0, border: .Some(l.t.border), pad: ui.Insets.all(16.0) })
+    let head = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    v.text("title", "Settings", l.title)
+    v.col("daily", ui.Box { gap: 6.0, style: card }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("name", "Daily scan", .Fill, .Hug, head)
+            if s.ready { daily_switch(s.daily, l, mut v) }
+        }
+        v.text("what", daily_text(s), l.muted)
+    }
+    v.col("permission", ui.Box { gap: 6.0, style: card }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("name", "Permission to read the drive", .Fill, .Hug, head)
+            let quiet = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.phase != .Idle }
+            if s.ready {
+                ui.kit.button(mut v, "forget", "Remove", quiet, .Dark, .Forget)
+            } else {
+                ui.kit.button(mut v, "give", "Give permission", quiet, .Dark, .Scan(true))
+            }
+        }
+        v.text("what", permission_text(s.ready), l.muted)
+    }
+    v.col("history", ui.Box { gap: 6.0, style: card }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("name", "Saved scans", .Fill, .Hug, head)
+            ui.kit.button(mut v, "open", "Open folder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .SavedScans)
+        }
+        v.text("what", "${s.history} They hold the names and sizes of your folders and largest files, and stay on this PC. Older ones thin out: one a day for two weeks, one a week for ten weeks, then one a month.", l.muted)
+    }
+}
+
+pub fn daily_text(s: State) -> str {
+    if !s.ready { return "Needs the permission below. Without it, What grew only knows the days when you scan." }
+    if s.daily {
+        "On. Once a day, Windows starts a scan of $DRIVE that takes a few seconds, also while Grew is closed. It runs just after midnight, or when the PC is next on. What grew uses it to show every day."
+    } else {
+        "Off. Nothing runs while Grew is closed, so What grew will miss days when you don't open it. While Grew is open, it still scans when its last scan is over a day old."
+    }
+}
+
+pub fn permission_text(ready: bool) -> str {
+    if ready {
+        "Given. Windows only lets administrators read the list of all files at once. Grew keeps a copy of itself in C:\\Program Files\\Grew that does just that, started by the tasks \"Grew scan\" and \"Grew daily scan\" in Windows' Task Scheduler. Remove takes all of it away; search then only knows large files and folders."
+    } else {
+        "Not given. Windows only lets administrators read the list of all files at once, which makes search complete and scans quick. Windows asks once. This also turns on the daily scan, unless you turned it off before."
+    }
+}
+
+/// The switch itself; its words are beside it.
+priv fn daily_switch(on: bool, l: Look, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { l.t.accent } else { l.t.border }), pad: ui.Insets.all(3.0) })
+    let knob = v.style(ui.Style { corners: .Capsule, bg: .Some(l.t.text) })
+    v.row("switch", ui.Box { w: .Fixed(40.0), h: .Fixed(22.0), justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.on_click(.Daily)
+        v.describe_switch(on)
+        v.rect("knob", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: knob })
+    }
+}

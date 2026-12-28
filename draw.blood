@@ -1,10 +1,6 @@
 /// What the window looks like.
 namespace grew
 
-priv const GROWTH_BAR: f32 = 140.0
-priv const CHANGE_WIDTH: f32 = 80.0
-priv const MB: u64 = 1_048_576
-
 /// The colours and text styles of a frame.
 pub struct Look {
     t: ui.Theme
@@ -98,6 +94,22 @@ pub fn mark(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: ui.Col
     v.decorative()
 }
 
+/// Buttons of which one is chosen. The library's own slide their highlight along, which takes seconds
+/// of processor time when drawing without the graphics card.
+pub fn choices(mut v: ui.View<Msg>, l: Look, key: str, names: [str], chosen: u64, width: f32, pick: |u64| -> Msg) {
+    let shell = v.style(ui.Style { radius: 9.0, bg: .Some(l.t.surface), pad: ui.Insets.all(2.0) })
+    let font = ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+    let base = ui.Style { radius: 7.0, pad: ui.Insets.xy(0.0, 5.0), font }
+    let on = v.style(ui.Style { bg: .Some(l.t.border), color: .Some(l.t.text), ..base })
+    let off = v.style(ui.Style { color: .Some(l.t.muted), hover_bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.06)), ..base })
+    v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(30.0), style: shell }) { mut v =>
+        for i in 0..names.len() {
+            v.button_box(names[i], names[i], .Fill, .Fill, if i == chosen { on } else { off }, pick(i))
+            v.describe(if i == chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}
+
 /// A share of the largest entry, as a bar.
 pub fn bar(mut v: ui.View<Msg>, l: Look, width: f32, part: f32, color: ui.Color) {
     v.row("bar", ui.Box { w: .Fixed(width), h: .Fixed(6.0), style: l.track }) { mut v =>
@@ -106,80 +118,11 @@ pub fn bar(mut v: ui.View<Msg>, l: Look, width: f32, part: f32, color: ui.Color)
     }
 }
 
-/// An arrow on rows that open, and the same space on the others.
-priv fn arrow(mut v: ui.View<Msg>, l: Look, opens: bool) {
-    if opens { mark(mut v, "arrow", "chevron.right", 10.0, l.t.muted) } else { v.spacer("arrow", .Fixed(10.0), .Fixed(10.0)) }
-}
-
 pub fn draw_empty(icon: str, title: str, info: str, l: Look, mut v: ui.View<Msg>) {
     let head = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
     v.col("empty", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center, style: l.list }) { mut v =>
         mark(mut v, "icon", icon, 30.0, l.t.muted)
         v.text("title", title, head)
         v.text("info", info, l.muted)
-    }
-}
-
-priv fn change_text(delta: i64) -> str {
-    if delta > 0 { "+${size(delta.to_u64())}" } else { "−${size((-delta).to_u64())}" }
-}
-
-/// "C: grew by 12.3 GB in 7 days".
-pub fn growth_title(g: Growth) -> str {
-    let span = span_text(g.span)
-    let amount = std.i64.abs(g.net).to_u64()
-    if amount < MB {
-        "$DRIVE stayed the same size in $span"
-    } else if g.net > 0 {
-        "$DRIVE grew by ${size(amount)} in $span"
-    } else {
-        "$DRIVE shrank by ${size(amount)} in $span"
-    }
-}
-
-pub fn draw_growth(s: State, l: Look, mut v: ui.View<Msg>) {
-    let head = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
-    if s.growth is .Some(g) {
-        let added: i64 = 0
-        let freed: i64 = 0
-        for c in g.changes { if c.delta > 0 { added += c.delta } else { freed -= c.delta } }
-        v.col("summary", ui.Box { gap: 3.0 }) { mut v =>
-            v.text("title", growth_title(g), head)
-            v.text("info", "Compared with ${s.growth_since}. Below: ${size(added.to_u64())} added, ${size(freed.to_u64())} freed.", l.muted)
-        }
-        let largest: i64 = 1
-        for c in g.changes { largest = std.num.max(largest, std.i64.abs(c.delta)) }
-        v.scroll("changes", ui.Box { h: .Fill, style: l.list }) { mut v =>
-            for i in 0..g.changes.len() { draw_change(i, g.changes[i], largest, l, mut v) }
-            let rest = g.net - added + freed
-            if std.i64.abs(rest) >= MB.to_i64() {
-                v.row("rest", ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0, style: l.still }) { mut v =>
-                    v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
-                    v.text_box("n", "Other changes", .Fill, .Hug, l.muted)
-                    v.text_box("size", change_text(rest), .Fixed(CHANGE_WIDTH), .Hug, l.number)
-                    v.spacer("arrow", .Fixed(10.0), .Fixed(10.0))
-                }
-            }
-        }
-    } else {
-        draw_empty("clock.arrow.circlepath", "Nothing to compare with yet", "Grew keeps one scan per day. Scan again another day to see what grew.", l, mut v)
-    }
-}
-
-priv fn draw_change(i: u64, c: Change, largest: i64, l: Look, mut v: ui.View<Msg>) {
-    let color = if c.delta > 0 { l.t.accent } else { l.freed }
-    v.row_ix(i, ui.Box { h: .Fixed(48.0), align: .Center, gap: 12.0, style: l.open }) { mut v =>
-        v.on_click(.Open(c.folder))
-        mark(mut v, "icon", if c.kind == .Gone { "folder" } else { "folder.fill" }, 16.0, if c.kind == .Gone { l.t.muted } else { l.folder })
-        v.col("name", ui.Box { gap: 1.0 }) { mut v =>
-            v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text("n", shorten(c.name, 34), l.name)
-                v.text("note", shorten(c.note, 44), l.small)
-            }
-            if c.inside.len() > 0 { v.text("p", shorten(c.inside, 68), l.small) }
-        }
-        bar(mut v, l, GROWTH_BAR, std.i64.abs(c.delta).to_f32() / largest.to_f32(), color)
-        v.text_box("size", change_text(c.delta), .Fixed(CHANGE_WIDTH), .Hug, l.number)
-        arrow(mut v, l, true)
     }
 }

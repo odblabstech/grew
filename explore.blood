@@ -21,6 +21,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             draw_problem(s, l, mut v)
             if s.tab == .Growth && !s.searching {
                 draw_growth(s, l, mut v)
+            } else if s.tab == .Settings && !s.searching {
+                draw_settings(s, l, mut v)
             } else if s.things.is_empty() {
                 draw_nothing(s, l, mut v)
             } else {
@@ -71,7 +73,7 @@ priv fn draw_scan(s: State, l: Look, mut v: ui.View<Msg>) {
     v.col("scan", ui.Box { gap: 8.0 }) { mut v =>
         if s.shot is .Some(shot) {
             v.text("total", "$DRIVE  ${size(if s.live.current && s.total > 0 { s.total } else { shot.rows[0].total })}", l.title)
-            v.text("files", "${grouped(shot.files)} files", l.small)
+            v.text("files", if s.free > 0 { "${size(s.free)} free" } else { "${grouped(shot.files)} files" }, l.small)
         }
         let now = match s.phase {
             .Idle => if s.live.current {
@@ -84,12 +86,12 @@ priv fn draw_scan(s: State, l: Look, mut v: ui.View<Msg>) {
         v.text("info", now, l.small)
         let label = if s.phase != .Idle { "Scanning…" } else if s.shot.is_some() { "Scan again" } else { "Scan" }
         ui.kit.button(mut v, "scan", label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.phase != .Idle }, .Dark, .Scan(true))
-        if s.phase == .Idle {
-            if s.ready {
-                ui.kit.button(mut v, "forget", "Remove permission", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Forget)
-            } else {
-                v.text("ask", "Windows will ask once.", l.small)
-            }
+        if s.phase == .Idle && !s.ready { v.text("ask", "Windows will ask once.", l.small) }
+        let here = s.tab == .Settings && !s.searching
+        v.row("settings", ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if here { l.picked } else { l.open } }) { mut v =>
+            v.on_click(.Show(.Settings))
+            mark(mut v, "icon", "gearshape", 15.0, if here { l.t.accent } else { l.t.muted })
+            v.text_box("name", "Settings", .Fill, .Hug, if here { l.name } else { l.file })
         }
     }
 }
@@ -129,10 +131,10 @@ priv fn draw_crumbs(s: State, l: Look, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_tabs(s: State, l: Look, mut v: ui.View<Msg>) {
-    // No tab is lit during a search.
-    let chosen: u64 = if s.searching { 9 } else { match s.tab { .Browse => 0, .Growth => 1, .Files => 2 } }
+    // No tab is lit during a search or in the settings.
+    let chosen: u64 = if s.searching { 9 } else { match s.tab { .Browse => 0, .Growth => 1, .Files => 2, .Settings => 9 } }
     v.row("tabs", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-        ui.kit.segments(mut v, "tabs", ["Browse", "What grew", "Largest files"], chosen, 320.0, .Dark) { i =>
+        choices(mut v, l, "tabs", ["Browse", "What grew", "Largest files"], chosen, 320.0) { i =>
             .Show(if i == 0 { .Browse } else if i == 1 { .Growth } else { .Files })
         }
         v.text_box("about", about(s), .Fill, .Hug, l.muted)
@@ -149,7 +151,7 @@ pub fn about(s: State) -> str {
         let what = if s.more { "Best $n results" } else if n == 1 { "1 result" } else { "$n results" }
         return if s.every_file { move what } else { "$what among large files and folders" }
     }
-    if s.tab == .Growth || s.closed { return "" }
+    if s.tab == .Growth || s.tab == .Settings || s.closed { return "" }
     if s.tab == .Files { return if n == 0 { "" } else { "The $n largest on $DRIVE" } }
     let folders: u64 = 0
     for t in s.things { if t.is_folder { folders += 1 } }

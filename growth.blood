@@ -1,9 +1,11 @@
-/// Works out what changed between two saved scans, and which old scans are worth keeping.
+/// Works out what changed between two saved scans, and tells it by app or folder.
 namespace grew
 
 priv const LEAST_CHANGE: i64 = 20_971_520
-priv const MOST_CHANGES: u64 = 40
-priv const WEEK: u64 = 7
+priv const MOST_CHANGES: u64 = 200
+/// The most lines shown before the small ones are asked for, and the least.
+priv const MOST_SHOWN: u64 = 8
+priv const LEAST_SHOWN: u64 = 3
 
 @derive(Copy, Eq, Show)
 pub enum ChangeKind { Resized, New, Gone }
@@ -11,21 +13,24 @@ pub enum ChangeKind { Resized, New, Gone }
 pub struct Change {
     kind: ChangeKind
     delta: i64
-    /// The row to open in the newer scan; for something gone, the folder it was in.
-    folder: u32
-    name: str
-    /// The folder it is in, or empty for the drive itself.
-    inside: str
-    note: str
+    path: str
+    /// The file that explains most of it, or empty.
+    file: str = ""
 }
 
 pub struct Growth {
-    /// Seconds between the two scans, and when the older one was made.
-    span: u64
-    since: u64
     net: i64
-    /// Growth first, then what was freed, each with the largest on top.
+    /// The largest first, whether it was added or freed.
     changes: Vec<Change>
+}
+
+/// What one app or folder added or freed.
+pub struct Line {
+    title: str
+    detail: str
+    /// The folder to open.
+    path: str
+    delta: i64
 }
 
 /// The child of `folder` called `name`, looking first where it was last time.
@@ -56,16 +61,6 @@ priv fn match_rows(old: Snapshot, new: Snapshot) -> Vec<u32> {
         }
     }
     move old_of
-}
-
-/// The row in `new` for the folder at `row` in `old`, or its nearest folder that still exists.
-pub fn follow(old: Snapshot, row: u32, new: Snapshot) -> u32 {
-    if row == 0 { return 0 }
-    let r = old.rows[row.to_u64()]
-    let above = follow(old, r.parent, new)
-    let from = r.name_at.to_u64()
-    let found = new.child(above.to_u64(), old.names.view_of()[from..from + r.name_len.to_u64()], 0)
-    if found == NO_PARENT { above } else { found }
 }
 
 /// The file in `folder` of `after` that gained the most since `before`, and how much.
@@ -110,10 +105,7 @@ priv fn find_changes(old: Snapshot, new: Snapshot, old_of: Vec<u32>, still: Vec<
         if old_of[i] == NO_PARENT {
             if old_of[up] != NO_PARENT && total >= least {
                 told[up] += total
-                out.push(Change {
-                    kind: .New, delta: total, folder: i.to_u32()
-                    name: new.name(i), inside: new.place(i), note: "new, or nearly empty before"
-                })
+                out.push(Change { kind: .New, delta: total, path: new.path(i) })
             }
             continue
         }
@@ -122,10 +114,7 @@ priv fn find_changes(old: Snapshot, new: Snapshot, old_of: Vec<u32>, still: Vec<
             let lost = old.rows[k].total.to_i64()
             if !still[k] && lost >= least {
                 told[i] -= lost
-                out.push(Change {
-                    kind: .Gone, delta: -lost, folder: i.to_u32()
-                    name: old.name(k), inside: new.path(i), note: "gone, or nearly empty now"
-                })
+                out.push(Change { kind: .Gone, delta: -lost, path: old.path(k) })
             }
         }
         let delta = total - was.total.to_i64()
@@ -136,14 +125,8 @@ priv fn find_changes(old: Snapshot, new: Snapshot, old_of: Vec<u32>, still: Vec<
             } else {
                 biggest_gain(new, i.to_u32(), old, old_of[i])
             }
-            let note = if gain * 2 >= std.i64.abs(rest) {
-                "mostly $file"
-            } else if told[i] != 0 {
-                "besides the other changes listed inside it"
-            } else {
-                "spread over many files"
-            }
-            out.push(Change { kind: .Resized, delta: rest, folder: i.to_u32(), name: new.name(i), inside: new.place(i), note: move note })
+            let most = if gain * 2 >= std.i64.abs(rest) { move file } else { "" }
+            out.push(Change { kind: .Resized, delta: rest, path: new.path(i), file: move most })
             told[i] = delta
         }
         if i > 0 { told[up] += told[i] }
@@ -162,55 +145,86 @@ pub fn compare(old: Snapshot, new: Snapshot) -> Growth {
         least *= 2
         changes = find_changes(old, new, old_of, still, least)
     }
-    changes.sort_by { a, b =>
-        if (a.delta > 0) != (b.delta > 0) { b.delta.cmp(a.delta) } else { std.i64.abs(b.delta).cmp(std.i64.abs(a.delta)) }
-    }
-    Growth {
-        span: if new.taken > old.taken { new.taken - old.taken } else { 0 }
-        since: old.taken
-        net: new.rows[0].total.to_i64() - old.rows[0].total.to_i64()
-        changes: move changes
-    }
+    changes.sort_by { a, b => std.i64.abs(b.delta).cmp(std.i64.abs(a.delta)) }
+    Growth { net: new.rows[0].total.to_i64() - old.rows[0].total.to_i64(), changes: move changes }
 }
 
-/// Which saved days to compare `today` with, best first: a week old or just over, else the oldest.
-pub fn compare_order(days: Vec<u64>, today: u64) -> Vec<u64> {
-    let old: Vec<u64> = []
-    let recent: Vec<u64> = []
-    for d in days {
-        if d + WEEK <= today { old.push(d) } else if d < today { recent.push(d) }
+/// How many parts of a path name the app it belongs to, or all of them when it is just a folder.
+/// Names such as `Cache` or `lib` say little without the app.
+priv fn app_parts(parts: Vec<str>) -> u64 {
+    let n = parts.len()
+    let low: Vec<str> = []
+    for p in parts { low.push(p.lower()) }
+    for i in 0..n {
+        if low[i] == "steamapps" && i + 2 < n && low[i + 1] == "common" { return i + 3 }
     }
-    old.sort()
-    old.reverse()
-    recent.sort()
-    old.append_copy(recent)
-    move old
+    if n < 2 { return n }
+    if low[1] == "windows" { return 2 }
+    let at: u64 = if low[1] == "program files" || low[1] == "program files (x86)" || low[1] == "programdata" {
+        2
+    } else if low[1] == "users" && n > 5 && low[3] == "appdata" {
+        5
+    } else if low[1] == "users" && n > 3 && low[3].starts_with(".") {
+        // Tools from other systems keep their things in folders such as `.gradle`.
+        return 4
+    } else {
+        return n
+    }
+    if at >= n { return n }
+    // These hold the folders of several apps.
+    for many in ["microsoft", "google", "jetbrains", "packages", "programs", "common files"] {
+        if low[at] == many && at + 1 < n { return at + 2 }
+    }
+    at + 1
 }
 
-/// Saved days that can go: all are kept for two weeks, then one a week, then one a month.
-pub fn surplus(days: Vec<u64>, today: u64) -> Vec<u64> {
-    let newest_first = days.clone()
-    newest_first.sort()
-    newest_first.reverse()
-    let out: Vec<u64> = []
-    let last: (u64, u64) = (0, 0)
-    for d in newest_first {
-        let age = if today > d { today - d } else { 0 }
-        let slot: (u64, u64) = if age <= 14 { (1, d) } else if age <= 70 { (2, d / 7) } else { (3, d / 28) }
-        if slot == last { out.push(d) }
-        last = slot
+/// Puts the changes of one app together, those that added apart from those that freed. The changes
+/// come largest first, so each app is described by its largest one.
+pub fn lines_of(changes: Vec<Change>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let more: Vec<u64> = []
+    let known: Map<str, u64> = Map.new()
+    for c in changes {
+        let parts = c.path.split("\\")
+        let to = app_parts(parts)
+        let app = std.text.join(parts.slice(0, to), "\\")
+        let key = "${if c.delta > 0 { "+" } else { "-" }}${app.lower()}"
+        if known.lookup(key) is .Some(at) {
+            out[at].delta += c.delta
+            out[at].path = move app
+            more[at] += 1
+            continue
+        }
+        known.insert(move key, out.len())
+        let what: Vec<str> = []
+        if c.kind == .New { what.push("new") }
+        if c.kind == .Gone { what.push("gone") }
+        if to < parts.len() {
+            what.push(std.text.join(parts.slice(to, parts.len()), "\\"))
+        } else if parts.len() > 1 {
+            what.push(folder_of(c.path))
+        }
+        if c.file.len() > 0 { what.push("mostly ${shorten(c.file, 40)}") }
+        let title = parts[to - 1].clone()
+        // Windows adds a code to the names of Store apps.
+        if to > 2 && parts[to - 2].lower() == "packages" { title = title.split("_")[0].clone() }
+        if title.len() > 1 && title.starts_with(".") { title = title[1..].clone() }
+        out.push(Line { title: move title, detail: std.text.join(what, " · "), path: c.path.clone(), delta: c.delta })
+        more.push(0)
     }
+    for i in 0..out.len() {
+        if more[i] > 0 { out[i].detail = "${out[i].detail} · and ${more[i]} more" }
+    }
+    out.sort_by { a, b => std.i64.abs(b.delta).cmp(std.i64.abs(a.delta)) }
     move out
 }
 
-/// "3 hours", "7 days".
-pub fn span_text(seconds: u64) -> str {
-    let (n, unit) = if seconds < 5400 {
-        ((seconds + 30) / 60, "minute")
-    } else if seconds < 129_600 {
-        ((seconds + 1800) / 3600, "hour")
-    } else {
-        ((seconds + 43_200) / 86_400, "day")
+/// How many lines matter next to the largest one. The others are small.
+pub fn shown_lines(lines: Vec<Line>) -> u64 {
+    let n: u64 = 0
+    while n < lines.len() && n < MOST_SHOWN {
+        if n >= LEAST_SHOWN && std.i64.abs(lines[n].delta) * 20 < std.i64.abs(lines[0].delta) { break }
+        n += 1
     }
-    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+    n
 }

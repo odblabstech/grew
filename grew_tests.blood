@@ -283,7 +283,7 @@ priv fn scan_of(files: [str]) -> Snapshot {
 
 priv fn told(g: Growth) -> Vec<str> {
     let out: Vec<str> = []
-    for c in g.changes { out.push("${c.name} ${c.delta / 1_048_576} ${c.note}") }
+    for c in g.changes { out.push("${c.path} ${c.delta / 1_048_576} ${c.file}") }
     move out
 }
 
@@ -292,27 +292,25 @@ test "growth is reported once, where it happened" {
     let new = scan_of(["Users/me/Desktop/models/a.gguf=500", "Users/me/Desktop/models/b.gguf=700", "Users/me/Music/x.mp3=100", "Windows/w.dll=905"])
     let g = compare(old, new)
     assert g.net == 705 * 1_048_576
-    assert told(g) == ["models 700 mostly b.gguf"]
-    assert g.changes[0].inside == "C:\\Users\\me\\Desktop"
+    assert told(g) == ["C:\\Users\\me\\Desktop\\models 700 b.gguf"]
 }
 
 test "new, gone and shrunk folders are told apart" {
-    let old = scan_of(["Games/Old/o.bin=300", "Games/Kept/k.bin=50", "Logs/l.log=400"])
+    let old = scan_of(["Games/Old/o.bin=350", "Games/Kept/k.bin=50", "Logs/l.log=400"])
     let new = scan_of(["Games/New/Deep/n.bin=800", "Games/Kept/k.bin=50", "Logs/l.log=100"])
     let g = compare(old, new)
-    // Only the top new folder counts, growth comes first, and equal amounts keep their order.
-    assert g.changes.len() == 3
-    assert g.changes[0].name == "New" && g.changes[0].kind == .New
-    assert g.changes[1].delta == -300 * 1_048_576 && g.changes[2].delta == -300 * 1_048_576
-    assert g.net == 200 * 1_048_576
+    // Only the top new folder counts, and the largest comes first, whichever way it went.
+    assert told(g) == ["C:\\Games\\New 800 ", "C:\\Games\\Old -350 ", "C:\\Logs -300 l.log"]
+    assert g.changes[0].kind == .New && g.changes[1].kind == .Gone && g.changes[2].kind == .Resized
+    assert g.net == 150 * 1_048_576
 }
 
 test "growth and shrinking in one folder don't hide each other" {
     let old = scan_of(["Box/A/a.bin=100", "Box/B/b.bin=900"])
-    let new = scan_of(["Box/A/a.bin=900", "Box/B/b.bin=100"])
+    let new = scan_of(["Box/A/a.bin=950", "Box/B/b.bin=50"])
     let g = compare(old, new)
     assert g.net == 0
-    assert told(g) == ["A 800 mostly a.bin", "B -800 mostly b.bin"]
+    assert told(g) == ["C:\\Box\\A 850 a.bin", "C:\\Box\\B -850 b.bin"] || told(g) == ["C:\\Box\\B -850 b.bin", "C:\\Box\\A 850 a.bin"]
 }
 
 test "many small changes are told by the folder they share" {
@@ -322,44 +320,128 @@ test "many small changes are told by the folder they share" {
         before.push("Cache/d$i/f=5")
         after.push("Cache/d$i/f=15")
     }
-    assert told(compare(scan_of(before), scan_of(after))) == ["Cache 100 spread over many files"]
+    assert told(compare(scan_of(before), scan_of(after))) == ["C:\\Cache 100 "]
 }
 
 test "a busy drive still gives a short list" {
     let before: Vec<str> = ["Keep/k=1"]
     let after: Vec<str> = ["Keep/k=1"]
-    for i in 0..90 { after.push("Dir$i/f=${30 + i * 10}") }
+    for i in 0..300 { after.push("Dir$i/f=${30 + i}") }
     let g = compare(scan_of(before), scan_of(after))
-    assert g.changes.len() <= 40 && g.changes.len() > 10
+    assert g.changes.len() <= 200 && g.changes.len() > 10
 }
 
-test "the open folder is found again after a new scan" {
-    let old = scan_of(["Users/me/Desktop/a=50", "Windows/w=90"])
-    let new = scan_of(["Users/me/Music/m=500", "Windows/w=90"])
-    let desktop: u32 = 0
-    for i in 0..old.rows.len() { if old.name(i) == "Desktop" { desktop = i.to_u32() } }
-    assert new.path(follow(old, desktop, new).to_u64()) == "C:\\Users\\me"
+priv fn change(path: str, mb: i64) -> Change { Change { kind: .Resized, delta: mb * 1_048_576, path: path.clone() } }
+
+priv fn lines_text(changes: Vec<Change>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in lines_of(changes) { out.push("${c.title} ${c.delta / 1_048_576} | ${c.detail} | ${c.path}") }
+    move out
 }
 
-test "a week-old scan is compared first, else the oldest" {
-    assert compare_order([80, 85, 92, 93, 99, 100], 100) == [93, 92, 85, 80, 99]
-    assert compare_order([97, 99, 100], 100) == [97, 99]
-    assert compare_order([100], 100).is_empty()
+test "changes are told by app, and by folder elsewhere" {
+    assert lines_text([
+        change("C:\\Users\\me\\AppData\\Local\\NVIDIA\\DXCache", 900),
+        change("C:\\Users\\me\\AppData\\Local\\Microsoft\\Edge\\User Data", 800),
+        change("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Portal 2\\maps", 700),
+        change("C:\\Users\\me\\AppData\\Local\\Packages\\Some.Photos_8wekyb\\LocalState", 600),
+        change("C:\\Users\\me\\.gradle\\caches", 550),
+        change("C:\\Users\\me\\Videos", 500),
+        change("C:\\Users\\me\\AppData\\Local", 400),
+        change("C:", 300),
+    ]) == [
+        "NVIDIA 900 | DXCache | C:\\Users\\me\\AppData\\Local\\NVIDIA\\DXCache",
+        "Edge 800 | User Data | C:\\Users\\me\\AppData\\Local\\Microsoft\\Edge\\User Data",
+        "Portal 2 700 | maps | C:\\Program Files (x86)\\Steam\\steamapps\\common\\Portal 2\\maps",
+        "Some.Photos 600 | LocalState | C:\\Users\\me\\AppData\\Local\\Packages\\Some.Photos_8wekyb\\LocalState",
+        "gradle 550 | caches | C:\\Users\\me\\.gradle\\caches",
+        "Videos 500 | C:\\Users\\me | C:\\Users\\me\\Videos",
+        "Local 400 | C:\\Users\\me\\AppData | C:\\Users\\me\\AppData\\Local",
+        "C: 300 |  | C:",
+    ]
 }
+
+test "several changes of one app make one line, growth apart from what was freed" {
+    assert lines_text([
+        change("C:\\Windows\\Installer", 300),
+        change("C:\\Users\\me\\Music", 250),
+        change("C:\\Windows\\Temp", -200),
+        change("C:\\Windows\\servicing", 100),
+    ]) == [
+        "Windows 400 | Installer · and 1 more | C:\\Windows",
+        "Music 250 | C:\\Users\\me | C:\\Users\\me\\Music",
+        "Windows -200 | Temp | C:\\Windows\\Temp",
+    ]
+}
+
+test "small changes are kept apart from those that matter" {
+    let lines = lines_of([change("C:\\a", 5000), change("C:\\b", -900), change("C:\\c", 60), change("C:\\d", 50), change("C:\\e", 40)])
+    assert shown_lines(lines) == 3
+    assert shown_lines([]) == 0
+}
+
+/// Days since 1970 of 2026-12-28, a Monday.
+priv const MONDAY: u64 = 20_815
 
 test "old scans thin out, but a rare scan is never lost" {
     let days: Vec<u64> = []
-    for d in 1000..1200 { days.push(d) }
-    let gone = surplus(days, 1199)
-    // Two weeks of days, eight or nine weeks and a few months remain.
+    for d in MONDAY - 200..MONDAY + 1 { days.push(d) }
+    let gone = surplus(days, MONDAY)
+    // Two weeks of days, eight weeks and a few months remain.
     assert days.len() - gone.len() < 32
+    assert !gone.contains(MONDAY - 14) && gone.contains(MONDAY - 15)
+    // Mondays stay for ten weeks.
+    assert !gone.contains(MONDAY - 21) && gone.contains(MONDAY - 20)
     assert surplus([1000, 1100, 1199], 1199).is_empty()
+    // Thinning out day by day keeps the same ones as doing it once.
+    let kept: Vec<u64> = []
+    for d in MONDAY - 200..MONDAY + 1 {
+        kept.push(d)
+        let old = surplus(kept, d)
+        kept.retain { k => !old.contains(k) }
+    }
+    for d in days { assert kept.contains(d) != gone.contains(d) }
 }
 
-test "time spans read naturally" {
-    assert span_text(60) == "1 minute"
-    assert span_text(3 * 3600) == "3 hours"
-    assert span_text(7 * 86_400 + 600) == "7 days"
+test "bars start on days, Mondays and firsts of the month" {
+    assert slot_days(.Week, MONDAY) == [MONDAY - 6, MONDAY - 5, MONDAY - 4, MONDAY - 3, MONDAY - 2, MONDAY - 1, MONDAY]
+    assert slot_days(.Month, MONDAY + 6)[4] == MONDAY
+    assert slot_days(.Month, MONDAY - 1)[4] == MONDAY - 7
+    let year = slot_days(.Year, MONDAY)
+    assert year.len() == 12 && year[11] == MONDAY - 27
+    assert slot_label(.Year, year[0], MONDAY) == "Jan" && slot_label(.Year, year[11], MONDAY) == "Dec"
+    assert slot_label(.Week, MONDAY, MONDAY) == "Today" && slot_label(.Week, MONDAY - 1, MONDAY) == "Sun 27"
+    assert slot_label(.Month, MONDAY - 14, MONDAY) == "14 Dec"
+}
+
+priv fn past(day: u64, total: u64) -> Past { Past { day, taken: day * 86_400, total, by_table: true } }
+
+test "a day's bar runs to the next scan, and the bars add up" {
+    let pasts: Vec<Past> = [past(MONDAY - 5, 100), past(MONDAY - 4, 130), past(MONDAY - 1, 90)]
+    let slots = make_slots(.Week, pasts, 95, MONDAY)
+    let nets: Vec<i64> = []
+    for s in slots { nets.push(s.net) }
+    assert nets == [0, 30, -40, 0, 0, 5, 0]
+    // No scan on the first day, and none while the PC was off.
+    assert !slots[0].known() && !slots[3].known() && slots[2].until == MONDAY - 1
+    assert slot_when(.Week, slots[1], MONDAY) == "on Wednesday"
+    assert slot_when(.Week, slots[2], MONDAY) == "from 24 Dec to 27 Dec"
+    assert period_when(.Week, slots) == "since 23 Dec"
+    assert growth_title(5 * 1_073_741_824, "today") == "C: grew by 5.0 GB today"
+}
+
+test "the start of a saved scan tells its size and how it was made" {
+    let s = small_drive()
+    let p = past_of(s.encode(), 7) ?? Past { day: 0, taken: 0, total: 0, by_table: true }
+    assert p.day == 7 && p.taken == 1_000 && p.total == s.rows[0].total && !p.by_table
+    assert past_of([1, 2, 3], 7).is_none()
+}
+
+test "the daily task has no special rights and only starts the installed copy" {
+    let xml = daily_xml("PC\\Ann & <Bob>")
+    assert xml.contains("<UserId>PC\\Ann &amp; &lt;Bob&gt;</UserId>")
+    assert xml.contains("<RunLevel>LeastPrivilege</RunLevel>")
+    assert xml.contains("<Command>\"C:\\Program Files\\Grew\\grew.exe\"</Command><Arguments>--daily</Arguments>")
 }
 
 test "the task runs one fixed command from a protected folder" {
