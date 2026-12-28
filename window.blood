@@ -4,17 +4,35 @@ namespace grew
 
 pub const DRIVE: str = "C:"
 priv const MOST_ITEMS: u64 = 200
+/// The most results looked through to find some the user can open.
+priv const MOST_CHECKED: u64 = 25_600
+priv const MOST_HISTORY: u64 = 100
 priv const GIVE_UP_NS: u64 = 120_000_000_000
 priv const SETUP_GIVE_UP_NS: u64 = 30_000_000_000
+/// Two clicks closer together than this open something, as in Windows.
+priv const DOUBLE_CLICK_NS: u64 = 500_000_000
+/// How long the full index stays in memory after a search is closed.
+priv const KEEP_INDEX_SECS: i64 = 20
+/// Points per notch of the mouse wheel come from the UI library; this is only a first guess of the
+/// list's height, until the mouse is over it.
+priv const FIRST_VIEW: f32 = 480.0
 
 @derive(Copy, Eq)
-pub enum Tab { Folders, Growth, Files }
+pub enum Tab { Browse, Growth, Files }
 
 @derive(Copy, Eq)
 pub enum Phase { Idle, Asking, SettingUp, Scanning }
 
 @derive(Eq)
-pub enum Msg { Open(u32), Up, Show(Tab), Search(str), OpenFirst, Focus, Scan(bool), Ask, Tick, Forget, Recheck }
+pub enum Msg {
+    /// Opens a folder by its path, or by its row in the scan.
+    Go(str), Open(u32), Back, Ahead, Up, Reload
+    /// A click on a line of the list; two open it.
+    Pick(u32), OpenPicked, Reveal(u32), Step(i32), Edge(bool)
+    Wheel(f32, f32), Thumb(f32, f32), Drop, Fit(f32)
+    SortBy(Sort), Hidden, Show(Tab), Search(str), Clear, Focus
+    Scan(bool), Ask, Tick, Forget, Recheck, Release(u64)
+}
 
 @derive(Copy)
 pub struct Item { is_file: bool, at: u32, size: u64 }
@@ -22,20 +40,51 @@ pub struct Item { is_file: bool, at: u32, size: u64 }
 /// The folder to open for it: itself, or the one a file is in.
 pub fn Item.folder(it: Item, s: Snapshot) -> u32 { if it.is_file { s.big[it.at.to_u64()].folder } else { it.at } }
 
+pub struct FullIndex {
+    bytes: Vec<u8>
+    shape: IndexShape
+}
+
 pub struct State {
     /// Where scans are saved.
     dir: str = ""
     shot: Option<Snapshot> = .None
     /// When the shown scan was made, for people.
     when: str = ""
-    folder: u32 = 0
-    tab: Tab = .Folders
-    items: Vec<Item> = []
+    places: Vec<Place> = []
+    /// The open folder, such as `C:\Users`.
+    place: str = "C:"
+    back: Vec<str> = []
+    ahead: Vec<str> = []
+    /// Windows doesn't let the user open this folder.
+    closed: bool = false
+    tab: Tab = .Browse
+    sort: Sort = .Name
+    reversed: bool = false
+    show_hidden: bool = false
+    /// The lines of the list: a folder's contents, results or large files.
+    things: Vec<Thing> = []
+    /// What the bars compare with.
+    largest: u64 = 1
+    picked: Option<u32> = .None
+    picked_ns: u64 = 0
+    /// How far down the list is, and how much of it shows, in points.
+    y: f32 = 0.0
+    view: f32 = FIRST_VIEW
+    /// The scroll bar is being dragged.
+    dragging: bool = false
     /// While this isn't blank, its results replace the open tab.
     query: str = ""
     searching: bool = false
-    /// How many results there are, listed or not.
-    found: u64 = 0
+    /// There are more results than listed.
+    more: bool = false
+    /// The search covers every file, not only what the small scan knows.
+    every_file: bool = false
+    index: Option<FullIndex> = .None
+    /// Counts searches, so that only the last one's timer frees the index.
+    turn: u64 = 0
+    /// Folders the user can and can't reach.
+    known: Map<str, bool> = Map.new()
     /// Worked out when its tab is first opened.
     growth: Option<Growth> = .None
     growth_since: str = ""
@@ -66,40 +115,158 @@ pub fn list_items(s: Snapshot, folder: u32, all_files: bool) -> Vec<Item> {
         if all_files || s.big[i].folder == folder { items.push(Item { is_file: true, at: i.to_u32(), size: s.big[i].disk }) }
     }
     items.sort_by { a, b => b.size.cmp(a.size) }
-    items.truncate(MOST_ITEMS)
     move items
 }
 
-priv fn State.refresh(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
-    let items: Vec<Item> = []
+/// The height of a line. Lists from all over the drive also say where each thing is.
+pub fn State.line(s: State) -> f32 { if s.anywhere() { 44.0 } else { 30.0 } }
+
+pub fn State.anywhere(s: State) -> bool { s.searching || s.tab == .Files }
+
+/// The furthest the list can scroll.
+pub fn State.end(s: State) -> f32 { std.num.max(s.things.len().to_f32() * s.line() - s.view, 0.0) }
+
+priv fn State.scroll_to(mut s: State, y: f32) { s.y = std.num.clamp(y, 0.0, s.end()) }
+
+/// Scrolls just enough to show line `i`.
+priv fn State.reveal_line(mut s: State, i: u64) {
+    let top = i.to_f32() * s.line()
+    if top < s.y { s.scroll_to(top) } else if top + s.line() > s.y + s.view { s.scroll_to(top + s.line() - s.view) }
+}
+
+/// The path of a line.
+pub fn State.path_of(s: State, i: u64) -> str {
+    let t = s.things[i]
+    join_path(if s.anywhere() { t.folder } else { s.place }, t.name)
+}
+
+/// Fills the list again for what is open now.
+priv fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let words = search_words(s.query)
     s.searching = !words.is_empty()
-    if s.shot is .Some(shot) {
-        if s.searching {
-            items = search(shot, words)
-            s.found = items.len()
-            items.truncate(MOST_ITEMS)
-        } else if s.tab != .Growth { items = list_items(shot, s.folder, s.tab == .Files) }
+    s.picked = .None
+    s.more = false
+    s.closed = false
+    if s.searching {
+        s.find(words)
+    } else if s.tab == .Browse {
+        s.list_place()
+    } else if s.tab == .Files {
+        let items: Vec<Item> = if s.shot is .Some(shot) { list_items(shot, 0, true) } else { [] }
+        s.list_scan(items)
+    } else {
+        s.things = []
+        if !s.compared { s.find_growth() }
     }
-    s.items = move items
-    if s.tab == .Growth && !s.compared { s.find_growth() }
+    s.largest = 1
+    for t in s.things { s.largest = std.num.max(s.largest, t.size) }
+    s.date_things()
+    s.scroll_to(s.y)
 }
 
-/// `2026-12-28 01:11` in the PC's time zone.
+priv fn State.list_place(mut s: State) needs { Win } {
+    let things: Vec<Thing> = []
+    if read_folder(s.place, s.show_hidden) is .Some(found) { things = move found } else { s.closed = true }
+    if s.shot is .Some(shot) { add_sizes(mut things, s.place, shot) }
+    s.things = sort_things(move things, s.sort, s.reversed)
+}
+
+/// Lists entries of the small scan, leaving out what is gone or can't be reached.
+priv fn State.list_scan(mut s: State, items: Vec<Item>) needs { Win } {
+    let things: Vec<Thing> = []
+    if s.shot is .Some(shot) {
+        for it in items {
+            if things.len() == MOST_ITEMS { break }
+            let at = it.at.to_u64()
+            let folder = if it.is_file { shot.path(it.folder(shot).to_u64()) } else { shot.place(at) }
+            let name = if it.is_file { shot.file_name(at) } else { shot.name(at) }
+            if !can_reach(folder, mut s.known) || !is_there(join_path(folder, name)) { continue }
+            things.push(Thing { name: move name, folder: move folder, is_folder: !it.is_file, size: it.size })
+        }
+    }
+    s.things = move things
+}
+
+/// Reads the full index into memory. The scanner leaves it where only administrators can write.
+priv fn State.load_index(mut s: State) needs { std.sys.Fs } {
+    if s.index.is_some() { return }
+    let bytes = std.sys.Fs.read(TASK_INDEX) ?? []
+    if index_shape(bytes) is .Some(shape) { s.index = .Some(FullIndex { bytes: move bytes, shape }) }
+}
+
+/// Searches every file, or what the small scan knows when there is no full index.
+priv fn State.find(mut s: State, words: Vec<Vec<u8>>) needs { Win, std.sys.Fs, std.tasks.Tasks } {
+    s.load_index()
+    s.every_file = s.index.is_some()
+    let things: Vec<Thing> = []
+    if s.index is .Some(full) {
+        let b = full.bytes.view_of()
+        let most = MOST_ITEMS * 2
+        loop {
+            let hits = search_index(b, full.shape, words, Query { most, hidden: s.show_hidden })
+            things = []
+            for h in hits.best {
+                if things.len() == MOST_ITEMS { break }
+                let slot = h.slot.to_u64()
+                if slot == ROOT_RECORD { continue }
+                let path = index_path(b, full.shape, slot)
+                let folder = folder_of(path)
+                if !can_reach(folder, mut s.known) || !is_there(path) { continue }
+                let is_folder = index_is_folder(b, full.shape, slot)
+                // A folder that opens for nobody but Windows isn't worth showing either.
+                if is_folder && !can_reach(path, mut s.known) { continue }
+                things.push(Thing {
+                    name: path[if folder.is_empty() { 0 } else { folder.len() + 1 }..].clone(), folder: move folder, is_folder
+                    // Zero means it fits inside the file table, or is only online, not that it is empty.
+                    size: index_size(b, full.shape, slot), sized: index_size(b, full.shape, slot) > 0
+                    changed: index_changed(b, full.shape, slot)
+                })
+            }
+            s.more = hits.count > hits.best.len() || things.len() == MOST_ITEMS
+            if things.len() == MOST_ITEMS || hits.count <= most || most >= MOST_CHECKED { break }
+            most *= 4
+        }
+        s.things = move things
+        return
+    }
+    let items: Vec<Item> = if s.shot is .Some(shot) { search(shot, words) } else { [] }
+    s.list_scan(items)
+    s.more = s.things.len() == MOST_ITEMS
+}
+
+/// Writes out when things changed, in the PC's time zone.
+priv fn State.date_things(mut s: State) needs { std.sys.Clock } {
+    let day: u32 = 0
+    let shift: i64 = 0
+    for t in mut s.things {
+        if t.changed == 0 { continue }
+        // Summer time makes the shift depend on the day.
+        if t.changed / 86_400 != day {
+            day = t.changed / 86_400
+            shift = std.sys.Clock.zone_offset(std.time.Timestamp { ns: t.changed.to_i64() * 1_000_000_000 }) ?? 0
+        }
+        t.when = time_text(t.changed.to_i64() + shift)
+    }
+}
+
+/// `2026-12-28 01:11`, from seconds since 1970.
+pub fn time_text(seconds: i64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    "${text[0..10]} ${text[11..16]}"
+}
+
+/// A moment in the PC's time zone.
 priv fn local_time(taken: u64) -> str needs { std.sys.Clock } {
-    let utc: i64 = taken.to_i64() * 1_000_000_000
-    let shift = std.sys.Clock.zone_offset(std.time.Timestamp { ns: utc }) ?? 0
-    let local = std.time.format_rfc3339(std.time.Timestamp { ns: utc + shift * 1_000_000_000 })
-    "${local[0..10]} ${local[11..16]}"
+    let shift = std.sys.Clock.zone_offset(std.time.Timestamp { ns: taken.to_i64() * 1_000_000_000 }) ?? 0
+    time_text(taken.to_i64() + shift)
 }
 
-/// Shows a scan, staying in the folder that was open.
-priv fn State.show(mut s: State, move shot: Snapshot) needs { std.sys.Fs, std.sys.Clock } {
-    let folder: u32 = 0
-    if s.shot is .Some(before) { folder = follow(before, s.folder, shot) }
-    s.folder = folder
+/// Shows a scan, staying in the folder that is open.
+priv fn State.show(mut s: State, move shot: Snapshot) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     s.when = local_time(shot.taken)
     s.shot = .Some(move shot)
+    s.index = .None
+    s.known = Map.new()
     s.growth = .None
     s.compared = false
     s.refresh()
@@ -128,15 +295,20 @@ priv fn read_snapshot(path: str) -> Option<Snapshot> needs { std.sys.Fs } {
     Snapshot.decode(bytes)
 }
 
-pub fn State.load_last(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+pub fn State.load_last(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let newest: u64 = 0
     for d in s.saved_days() { newest = std.num.max(newest, d) }
-    if newest == 0 { return }
-    if read_snapshot(s.day_file(newest)) is .Some(shot) { s.show(move shot) }
+    if newest > 0 {
+        if read_snapshot(s.day_file(newest)) is .Some(shot) {
+            s.show(move shot)
+            return
+        }
+    }
+    s.refresh()
 }
 
 /// Compares the shown scan with an older one made the same way.
-priv fn State.find_growth(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+priv fn State.find_growth(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } {
     s.compared = true
     let days = s.saved_days()
     let found: Option<Growth> = .None
@@ -144,7 +316,14 @@ priv fn State.find_growth(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
         for day in compare_order(days, shot.taken / 86_400) {
             if read_snapshot(s.day_file(day)) is .Some(old) {
                 if old.by_table == shot.by_table {
-                    found = .Some(compare(old, shot))
+                    let g = compare(old, shot)
+                    let kept: Vec<Change> = []
+                    let changes = std.mem.take(mut g.changes)
+                    for c in move changes {
+                        if can_reach(shot.path(c.folder.to_u64()), mut s.known) { kept.push(move c) }
+                    }
+                    g.changes = move kept
+                    found = .Some(move g)
                     break
                 }
             }
@@ -192,7 +371,7 @@ priv fn State.start_walk(mut s: State) needs { Win, std.sys.Fs } {
 }
 
 /// Picks up the scanner's result once it is there.
-priv fn State.check_scan(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+priv fn State.check_scan(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let waited = std.perf.now_ns() - s.scan_start
     s.seconds = waited / 1_000_000_000
     let now = stamp(s.result)
@@ -229,43 +408,180 @@ priv fn State.check_setup(mut s: State) needs { Win, std.sys.Fs } {
         s.fail("The permission couldn't be set up. You can scan without it, which takes a few times longer.")
     }
 }
+
 /// Opens a folder, leaving any search.
-priv fn State.open(mut s: State, row: u32) needs { std.sys.Fs, std.sys.Clock } {
-    s.folder = row
-    s.tab = .Folders
+priv fn State.go(mut s: State, move path: str) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if path != s.place {
+        s.back.push(s.place.clone())
+        if s.back.len() > MOST_HISTORY { let _ = try s.back.remove(0) }
+        s.ahead = []
+    }
+    s.arrive(move path)
+}
+
+priv fn State.arrive(mut s: State, move path: str) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    s.place = move path
+    s.tab = .Browse
     s.query = ""
+    s.y = 0.0
+    s.problem = ""
     s.refresh()
 }
 
-priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, std.sys.Fs, std.sys.Clock } {
+/// Picks the thing with this name in the open folder.
+priv fn State.pick_name(mut s: State, name: str) {
+    for i in 0..s.things.len() {
+        if s.things[i].name == name {
+            s.picked = .Some(i.to_u32())
+            s.reveal_line(i)
+            return
+        }
+    }
+}
+
+priv fn State.open_line(mut s: State, i: u64) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if i >= s.things.len() { return }
+    let path = s.path_of(i)
+    if s.things[i].is_folder {
+        s.go(move path)
+    } else if !open_file(path, folder_of(path)) {
+        s.problem = "Windows couldn't open ${s.things[i].name}."
+    } else {
+        s.problem = ""
+    }
+}
+
+/// Moves the highlight by some lines, or to the first or last.
+priv fn State.step(mut s: State, by: i64) {
+    if s.things.is_empty() { return }
+    let last = s.things.len().to_i64() - 1
+    let at = if s.picked is .Some(p) { p.to_i64() + by } else if by < 0 { last } else { 0 }
+    let to = std.num.clamp(at, 0, last)
+    s.picked = .Some(to.to_u32())
+    s.reveal_line(to.to_u64())
+}
+
+/// Frees the full index some time after a search is closed.
+priv fn State.rest(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.turn += 1
+    if s.index.is_some() && !s.searching { cmds.after(std.time.seconds(KEEP_INDEX_SECS), .Release(s.turn)) }
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match move msg {
-        .Open(row) => s.open(row)
+        .Go(path) => {
+            s.go(move path)
+            s.rest(mut cmds)
+        }
+        .Open(row) => {
+            let path: Option<str> = if s.shot is .Some(shot) { .Some(shot.path(row.to_u64())) } else { .None }
+            if path is .Some(p) { s.go(move p) }
+        }
+        .Back => {
+            let last = s.back.len()
+            if last == 0 { return }
+            let from = s.place.clone()
+            let to = s.back[last - 1].clone()
+            s.back.truncate(last - 1)
+            s.ahead.push(from.clone())
+            s.arrive(move to)
+            // Coming back up, the folder just left is easy to find again.
+            if folder_of(from) == s.place { s.pick_name(from[s.place.len() + 1..]) }
+        }
+        .Ahead => {
+            let last = s.ahead.len()
+            if last == 0 { return }
+            let to = s.ahead[last - 1].clone()
+            s.ahead.truncate(last - 1)
+            s.back.push(s.place.clone())
+            s.arrive(move to)
+        }
         .Up => {
-            let up = s.folder
-            if s.shot is .Some(shot) { up = shot.rows[s.folder.to_u64()].parent }
-            if !s.searching && s.tab == .Folders && s.folder != 0 {
-                s.folder = up
-                s.refresh()
+            let up = folder_of(s.place)
+            if s.anywhere() || s.tab != .Browse || up.is_empty() { return }
+            let name = s.place[up.len() + 1..].clone()
+            s.go(move up)
+            s.pick_name(name)
+        }
+        .Reload => {
+            s.known = Map.new()
+            s.refresh()
+        }
+        .Pick(i) => {
+            let now = std.perf.now_ns()
+            let again = s.picked == .Some(i) && now - s.picked_ns < DOUBLE_CLICK_NS
+            s.picked = .Some(i)
+            s.picked_ns = if again { 0 } else { now }
+            if again {
+                s.open_line(i.to_u64())
+                s.rest(mut cmds)
             }
+        }
+        .OpenPicked => {
+            // Enter in the search box opens the first result.
+            let i: Option<u32> = if s.picked.is_none() && s.searching { .Some(0) } else { s.picked }
+            if i is .Some(at) { s.open_line(at.to_u64()) }
+            s.rest(mut cmds)
+        }
+        .Reveal(i) => {
+            if i.to_u64() >= s.things.len() { return }
+            let name = s.things[i.to_u64()].name.clone()
+            let folder = s.things[i.to_u64()].folder.clone()
+            s.go(move folder)
+            s.pick_name(name)
+            s.rest(mut cmds)
+        }
+        .Step(by) => s.step(by.to_i64())
+        .Edge(last) => {
+            let all = s.things.len().to_i64()
+            if s.picked.is_none() { s.picked = .Some(0) }
+            s.step(if last { all } else { -all })
+        }
+        .Wheel(dy, view) => {
+            s.view = view
+            s.scroll_to(s.y + dy)
+        }
+        .Drop => s.dragging = false
+        .Thumb(part, view) => {
+            s.dragging = true
+            s.view = view
+            s.scroll_to(part * s.things.len().to_f32() * s.line() - view / 2.0)
+        }
+        .Fit(view) => {
+            s.view = view
+            s.scroll_to(s.y)
+        }
+        .SortBy(sort) => {
+            s.reversed = s.sort == sort && !s.reversed
+            s.sort = sort
+            s.y = 0.0
+            s.refresh()
+        }
+        .Hidden => {
+            s.show_hidden = !s.show_hidden
+            s.refresh()
         }
         .Show(tab) => {
             s.tab = tab
             s.query = ""
+            s.y = 0.0
             s.refresh()
+            s.rest(mut cmds)
         }
         .Search(query) => {
             s.query = move query
+            s.y = 0.0
             s.refresh()
+            s.rest(mut cmds)
         }
-        .OpenFirst => {
-            let row: Option<u32> = .None
-            if s.searching && s.items.len() > 0 {
-                let it = s.items[0]
-                if s.shot is .Some(shot) { row = .Some(it.folder(shot)) }
-            }
-            if row is .Some(r) { s.open(r) }
+        .Clear => {
+            s.query = ""
+            s.y = 0.0
+            s.refresh()
+            s.rest(mut cmds)
         }
-        .Focus => cmds.focus(ui.key("root").child("head").child("search"))
+        .Release(turn) => { if turn == s.turn { s.index = .None } }
+        .Focus => cmds.focus(ui.key("root").child("main").child("head").child("search"))
         .Scan(fast) => {
             if s.phase != .Idle { return }
             s.problem = ""
@@ -301,6 +617,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
         .Recheck => s.ready = scanner_ready()
     }
 }
+
 priv fn data_home() -> str needs { std.sys.Env } { std.os.env("LOCALAPPDATA") ?? "." }
 
 /// The account the task will run as, PC\name.
@@ -310,12 +627,16 @@ priv fn account() -> str needs { std.sys.Env } {
     "$domain\\$name"
 }
 
-/// Opens the window and stays until it is closed.
-pub fn run_window() -> u8 needs { Win, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+/// Opens the window, in the user's own folder unless another is given, and stays until it is closed.
+pub fn run_window(folder: str) -> u8 needs { Win, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     // Drawing in software skips loading the graphics driver: less memory, and it opens sooner.
     let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_PREFER_WARP"), std.sys.utf8_to_utf16_nul("1"))
     let base = data_home()
-    let s = State { dir: "$base\\grew", user: account(), ready: scanner_ready() }
+    let places = find_places()
+    let asked = folder.replace("/", "\\")
+    while asked.ends_with("\\") { asked = asked[0..asked.len() - 1].clone() }
+    let place = if !asked.is_empty() { move asked } else if places.is_empty() { DRIVE.clone() } else { places[0].path.clone() }
+    let s = State { dir: "$base\\grew", user: account(), ready: scanner_ready(), places: move places, place: move place }
     s.load_last()
-    ui.app.run("Grew", 780.0, 640.0, move s, draw) { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }
+    ui.app.run("Grew", 1040.0, 700.0, move s, draw) { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }
 }

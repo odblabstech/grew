@@ -7,13 +7,15 @@ namespace grew
 
 /// Raise this when the scanner or the format of its result changes: the installed copy is then
 /// replaced, which asks for permission again.
-pub const SCANNER_VERSION: str = "1"
+pub const SCANNER_VERSION: str = "2"
 
 priv const HOME: str = "C:\\Program Files\\Grew"
 priv const TASK: str = "Grew scan"
 priv const SYSTEM: str = "C:\\Windows\\System32"
 /// Where the task leaves its result.
 pub const TASK_RESULT: str = "C:\\Program Files\\Grew\\data\\C.new"
+/// The full index, which the scanner leaves next to it.
+pub const TASK_INDEX: str = "C:\\Program Files\\Grew\\data\\C.idx"
 
 /// Whether scans can run without asking.
 pub fn scanner_ready() -> bool needs { std.sys.Fs } {

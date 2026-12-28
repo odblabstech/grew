@@ -449,7 +449,7 @@ priv fn small_index() -> Vec<u8> {
 priv fn found_in(b: [u8], query: str) -> Vec<str> needs { std.tasks.Tasks } {
     let out: Vec<str> = []
     if index_shape(b) is .Some(s) {
-        for h in search_index(b, s, search_words(query), 50).best { out.push(index_path(b, s, h.slot.to_u64())) }
+        for h in search_index(b, s, search_words(query), Query { most: 50 }).best { out.push(index_path(b, s, h.slot.to_u64())) }
     }
     move out
 }
@@ -475,7 +475,7 @@ test "every name of a hard-linked file is found" {
         assert found_in(b, "second") == ["C:\\Videos\\Summer Trip\\second.exe"]
         assert found_in(b, "third") == ["C:\\third.exe"]
         assert found_in(b, "videos other") == ["C:\\Videos\\other name.iso"]
-        for h in search_index(b, s, search_words(".exe"), 9).best {
+        for h in search_index(b, s, search_words(".exe"), Query { most: 9 }).best {
             assert index_file(b, s, h.slot.to_u64()) == 56
             assert index_size(b, s, h.slot.to_u64()) == 8192
         }
@@ -534,4 +534,140 @@ test "file times count from 1970" {
     assert unix_seconds(116444736000000000) == 0
     assert unix_seconds(116444736010000000) == 1
     assert unix_seconds(0) == 0
+}
+
+priv fn sorted(names: [str]) -> str {
+    let things: Vec<Thing> = []
+    for n in names { things.push(Thing { name: n.clone() }) }
+    let out = ""
+    for t in sort_things(move things, .Name, false) { out.push("${t.name} ") }
+    move out
+}
+
+test "names sort as people expect" {
+    assert sorted(["b10", "B9", "a", "b1"]) == "a b1 B9 b10 "
+    assert sorted(["x02", "x1", "x3"]) == "x1 x02 x3 "
+    assert sorted(["zeta", "\u{C1}rbol", "azul"]) == "\u{C1}rbol azul zeta "
+    assert sorted(["img", "img 2", "img 12"]) == "img img 2 img 12 "
+}
+
+/// The name on a line after sorting three things.
+priv fn line_of(at: u64, sort: Sort, reversed: bool) -> str {
+    let a = Thing { name: "small", is_folder: true, size: 5, changed: 30 }
+    let b = Thing { name: "large.bin", size: 50, changed: 20 }
+    let c = Thing { name: "new.txt", size: 1, changed: 40 }
+    sort_things([move a, move b, move c], sort, reversed)[at].name.clone()
+}
+
+test "folders stay on top except by size" {
+    assert line_of(0, .Name, false) == "small"
+    assert line_of(0, .Name, true) == "small"
+    assert line_of(0, .Changed, false) == "small"
+    assert line_of(0, .Size, false) == "large.bin"
+    assert line_of(0, .Size, true) == "new.txt"
+    assert line_of(1, .Changed, false) == "new.txt"
+    assert line_of(1, .Changed, true) == "large.bin"
+}
+
+test "paths come apart and together" {
+    assert folder_of("C:\\Users\\Ana") == "C:\\Users"
+    assert folder_of("C:\\Users") == "C:"
+    assert folder_of("C:") == ""
+    assert join_path("C:", "Users") == "C:\\Users"
+    assert join_path("", "C:") == "C:"
+}
+
+test "small files show a size too" {
+    assert file_size(0) == "0 B"
+    assert file_size(1023) == "1023 B"
+    assert file_size(2048) == "2 KB"
+    assert file_size(5_242_880) == "5 MB"
+}
+
+test "a folder finds its sizes in the scan, whatever the capitals" {
+    let s = scan_of(["Users/Ana/film.mkv=900", "Users/Bo/a.iso=300"])
+    let .Some(row) = s.row_at("c:\\users") else { assert false; return }
+    assert s.name(row) == "Users"
+    assert s.row_at("C:\\Nowhere").is_none()
+    assert s.row_at("D:\\Users").is_none()
+    let things: Vec<Thing> = [
+        Thing { name: "Ana", is_folder: true, sized: false }, Thing { name: "New", is_folder: true, sized: false }
+        Thing { name: "Bo", is_folder: true, is_link: true, sized: false }
+    ]
+    add_sizes(mut things, "C:\\Users", s)
+    assert things[0].sized && things[0].size > 0
+    assert !things[1].sized
+    assert !things[2].sized
+}
+
+test "a real folder is listed live, and a missing one is refused" {
+    provide { std.sys.Host, Win } {
+        let dir = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path().replace("/", "\\")
+        std.sys.write_text("$path\\note 2.txt", "hello")?
+        std.sys.Fs.make_dir_all("$path\\inner")?
+        let .Some(found) = read_folder(path, false) else { assert false; return }
+        let things = sort_things(move found, .Name, false)
+        assert things.len() == 2
+        assert things[0].name == "inner" && things[0].is_folder && !things[0].sized
+        assert things[1].name == "note 2.txt" && things[1].size == 5 && things[1].changed > 1_700_000_000
+        let known: Map<str, bool> = Map.new()
+        assert can_reach("$path\\inner", mut known)
+        assert !can_reach("$path\\absent\\deeper", mut known)
+        assert is_there("$path\\note 2.txt") && !is_there("$path\\note 3.txt")
+        assert read_folder("$path\\absent", true).is_none()
+    }
+}
+
+/// Marks a file record as hidden by adding the attribute that holds a file's basics.
+priv fn hide(mut b: Vec<u8>, at: u64) {
+    put(mut b, at, 0x10, 4)
+    put(mut b, at + 4, 96, 4)
+    put(mut b, at + 20, 24, 2)
+    put(mut b, at + 24 + 32, 2, 4)
+    put(mut b, at + 96, 0xFFFFFFFF, 4)
+}
+
+test "the best names come first, then the largest" {
+    provide { std.tasks.PoolTasks } {
+        let p = IndexPart {}
+        feed_index(mut p, 5, record(0, true, 5, ".", 0))
+        feed_index(mut p, 20, record(0, true, 5, "note", 0))
+        feed_index(mut p, 21, record(0, false, 20, "video 2.mkv", 900_000))
+        feed_index(mut p, 22, record(0, false, 5, "note 2.txt", 4096))
+        feed_index(mut p, 23, record(0, false, 5, "2nd note.txt", 8192))
+        feed_index(mut p, 24, record(0, false, 5, "my notes.zip", 500_000))
+        let b = build_index([move p], 64, 'C')
+        assert found_in(b, "note 2") == ["C:\\note 2.txt", "C:\\2nd note.txt", "C:\\note\\video 2.mkv"]
+        assert found_in(b, "note") == ["C:\\note", "C:\\note 2.txt", "C:\\my notes.zip", "C:\\2nd note.txt"]
+        // Keeping only a few must not lose the best.
+        let .Some(s) = index_shape(b) else { assert false; return }
+        let one = search_index(b, s, search_words("note 2"), Query { most: 1 })
+        assert one.best[0].slot == 22 && one.count == 3
+    }
+}
+
+test "search leaves out what is hidden, and all inside it" {
+    provide { std.tasks.PoolTasks } {
+        let p = IndexPart {}
+        let root = record(0, true, 5, ".", 0)
+        // Windows marks the drive's top as hidden; that must not hide everything.
+        hide(mut root, 208)
+        feed_index(mut p, 5, move root)
+        let secret = record(0, true, 5, "AppData", 0)
+        hide(mut secret, 208)
+        feed_index(mut p, 20, move secret)
+        feed_index(mut p, 21, record(0, true, 20, "Local", 0))
+        feed_index(mut p, 22, record(0, false, 21, "inner note.txt", 4096))
+        feed_index(mut p, 23, record(0, false, 5, "note.txt", 4096))
+        let b = build_index([move p], 64, 'C')
+        let .Some(s) = index_shape(b) else { assert false; return }
+        let words = search_words("note")
+        assert search_index(b, s, words, Query { most: 9, hidden: false }).count == 1
+        assert search_index(b, s, words, Query { most: 9, hidden: true }).count == 2
+        assert index_path(b, s, 22) == "C:\\AppData\\Local\\inner note.txt"
+        assert index_is_folder(b, s, 21) && !index_is_folder(b, s, 22)
+        assert !index_is_hidden(b, s, 5)
+    }
 }

@@ -1,0 +1,238 @@
+/// Lists a folder as it is right now, and says what the user can reach.
+namespace grew
+
+priv const LIST_BYTES: u64 = 65536
+priv const HIDDEN: u32 = 2
+priv const MISSING: u32 = 0xFFFF_FFFF
+
+/// One line of a list: a file or folder.
+pub struct Thing {
+    name: str
+    /// The folder it is in; empty when that is the open one.
+    folder: str = ""
+    is_folder: bool = false
+    /// A shortcut to another folder, made with a junction or symbolic link.
+    is_link: bool = false
+    hidden: bool = false
+    size: u64 = 0
+    /// Folder sizes come from the last scan, which may not know them.
+    sized: bool = true
+    /// Seconds since 1970, and the same for people.
+    changed: u32 = 0
+    when: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Sort { Name, Changed, Size }
+
+/// The things in a folder, or `.None` when Windows doesn't let the user open it.
+pub fn read_folder(path: str, show_hidden: bool) -> Option<Vec<Thing>> needs { Win } {
+    let .Some(h) = browse_folder(wide_path(path)) else { return .None }
+    let out: Vec<Thing> = []
+    let buf = Vec.filled<u8>(LIST_BYTES, 0)
+    while Win.info(h, CLASS_FULL_DIR, mut buf, LIST_BYTES.to_u32()) != 0 {
+        let at: u64 = 0
+        loop {
+            let e = Entry.read(buf, at)
+            let hidden = std.bytes.load_u32_le(buf, at + 56) & HIDDEN != 0
+            if !(e.kind == .Folder && e.is_dots(buf)) && (show_hidden || !hidden) {
+                let name = Vec.with_capacity<u8>(e.name_bytes)
+                push_name(mut name, buf, e.name_at, e.name_bytes)
+                let is_folder = e.kind != .File
+                out.push(Thing {
+                    name: readable(name), is_folder, is_link: e.kind == .Link, hidden
+                    size: if is_folder { 0 } else { std.bytes.load_u64_le(buf, at + 40) }
+                    sized: !is_folder
+                    changed: unix_seconds(std.bytes.load_u64_le(buf, at + 24))
+                })
+            }
+            if e.next == 0 { break }
+            at = e.next
+        }
+    }
+    let _ = Win.close(h)
+    .Some(move out)
+}
+
+/// Whether the user may see what is in this folder.
+pub fn can_open(path: str) -> bool needs { Win } {
+    let .Some(h) = browse_folder(wide_path(path)) else { return false }
+    let _ = Win.close(h)
+    true
+}
+
+/// Whether something is still there.
+pub fn is_there(path: str) -> bool needs { Win } { Win.attributes(wide_path(path)) != MISSING }
+
+/// `C:\Users` and `Ana` make `C:\Users\Ana`.
+pub fn join_path(folder: str, name: str) -> str {
+    if folder.is_empty() { name.clone() } else { "$folder\\$name" }
+}
+
+/// The folder a path is in, or empty for a drive.
+pub fn folder_of(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '\\' { return path[0..i].clone() }
+    }
+    ""
+}
+
+/// Whether the folder and all those above it can be opened, so the user could have browsed there.
+/// `known` remembers the answers.
+pub fn can_reach(path: str, mut known: Map<str, bool>) -> bool needs { Win } {
+    if path.is_empty() { return true }
+    if known.lookup(path) is .Some(answer) { return answer }
+    let answer = can_reach(folder_of(path), mut known) && can_open(path)
+    known.insert(path.clone(), answer)
+    answer
+}
+
+/// Orders names as people do: no difference between capitals or accents, and 9 before 10.
+pub fn by_name(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        if is_digit(a[i]) && is_digit(b[k]) {
+            while i < a.len() && a[i] == '0' { i += 1 }
+            while k < b.len() && b[k] == '0' { k += 1 }
+            let (x, y) = (digits_end(a, i), digits_end(b, k))
+            // Without leading zeros, the longer number is the larger one.
+            if x - i != y - k { return (x - i).cmp(y - k) }
+            let order = std.bytes.cmp(a[i..x], b[k..y])
+            if order != .Equal { return order }
+            i = x
+            k = y
+            continue
+        }
+        if a[i] != b[k] { return a[i].cmp(b[k]) }
+        i += 1
+        k += 1
+    }
+    (a.len() - i).cmp(b.len() - k)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn digits_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_digit(b[i]) { i += 1 }
+    i
+}
+
+/// Sorts a list. Folders stay on top, except by size, where the largest thing matters most.
+pub fn sort_things(move things: Vec<Thing>, sort: Sort, reversed: bool) -> Vec<Thing> {
+    let keys: Vec<Vec<u8>> = []
+    let order: Vec<u32> = []
+    for i in 0..things.len() {
+        let key: Vec<u8> = []
+        push_plain(mut key, std.bytes.of_str(things[i].name))
+        keys.push(move key)
+        order.push(i.to_u32())
+    }
+    order.sort_by { x, y =>
+        let (i, k) = (x.to_u64(), y.to_u64())
+        if sort != .Size && things[i].is_folder != things[k].is_folder {
+            if things[i].is_folder { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            let (p, q) = if reversed { (k, i) } else { (i, k) }
+            let first = match sort {
+                .Name => std.Ordering.Equal
+                .Changed => things[q].changed.cmp(things[p].changed)
+                .Size => things[q].size.cmp(things[p].size)
+            }
+            if first != .Equal { first } else if sort == .Name { by_name(keys[p], keys[q]) } else { by_name(keys[i], keys[k]) }
+        }
+    }
+    let slots: Vec<Option<Thing>> = []
+    for t in move things { slots.push(.Some(move t)) }
+    let out: Vec<Thing> = []
+    for o in order { if std.mem.take(mut slots[o.to_u64()]) is .Some(t) { out.push(move t) } }
+    move out
+}
+
+/// A file's size: unlike `size`, small ones count too.
+pub fn file_size(bytes: u64) -> str {
+    if bytes >= 1_048_576 { return size(bytes) }
+    if bytes >= 1024 { "${bytes / 1024} KB" } else { "$bytes B" }
+}
+
+/// The row of a folder in a scan, by its path.
+pub fn Snapshot.row_at(s: Snapshot, path: str) -> Option<u64> {
+    let parts = path.split("\\")
+    if s.rows.is_empty() || parts.is_empty() || parts[0].lower() != DRIVE.lower() { return .None }
+    let at: u64 = 0
+    for p in parts.view_of()[1..] {
+        if p.is_empty() { continue }
+        let want = p.lower()
+        let r = s.rows[at]
+        let next: Option<u64> = .None
+        for i in r.first.to_u64()..r.first.to_u64() + r.count.to_u64() {
+            if s.name(i).lower() == want {
+                next = .Some(i)
+                break
+            }
+        }
+        let .Some(n) = next else { return .None }
+        at = n
+    }
+    .Some(at)
+}
+
+/// Fills in the sizes of folders from the last scan.
+pub fn add_sizes(mut things: Vec<Thing>, path: str, s: Snapshot) {
+    let .Some(row) = s.row_at(path) else { return }
+    let r = s.rows[row]
+    let known: Map<str, u64> = Map.new()
+    for i in r.first.to_u64()..r.first.to_u64() + r.count.to_u64() { known.insert(s.name(i), s.rows[i].total) }
+    for t in mut things {
+        if !t.is_folder || t.is_link { continue }
+        if known.lookup(t.name) is .Some(total) {
+            t.size = total
+            t.sized = true
+        }
+    }
+}
+
+/// A place in the sidebar.
+pub struct Place { name: str, path: str, icon: str }
+
+priv fn special_folder(id: i32) -> str needs { Win } {
+    let out = Vec.filled<u16>(1024, 0)
+    if Win.special_folder(0, id, 0, 0, mut out) != 0 { return "" }
+    let bytes: Vec<u8> = []
+    for u in out {
+        if u == 0 { break }
+        bytes.push_u16_le(u)
+    }
+    let name: Vec<u8> = []
+    push_name(mut name, bytes, 0, bytes.len())
+    readable(name)
+}
+
+/// The user's own folders and the PC's drives.
+pub fn find_places() -> Vec<Place> needs { Win } {
+    let out: Vec<Place> = []
+    let home = special_folder(0x28)
+    if !home.is_empty() {
+        out.push(Place { name: "Home", path: home.clone(), icon: "house" })
+        out.push(Place { name: "Desktop", path: special_folder(0x10), icon: "rectangle.bottomthird.inset.filled" })
+        out.push(Place { name: "Downloads", path: "$home\\Downloads", icon: "arrow.down.circle" })
+        out.push(Place { name: "Documents", path: special_folder(5), icon: "doc" })
+        out.push(Place { name: "Pictures", path: special_folder(0x27), icon: "photo" })
+        out.push(Place { name: "Music", path: special_folder(0x0D), icon: "speaker.wave.2" })
+        out.push(Place { name: "Videos", path: special_folder(0x0E), icon: "play.fill" })
+    }
+    out.retain { p => !p.path.is_empty() }
+    let drives = Win.drives()
+    for i in 0u32..26u32 {
+        if drives & (1u32 << i) != 0 {
+            let from = i.to_u64()
+            let letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[from..from + 1].clone()
+            out.push(Place { name: "Drive $letter:", path: "$letter:", icon: "circle.lefthalf.filled" })
+        }
+    }
+    move out
+}

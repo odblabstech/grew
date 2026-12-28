@@ -1,0 +1,281 @@
+/// The explorer's part of the window: the sidebar, the path, the list and its scroll bar.
+namespace grew
+
+priv const SIDE_WIDTH: f32 = 190.0
+priv const BAR_WIDTH: f32 = 90.0
+priv const SIZE_WIDTH: f32 = 80.0
+priv const DATE_WIDTH: f32 = 125.0
+priv const ACTION_WIDTH: f32 = 28.0
+priv const TRACK_WIDTH: f32 = 12.0
+/// How many folders of a long path are shown.
+priv const MOST_CRUMBS: u64 = 4
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let l = look(mut v)
+    let root = v.style(ui.Style { bg: .Some(l.t.bg), pad: ui.Insets.all(16.0) })
+    v.row("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        draw_side(s, l, mut v)
+        v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            draw_head(s, l, mut v)
+            draw_tabs(s, l, mut v)
+            draw_problem(s, l, mut v)
+            if s.tab == .Growth && !s.searching {
+                draw_growth(s, l, mut v)
+            } else if s.things.is_empty() {
+                draw_nothing(s, l, mut v)
+            } else {
+                draw_list(s, l, mut v)
+            }
+        }
+    }
+    let none = ui.Mods {}
+    v.key(.Backspace, none, .Back)
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Right, ui.Mods { opt: true }, .Ahead)
+    v.key(.Up, ui.Mods { opt: true }, .Up)
+    v.key(.Up, none, .Step(-1))
+    v.key(.Down, none, .Step(1))
+    v.key(.PageUp, none, .Step(-page(s)))
+    v.key(.PageDown, none, .Step(page(s)))
+    v.key(.Home, none, .Edge(false))
+    v.key(.End, none, .Edge(true))
+    v.key(.Enter, none, .OpenPicked)
+    v.key(.F { n: 5 }, none, .Reload)
+    v.key(.Char { ch: 'h' }, ui.Mods { ctrl: true }, .Hidden)
+    v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .Hidden)
+    v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Focus)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Focus)
+    if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
+}
+
+priv fn page(s: State) -> i32 { std.num.max((s.view / s.line()).to_i32() - 1, 1) }
+
+priv fn draw_side(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.col("side", ui.Box { w: .Fixed(SIDE_WIDTH), h: .Fill, gap: 2.0 }) { mut v =>
+        for i in 0..s.places.len() {
+            let p = s.places[i]
+            let here = s.tab == .Browse && !s.searching && p.path.lower() == s.place.lower()
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if here { l.picked } else { l.open } }) { mut v =>
+                v.on_click(.Go(p.path.clone()))
+                mark(mut v, "icon", p.icon, 15.0, if here { l.t.accent } else { l.t.muted })
+                v.text_box("name", p.name, .Fill, .Hug, if here { l.name } else { l.file })
+            }
+        }
+        v.spacer("space", .Fill, .Fill)
+        draw_scan(s, l, mut v)
+    }
+}
+
+/// The last scan, a button for a new one, and the permission it needs.
+priv fn draw_scan(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.col("scan", ui.Box { gap: 8.0 }) { mut v =>
+        if s.shot is .Some(shot) {
+            v.text("total", "$DRIVE  ${size(shot.rows[0].total)}", l.title)
+            v.text("files", "${grouped(shot.files)} files", l.small)
+        }
+        let now = match s.phase {
+            .Idle => if s.shot.is_some() { "Scanned ${s.when}" } else { "A scan shows folder sizes." }
+            .Asking => "Waiting for your answer…"
+            .SettingUp => "Setting up the scanner…"
+            .Scanning => "Reading $DRIVE… ${s.seconds} s"
+        }
+        v.text("info", now, l.small)
+        let label = if s.phase != .Idle { "Scanning…" } else if s.shot.is_some() { "Scan again" } else { "Scan" }
+        ui.kit.button(mut v, "scan", label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.phase != .Idle }, .Dark, .Scan(true))
+        if s.phase == .Idle {
+            if s.ready {
+                ui.kit.button(mut v, "forget", "Remove permission", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Forget)
+            } else {
+                v.text("ask", "Windows will ask once.", l.small)
+            }
+        }
+    }
+}
+
+priv fn draw_head(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { h: .Fixed(34.0), align: .Center, gap: 6.0 }) { mut v =>
+        ui.kit.icon_button(mut v, "back", "Back", "chevron.left", .Sm, if s.back.is_empty() { .Ghost } else { .Secondary }, .Dark, .Back)
+        ui.kit.icon_button(mut v, "ahead", "Forward", "chevron.right", .Sm, if s.ahead.is_empty() { .Ghost } else { .Secondary }, .Dark, .Ahead)
+        ui.kit.icon_button(mut v, "up", "Up one folder", "arrow.up", .Sm, if folder_of(s.place).is_empty() { .Ghost } else { .Secondary }, .Dark, .Up)
+        draw_crumbs(s, l, mut v)
+        let id = v.scope_id().child("search")
+        let field = v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id, font: ui.Font.sized(13.0, 0)
+            bg: .Some(l.t.surface), color: .Some(l.t.text), border_w: 1.0, border: .Some(l.t.border)
+        })
+        v.field("search", "Search $DRIVE (Ctrl+F)", s.query, ui.FieldSpec { w: .Fixed(230.0), h: .Fixed(32.0), style: field }) { move text => .Search(move text) }
+        v.on_key(.Enter, ui.Mods {}, .OpenPicked)
+    }
+}
+
+/// The open folder's path. Each part opens that folder.
+priv fn draw_crumbs(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.row("crumbs", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+        let parts = s.place.split("\\")
+        let from = if parts.len() > MOST_CRUMBS { parts.len() - MOST_CRUMBS } else { 0 }
+        let path = ""
+        for i in 0..parts.len() {
+            path = join_path(path, parts[i])
+            if i < from { continue }
+            v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                if i > 0 { mark(mut v, "sep", "chevron.right", 9.0, l.t.muted) }
+                let last = i + 1 == parts.len()
+                v.button_styled("part", shorten(parts[i], if last { 30 } else { 16 }), if last { l.crumb_here } else { l.crumb }, .Go(path.clone()))
+            }
+        }
+    }
+}
+
+priv fn draw_tabs(s: State, l: Look, mut v: ui.View<Msg>) {
+    // No tab is lit during a search.
+    let chosen: u64 = if s.searching { 9 } else { match s.tab { .Browse => 0, .Growth => 1, .Files => 2 } }
+    v.row("tabs", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        ui.kit.segments(mut v, "tabs", ["Browse", "What grew", "Largest files"], chosen, 320.0, .Dark) { i =>
+            .Show(if i == 0 { .Browse } else if i == 1 { .Growth } else { .Files })
+        }
+        v.text_box("about", about(s), .Fill, .Hug, l.muted)
+        if s.tab == .Browse || s.searching {
+            ui.kit.button(mut v, "hidden", if s.show_hidden { "Hide hidden" } else { "Show hidden" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Hidden)
+        }
+    }
+}
+
+/// One line about what the list shows.
+pub fn about(s: State) -> str {
+    let n = s.things.len()
+    if s.searching {
+        let what = if s.more { "Best $n results" } else if n == 1 { "1 result" } else { "$n results" }
+        return if s.every_file { move what } else { "$what among large files and folders" }
+    }
+    if s.tab == .Growth || s.closed { return "" }
+    if s.tab == .Files { return if n == 0 { "" } else { "The $n largest on $DRIVE" } }
+    let folders: u64 = 0
+    for t in s.things { if t.is_folder { folders += 1 } }
+    let files = n - folders
+    "${grouped(folders)} ${if folders == 1 { "folder" } else { "folders" }}, ${grouped(files)} ${if files == 1 { "file" } else { "files" }}"
+}
+
+priv fn draw_problem(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.problem.is_empty() { return }
+    v.row("problem", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        mark(mut v, "icon", "exclamationmark.triangle", 15.0, l.folder)
+        v.text_box("text", s.problem, .Fill, .Hug, l.warn)
+        if s.refused { ui.kit.button(mut v, "slow", "Scan without it", ui.kit.ButtonStyle { size: .Sm }, .Dark, .Scan(false)) }
+    }
+}
+
+priv fn draw_nothing(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.searching {
+        let info = if s.every_file {
+            "Files made since the last scan aren't known yet."
+        } else {
+            "Scan again to search every file, not only the large ones."
+        }
+        draw_empty("magnifyingglass", "Nothing found", info, l, mut v)
+    } else if s.closed {
+        draw_empty("lock", "This folder can't be opened", "It is gone, or Windows doesn't let your account see it.", l, mut v)
+    } else if s.tab == .Files {
+        draw_empty("doc", "No scan yet", "Scan $DRIVE to see its largest files.", l, mut v)
+    } else {
+        draw_empty("folder", "This folder is empty", if s.show_hidden { "" } else { "Hidden files aren't shown." }, l, mut v)
+    }
+}
+
+/// A column's name. Clicking it sorts by that column, and again turns the order around.
+priv fn draw_column(s: State, l: Look, key: str, name: str, w: ui.Sizing, sort: Sort, right: bool, mut v: ui.View<Msg>) {
+    let on = s.sort == sort
+    // Names start with A; dates and sizes with the newest and largest.
+    let up = (sort == .Name) != s.reversed
+    let text = if on { "$name ${if up { "↑" } else { "↓" }}" } else { name.clone() }
+    v.button_box(key, text, w, .Hug, if right { l.column_right } else { l.column }, .SortBy(sort))
+}
+
+priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
+    let anywhere = s.anywhere()
+    let line = s.line()
+    let count = s.things.len()
+    v.col("frame", ui.Box { h: .Fill, gap: 4.0, style: l.list }) { mut v =>
+        if !anywhere {
+            v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, style: l.columns }) { mut v =>
+                v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
+                draw_column(s, l, "name", "Name", .Fill, .Name, false, mut v)
+                draw_column(s, l, "changed", "Changed", .Fixed(DATE_WIDTH), .Changed, false, mut v)
+                draw_column(s, l, "size", "Size", .Fixed(BAR_WIDTH + SIZE_WIDTH + 12.0), .Size, true, mut v)
+                v.spacer("track", .Fixed(TRACK_WIDTH), .Fixed(1.0))
+            }
+        }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("lines", ui.Box { h: .Fill }) { mut v =>
+                // Only the lines on screen are made, however long the list is.
+                let first = std.num.min((s.y / line).to_u64(), count - 1)
+                let end = std.num.min(first + (s.view / line).to_u64() + 3, count)
+                let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * line - s.y, sticky: .None, count }
+                v.list("list", ui.Box { h: .Fill }, at) { mut v =>
+                    for i in first..end { draw_line(s, i, l, mut v) }
+                }
+            }
+            v.on_input { move e => match e.kind {
+                .Wheel { dy, .. } => .Send(.Wheel(dy, e.rect.h))
+                .Move => if std.f32.abs(e.rect.h - s.view) > 1.0 { .Send(.Fit(e.rect.h)) } else { .Pass }
+                _ => .Pass
+            } }
+            draw_track(s, l, mut v)
+        }
+    }
+}
+
+/// The scroll bar, shown when the list is longer than its place.
+priv fn draw_track(s: State, l: Look, mut v: ui.View<Msg>) {
+    let whole = s.things.len().to_f32() * s.line()
+    if whole <= s.view {
+        v.spacer("track", .Fixed(TRACK_WIDTH), .Fill)
+        return
+    }
+    let thumb = std.num.max(s.view * s.view / whole, 28.0)
+    let above = (s.view - thumb) * (s.y / std.num.max(s.end(), 1.0))
+    v.col("track", ui.Box { w: .Fixed(TRACK_WIDTH), h: .Fill, align: .Center }) { mut v =>
+        v.spacer("above", .Fixed(6.0), .Fixed(above))
+        v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(thumb), style: l.thumb })
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button, .. } => if button == .Left { .Send(.Thumb(e.y / e.rect.h, e.rect.h)) } else { .Pass }
+        .Move => if s.dragging { .Send(.Thumb(e.y / e.rect.h, e.rect.h)) } else { .Pass }
+        .Up { .. } => .Send(.Drop)
+        .Cancel => .Send(.Drop)
+        .Wheel { dy, .. } => .Send(.Wheel(dy, e.rect.h))
+        _ => .Pass
+    } }
+}
+
+priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
+    let t = s.things[i]
+    let anywhere = s.anywhere()
+    let picked = s.picked == .Some(i.to_u32())
+    v.row_ix(i, ui.Box { h: .Fixed(s.line()), align: .Center, gap: 12.0, style: if picked { l.picked } else { l.open } }) { mut v =>
+        v.on_click(.Pick(i.to_u32()))
+        v.describe(0, t.name)
+        let ink = if t.hidden || !t.is_folder { l.t.muted } else { l.folder }
+        mark(mut v, "icon", if t.is_link { "arrow.up.right.square" } else if t.is_folder { "folder.fill" } else { file_icon(t.name) }, 16.0, ink)
+        v.col("name", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("n", shorten(t.name, 44), if t.is_folder { l.name } else { l.file })
+            if anywhere { v.text("p", shorten(t.folder, 54), l.small) }
+        }
+        if !anywhere || s.searching { v.text_box("when", t.when, .Fixed(DATE_WIDTH), .Hug, l.muted) }
+        let part = t.size.to_f32() / s.largest.to_f32()
+        // A thinner bar couldn't be seen anyway.
+        if t.sized && part > 0.005 {
+            bar(mut v, l, BAR_WIDTH, part, l.t.accent)
+        } else {
+            v.spacer("bar", .Fixed(BAR_WIDTH), .Fixed(6.0))
+        }
+        v.text_box("size", if t.sized { file_size(t.size) } else { "" }, .Fixed(SIZE_WIDTH), .Hug, l.number)
+        if anywhere {
+            if t.is_folder {
+                v.spacer("where", .Fixed(ACTION_WIDTH), .Fixed(1.0))
+            } else {
+                ui.kit.icon_button(mut v, "where", "Show in folder", "folder", .Sm, .Ghost, .Dark, .Reveal(i.to_u32()))
+            }
+        }
+    }
+    v.on_key(.Enter, ui.Mods {}, .OpenPicked)
+}

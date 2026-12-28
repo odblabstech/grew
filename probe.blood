@@ -39,7 +39,7 @@ pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { std.task
         let found = Hits {}
         for _ in 0..if list_all { 1u64 } else { REPEATS } {
             let t = std.perf.now_ns()
-            found = search_index(b, s, words, if list_all { s.slots } else { 200 })
+            found = search_index(b, s, words, Query { most: if list_all { s.slots } else { 200 } })
             times.push(std.perf.now_ns() - t)
         }
         if list_all {

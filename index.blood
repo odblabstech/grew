@@ -14,6 +14,9 @@ priv const INDEX_HEAD: u64 = 32
 priv const COLUMNS: u64 = 4
 /// Marks a folder in the parent column; Windows' record numbers here stay far below it.
 priv const FOLDER_BIT: u32 = 0x8000_0000
+/// Marks something hidden, or inside a hidden folder.
+priv const HIDDEN_BIT: u32 = 0x4000_0000
+priv const NUMBER_MASK: u32 = 0x3FFF_FFFF
 /// Sizes are counted in these, so 32 bits reach 16 TB.
 priv const UNIT: u64 = 4096
 /// Seconds from 1601, where Windows starts counting, to 1970.
@@ -30,6 +33,7 @@ pub struct IndexRow {
     name_len: u16
     part: u16
     folder: bool
+    hidden: bool
     disk: u64
 }
 
@@ -56,7 +60,7 @@ pub fn IndexPart.add(mut p: IndexPart, rec: [u8], record: u64) {
     let row = IndexRow {
         slot
         parent: f.folder, name_at: start.to_u32(), changed: f.changed
-        name_len: (p.names.len() - start).to_u16(), part: p.part, folder: f.is_folder, disk: f.disk
+        name_len: (p.names.len() - start).to_u16(), part: p.part, folder: f.is_folder, hidden: f.hidden, disk: f.disk
     }
     if base != 0 { p.spills.push(row) } else { p.rows.push(row) }
     if f.links == 0 { return }
@@ -104,7 +108,10 @@ priv fn name_start(b: [u8], s: IndexShape, slot: u64) -> u64 {
     if slot == s.slots { b.len() - s.names_at } else { cell(b, s, 1, slot).to_u64() }
 }
 
-pub fn index_parent(b: [u8], s: IndexShape, slot: u64) -> u64 { (cell(b, s, 0, slot) & ~FOLDER_BIT).to_u64() }
+pub fn index_parent(b: [u8], s: IndexShape, slot: u64) -> u64 { (cell(b, s, 0, slot) & NUMBER_MASK).to_u64() }
+pub fn index_is_folder(b: [u8], s: IndexShape, slot: u64) -> bool { cell(b, s, 0, slot) & FOLDER_BIT != 0 }
+pub fn index_is_hidden(b: [u8], s: IndexShape, slot: u64) -> bool { cell(b, s, 0, slot) & HIDDEN_BIT != 0 }
+pub fn index_changed(b: [u8], s: IndexShape, slot: u64) -> u32 { cell(b, s, 3, slot) }
 pub fn index_size(b: [u8], s: IndexShape, slot: u64) -> u64 { cell(b, s, 2, slot).to_u64() * UNIT }
 
 /// The slot of the file itself, for the slot of one of its other names.
@@ -218,11 +225,22 @@ pub fn build_index(move parts: Vec<IndexPart>, records: u64, letter: u16) -> Vec
             }
         }
     }
+    // The drive's top is marked hidden by Windows itself, which means nothing here.
+    let shade = Vec.filled<u8>(records, 0)
+    shade[ROOT_RECORD] = 1
+    for slot in 0..records {
+        if row_of[slot] != NO_PARENT && rows[row_of[slot].to_u64()].name_len > 0 && shade_of(slot, rows, row_of, mut shade) == 2 {
+            let cell_at = INDEX_HEAD + slot * 4
+            out.put_u32_le(cell_at, std.bytes.load_u32_le(out, cell_at) | HIDDEN_BIT)
+        }
+    }
     for i in 0..links.len() {
         let l = links[i]
         let cell_at = INDEX_HEAD + (records + i) * 4
         let file = rows[row_of[l.slot.to_u64()].to_u64()]
-        out.put_u32_le(cell_at, parent_of(l, rows, row_of))
+        let up = parent_of(l, rows, row_of)
+        let hidden = file.hidden || shade_of(up.to_u64(), rows, row_of, mut shade) == 2
+        out.put_u32_le(cell_at, up | (if hidden { HIDDEN_BIT } else { 0 }))
         out.put_u32_le(cell_at + slots * 4, at.to_u32())
         out.put_u32_le(cell_at + slots * 12, file.changed)
         out.put_u32_le(INDEX_HEAD + (slots * COLUMNS + i) * 4, l.slot)
@@ -238,6 +256,33 @@ pub fn build_index(move parts: Vec<IndexPart>, records: u64, letter: u16) -> Vec
         out.put_u32_le(INDEX_HEAD + (slots * 2 + slot) * 4, std.num.min(units, 0xFFFF_FFFF).to_u32())
     }
     move out
+}
+
+/// 2 when the thing or a folder above it is hidden, else 1. `shade` remembers the answers.
+priv fn shade_of(slot: u64, rows: Vec<IndexRow>, row_of: Vec<u32>, mut shade: Vec<u8>) -> u8 {
+    let at = slot
+    let answer: u8 = 1
+    for _ in 0..1000 {
+        if shade[at] != 0 {
+            answer = shade[at]
+            break
+        }
+        let r = rows[row_of[at].to_u64()]
+        if r.hidden {
+            answer = 2
+            break
+        }
+        at = parent_of(r, rows, row_of).to_u64()
+    }
+    // Everything passed on the way up has the same answer.
+    let back = slot
+    for _ in 0..1000 {
+        if shade[back] != 0 { break }
+        shade[back] = answer
+        if back == at { break }
+        back = parent_of(rows[row_of[back].to_u64()], rows, row_of).to_u64()
+    }
+    answer
 }
 
 /// Things whose folder is gone hang from the drive's top.
@@ -265,25 +310,45 @@ pub fn read_index(letter: u16) -> Vec<u8> needs { Win, std.tasks.Tasks } {
 }
 
 @derive(Copy, Eq)
-pub struct Hit { slot: u32, units: u32 }
+pub struct Hit {
+    slot: u32
+    units: u32
+    /// How well the name itself fits: every word is in it, and it starts with the first one.
+    fit: u8
+}
+
+/// The better fit comes first, then the larger thing.
+priv fn hit_order(x: Hit, y: Hit) -> std.Ordering {
+    if x.fit != y.fit { return y.fit.cmp(x.fit) }
+    if x.units != y.units { y.units.cmp(x.units) } else { x.slot.cmp(y.slot) }
+}
 
 pub struct Hits {
     count: u64 = 0
-    /// The largest ones, largest first.
+    /// The best ones, best first.
     best: Vec<Hit> = []
+    /// The worst one worth keeping, once there are enough.
+    floor: Option<Hit> = .None
 }
 
-priv fn Hits.offer(mut h: Hits, b: [u8], s: IndexShape, slot: u64, most: u64) {
+/// How many of the best results to keep, and whether hidden things count.
+@derive(Copy)
+pub struct Query { most: u64, hidden: bool = true }
+
+priv fn Hits.offer(mut h: Hits, b: [u8], s: IndexShape, slot: u64, fit: u8, q: Query) {
+    if !q.hidden && index_is_hidden(b, s, slot) { return }
+    let most = q.most
     h.count += 1
-    let units = cell(b, s, 2, slot)
-    if h.best.len() >= most && units < h.best[most - 1].units { return }
-    h.best.push(Hit { slot: slot.to_u32(), units })
+    let hit = Hit { slot: slot.to_u32(), units: cell(b, s, 2, slot), fit }
+    if h.floor is .Some(least) { if hit_order(hit, least) == .Greater { return } }
+    h.best.push(hit)
     if h.best.len() >= most * 2 { h.trim(most) }
 }
 
 priv fn Hits.trim(mut h: Hits, most: u64) {
-    h.best.sort_unstable_by { x, y => if x.units != y.units { y.units.cmp(x.units) } else { x.slot.cmp(y.slot) } }
+    h.best.sort_unstable_by { x, y => hit_order(x, y) }
     h.best.truncate(most)
+    if h.best.len() == most { h.floor = .Some(h.best[most - 1]) }
 }
 
 /// Whether the name at `at` goes on with `word`, ignoring capitals and Latin accents.
@@ -383,7 +448,7 @@ priv fn path_words(b: [u8], s: IndexShape, slot: u64, words: Vec<Vec<u8>>, wante
 }
 
 /// Searches the slots `from..to`.
-priv fn search_piece(b: [u8], s: IndexShape, from: u64, to: u64, words: Vec<Vec<u8>>, most: u64) -> Hits {
+priv fn search_piece(b: [u8], s: IndexShape, from: u64, to: u64, words: Vec<Vec<u8>>, q: Query) -> Hits {
     let h = Hits {}
     let names = b[s.names_at..]
     let names_from = name_start(b, s, from)
@@ -392,6 +457,8 @@ priv fn search_piece(b: [u8], s: IndexShape, from: u64, to: u64, words: Vec<Vec<
     let all = (1u32 << words.len().to_u32()) - 1
     // One bit per word that each name holds.
     let held = Vec.filled<u16>(if single { 0 } else { to - from }, 0)
+    // The highest bit marks a name that starts with the first word.
+    let starts: u16 = 0x8000
     for w in 0..words.len() {
         let first = first_byte(words[w])
         let slot = from
@@ -400,7 +467,12 @@ priv fn search_piece(b: [u8], s: IndexShape, from: u64, to: u64, words: Vec<Vec<
             at = next_match(names, at, names_to, words[w], first)
             if at >= names_to { break }
             slot = slot_at(b, s, slot, to, at)
-            if single { h.offer(b, s, slot, most) } else { held[slot - from] |= 1u16 << w.to_u16() }
+            let at_start = w == 0 && name_start(b, s, slot) == at
+            if single {
+                h.offer(b, s, slot, if at_start { 3 } else { 2 }, q)
+            } else {
+                held[slot - from] |= (1u16 << w.to_u16()) | (if at_start { starts } else { 0 })
+            }
             at = name_start(b, s, slot + 1)
         }
     }
@@ -408,7 +480,7 @@ priv fn search_piece(b: [u8], s: IndexShape, from: u64, to: u64, words: Vec<Vec<
     let known = NO_PARENT.to_u64()
     let known_words: u32 = 0
     for i in 0..held.len() {
-        let own = held[i].to_u32()
+        let own = (held[i] & ~starts).to_u32()
         if own == 0 { continue }
         if own != all {
             let up = index_parent(b, s, from + i)
@@ -418,24 +490,25 @@ priv fn search_piece(b: [u8], s: IndexShape, from: u64, to: u64, words: Vec<Vec<
             }
             if own | known_words != all { continue }
         }
-        h.offer(b, s, from + i, most)
+        let fit: u8 = if own == all { 2 } else { 0 }
+        h.offer(b, s, from + i, if held[i] & starts != 0 { fit + 1 } else { fit }, q)
     }
-    h.trim(most)
+    h.trim(q.most)
     move h
 }
 
 /// Everything whose path holds every word, with at least one in its own name, like `search`.
-pub fn search_index(b: [u8], s: IndexShape, words: Vec<Vec<u8>>, most: u64) -> Hits needs { std.tasks.Tasks } {
+pub fn search_index(b: [u8], s: IndexShape, words: Vec<Vec<u8>>, q: Query) -> Hits needs { std.tasks.Tasks } {
     let all = Hits {}
-    if words.is_empty() || most == 0 { return move all }
+    if words.is_empty() || q.most == 0 { return move all }
     let threads = std.num.max(std.tasks.Tasks.width(), 1)
     let pieces = std.tasks.for_n_bounded(SEARCH_PIECES, threads) { i =>
-        search_piece(b, s, s.slots * i / SEARCH_PIECES, s.slots * (i + 1) / SEARCH_PIECES, words, most)
+        search_piece(b, s, s.slots * i / SEARCH_PIECES, s.slots * (i + 1) / SEARCH_PIECES, words, q)
     }
     for p in pieces {
         all.count += p.count
         for hit in p.best { all.best.push(hit) }
     }
-    all.trim(most)
+    all.trim(q.most)
     move all
 }

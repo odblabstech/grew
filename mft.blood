@@ -75,6 +75,7 @@ pub struct Facts {
     disk: u64 = 0
     /// Seconds since 1970.
     changed: u32 = 0
+    hidden: bool = false
     /// More details are in other records.
     split: bool = false
 }
@@ -91,7 +92,10 @@ pub fn facts_of(rec: [u8]) -> Facts {
         if kind == ATTR_LIST { f.split = true }
         if kind == ATTR_BASICS {
             let body = at + std.bytes.load_u16_le(rec, at + 20).to_u64()
-            if body + 16 <= rec.len() { f.changed = unix_seconds(std.bytes.load_u64_le(rec, body + 8)) }
+            if body + 36 <= rec.len() {
+                f.changed = unix_seconds(std.bytes.load_u64_le(rec, body + 8))
+                f.hidden = std.bytes.load_u32_le(rec, body + 32) & 2 != 0
+            }
         }
         if kind == ATTR_NAME {
             let body = at + std.bytes.load_u16_le(rec, at + 20).to_u64()
@@ -275,6 +279,33 @@ pub fn find_table(letter: u16) -> Option<(Volume, Vec<Chunk>)> needs { Win } {
     // A very fragmented table lists its pieces elsewhere.
     if covered < v.table_bytes { return .None }
     .Some((v, move chunks))
+}
+
+/// Reads the table once for both a tree and the parts of a full index.
+pub fn read_for_both(letter: u16) -> Option<(Tree, Vec<IndexPart>, u64)> needs { Win, std.tasks.Tasks } {
+    let .Some((v, chunks)) = find_table(letter) else { return .None }
+    let next: Atomic<u64> = Atomic.new(0u64)
+    let parts = std.tasks.for_n_bounded(READERS, READERS) { i =>
+        let t = Table { part: i.to_u16() }
+        let p = IndexPart { part: i.to_u16() }
+        let ok = each_record(letter, v, chunks, next) { rec, record =>
+            t.add(rec, record)
+            p.add(rec, record)
+        }
+        t.failed = !ok
+        (move t, move p)
+    }
+    let tables: Vec<Table> = []
+    let indexes: Vec<IndexPart> = []
+    let failed = false
+    for (t, p) in move parts {
+        failed = failed || t.failed
+        tables.push(move t)
+        indexes.push(move p)
+    }
+    if failed { return .None }
+    let records = v.table_bytes / v.record
+    .Some((Tree.from_tables(move tables, records, letter), move indexes, records))
 }
 
 /// Reads the whole table of drive `letter`, or `.None` when that isn't possible here.
