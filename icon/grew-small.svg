@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <title>Grew, for 32 pixels and less</title>
+  <rect width="16" height="16" rx="3" fill="#0e0e0e"/>
+  <path d="M2 4a1 1 0 0 1 1-1H6.5L8.5 5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z" fill="#dc1f3a"/>
+  <path transform="translate(8 9) scale(.0134) translate(-512 -523)" d="M494.75 307.37A20 20 0 0 1 529.25 307.37L648.24 509.99A158 158 0 1 1 375.76 509.99Z" fill="#0e0e0e"/>
+</svg>

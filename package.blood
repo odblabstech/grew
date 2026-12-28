@@ -2,6 +2,7 @@ Package {
     name: "grew"
     version: "0.1.0"
     entry: "grew.main"
+    windows: Windows { icon: "icon/grew.ico" }
     ffi: Ffi {
         symbols: [
             "CreateFileW", "CloseHandle", "GetFileInformationByHandleEx",

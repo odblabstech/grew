@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>Grew</title>
+  <rect width="1024" height="1024" rx="224" fill="#0e0e0e"/>
+  <g transform="translate(512 508) scale(1.16) translate(-512 -520)">
+    <path d="M208 338a60 60 0 0 1 60-60H424a60 60 0 0 1 42.4 17.6L514 343H756a60 60 0 0 1 60 60V702a60 60 0 0 1-60 60H268a60 60 0 0 1-60-60Z" fill="#dc1f3a"/>
+    <path transform="translate(512 546) scale(.7) translate(-512 -523)" d="M494.75 307.37A20 20 0 0 1 529.25 307.37L648.24 509.99A158 158 0 1 1 375.76 509.99Z" fill="#0e0e0e"/>
+  </g>
+</svg>

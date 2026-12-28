@@ -1,3 +1,5 @@
+<img src="icon/grew.svg" width="96" alt="">
+
 # Grew
 
 A small, fast file explorer for Windows, written in [Blood](https://github.com/anomalyco/blood).
@@ -98,6 +100,11 @@ Scans contain file and folder names. They are saved in `%LOCALAPPDATA%\grew` and
 for two weeks, then one scan a week for ten weeks, then one a month; each was about 1.6 MB on the test PC. The full index
 there includes names from folders your account can't open; Grew doesn't show them, but another
 program running as you could read that file.
+
+## Not an official Blood app
+
+Grew is an independent project, not affiliated with or endorsed by the Blood project. The drop in its
+icon is a nod to Blood's logo, because Grew is written in Blood.
 
 ## License
 
