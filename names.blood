@@ -1,0 +1,39 @@
+/// Folder names, kept as compact bytes instead of UTF-16.
+namespace grew
+
+/// Adds the UTF-16 name at `at` as UTF-8. Lone surrogates, which Windows allows, keep their own
+/// three bytes, so different names stay different.
+pub fn push_name(mut out: Vec<u8>, buf: [u8], at: u64, bytes: u64) {
+    let i: u64 = at
+    let end = at + bytes
+    while i < end {
+        let c = std.bytes.load_u16_le(buf, i).to_u32()
+        i += 2
+        if c < 0x80 {
+            out.push(c.to_u8())
+            continue
+        }
+        if c >= 0xD800 && c < 0xDC00 && i < end {
+            let low = std.bytes.load_u16_le(buf, i).to_u32()
+            if low >= 0xDC00 && low < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            }
+        }
+        if c < 0x800 {
+            out.push((0xC0 | (c >> 6)).to_u8())
+        } else {
+            if c < 0x10000 {
+                out.push((0xE0 | (c >> 12)).to_u8())
+            } else {
+                out.push((0xF0 | (c >> 18)).to_u8())
+                out.push((0x80 | ((c >> 12) & 63)).to_u8())
+            }
+            out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        }
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// For showing on screen; an impossible name shows a replacement mark.
+pub fn readable(name: [u8]) -> str { std.text.from_utf8_lossy(name) }

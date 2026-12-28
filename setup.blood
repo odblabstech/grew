@@ -1,0 +1,85 @@
+/// The one-time permission. A Windows task runs a copy of this program as administrator, with one
+/// fixed command, so later scans need no question.
+///
+/// Everything the task touches is under Program Files, where only administrators can write: other
+/// programs can neither swap the scanner nor point its result at a file of their choice.
+namespace grew
+
+/// Raise this when the scanner or the format of its result changes: the installed copy is then
+/// replaced, which asks for permission again.
+pub const SCANNER_VERSION: str = "1"
+
+priv const HOME: str = "C:\\Program Files\\Grew"
+priv const TASK: str = "Grew scan"
+priv const SYSTEM: str = "C:\\Windows\\System32"
+/// Where the task leaves its result.
+pub const TASK_RESULT: str = "C:\\Program Files\\Grew\\data\\C.new"
+
+/// Whether scans can run without asking.
+pub fn scanner_ready() -> bool needs { std.sys.Fs } {
+    let found = std.sys.Fs.read_text("$HOME\\version.txt") ?? ""
+    std.text.trim(found) == SCANNER_VERSION
+}
+
+/// Asks Windows for the permission. False means the user said no.
+pub fn ask_setup(user: str) -> bool needs { Win } { valid_user(user) && start_hidden("--install \"$user\"", true) }
+
+pub fn ask_removal() -> bool needs { Win } { start_hidden("--uninstall", true) }
+
+/// Starts the installed scanner. No question, because the task already has permission.
+pub fn run_scanner() -> bool needs { Win } { open_hidden("$SYSTEM\\schtasks.exe", "/run /tn \"$TASK\"") }
+
+/// The name goes into a command line, so nothing that means something there.
+pub fn valid_user(user: str) -> bool {
+    for bad in ["\"", "%", "\n", "\r"] { if user.contains(bad) { return false } }
+    user.contains("\\")
+}
+
+pub fn task_xml(user: str) -> str {
+    let who = user.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let lines: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">",
+        "<RegistrationInfo><Description>Reads the file table of $DRIVE for Grew. Started only by Grew.</Description></RegistrationInfo>",
+        "<Principals><Principal id=\"Author\"><UserId>$who</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>",
+        "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+        "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+        // Tasks normally run at low priority, which makes disk reads crawl.
+        "<ExecutionTimeLimit>PT5M</ExecutionTimeLimit><Priority>4</Priority></Settings>",
+        "<Actions Context=\"Author\"><Exec><Command>\"$HOME\\grew.exe\"</Command>",
+        "<Arguments>$DRIVE --save \"$TASK_RESULT\"</Arguments><WorkingDirectory>$HOME</WorkingDirectory></Exec></Actions>",
+        "</Task>",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Runs as administrator: copies the scanner, locks its folder and registers the task. The version
+/// file comes last, and only if every step worked.
+pub fn install(user: str) -> bool needs { Win, std.sys.Fs, std.sys.Process } {
+    if !valid_user(user) { return false }
+    let xml: Vec<u8> = [0xFF, 0xFE]
+    let units = std.sys.utf8_to_utf16_nul(task_xml(user))
+    for i in 0..units.len() - 1 { xml.push_u16_le(units[i]) }
+    let copied = try copy_scanner(xml)
+    if copied.is_err() { return false }
+    let data = "\"$HOME\\data\""
+    // System and administrators may write; the user may only read. Other accounts see nothing.
+    let lock = "$SYSTEM\\icacls.exe $data /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F \"$user:(OI)(CI)RX\""
+    let task = "$SYSTEM\\schtasks.exe /create /f /tn \"$TASK\" /xml \"$HOME\\task.xml\""
+    let done = ">\"$HOME\\version.txt\" echo $SCANNER_VERSION"
+    open_hidden("$SYSTEM\\cmd.exe", "/d /s /c \"$lock && $task && $done\"")
+}
+
+priv fn copy_scanner(xml: Vec<u8>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$HOME\\data")?
+    let _ = try std.sys.Fs.remove("$HOME\\version.txt")
+    let me = std.sys.Process.self_path()?
+    if me.lower() != "$HOME\\grew.exe".lower() { let _ = std.sys.Fs.copy_file(me, "$HOME\\grew.exe")? }
+    std.sys.Fs.write("$HOME\\task.xml", xml)?
+}
+
+/// Runs as administrator: takes the permission and everything installed away again.
+pub fn uninstall() -> bool needs { Win, std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("$HOME\\version.txt")
+    open_hidden("$SYSTEM\\cmd.exe", "/d /s /c \"$SYSTEM\\schtasks.exe /delete /f /tn \"$TASK\" & rmdir /s /q \"$HOME\"\"")
+}

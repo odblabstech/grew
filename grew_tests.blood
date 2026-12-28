@@ -1,0 +1,407 @@
+namespace grew
+
+priv fn put(mut b: Vec<u8>, at: u64, value: u64, bytes: u64) {
+    for i in 0..bytes { b[at + i] = (value >> (i * 8)).to_u8() }
+}
+
+priv fn node(parent: u32, own: u64) -> Node {
+    Node { parent, files: 1, name_at: 0, name_len: 0, name_part: 0, own }
+}
+
+test "sizes add up whatever order the folders come in" {
+    // 3 is the root; 0 and 4 are inside it, 1 inside 4, 2 inside 1.
+    let t = Tree { nodes: [node(3, 1), node(4, 10), node(1, 100), node(NO_PARENT, 1000), node(3, 10000)] }
+    t.add_up()
+    assert t.total == [1, 110, 100, 11111, 10110]
+    assert t.root() == 3
+    assert t.children(3, 9) == [4, 0]
+}
+
+/// Without the closing NUL.
+priv fn show_wide(path: str) -> str {
+    let w = wide_path(path)
+    std.sys.utf16_slice_to_utf8(w.view_of()[0..w.len() - 1]) ?? ""
+}
+
+test "paths get the long-path prefix" {
+    assert show_wide("C:") == "\\\\?\\C:\\"
+    assert show_wide("C:/Users/") == "\\\\?\\C:\\Users"
+    assert show_wide("\\\\nas\\films") == "\\\\?\\UNC\\nas\\films"
+}
+
+test "names become compact, even broken ones" {
+    // e acute, a kanji, an emoji's surrogate pair, a lone surrogate and "z".
+    let wide: Vec<u16> = [0xE9, 0x65E5, 0xD83D, 0xDE00, 0xD800, 0x7A]
+    let raw: Vec<u8> = []
+    for u in wide {
+        raw.push(u.to_u8())
+        raw.push((u >> 8).to_u8())
+    }
+    let name: Vec<u8> = []
+    push_name(mut name, raw, 0, raw.len())
+    assert name == [0xC3, 0xA9, 0xE6, 0x97, 0xA5, 0xF0, 0x9F, 0x98, 0x80, 0xED, 0xA0, 0x80, 0x7A]
+}
+
+test "only the largest files are kept" {
+    let l = Largest {}
+    let name: Vec<u8> = [0x61, 0]
+    for i in 1..=10006 { l.offer((i * 7919) % 10007, 0, name, 0, 2) }
+    l.trim()
+    assert l.files.len() == KEEP_FILES
+    assert l.files[0].disk == 10006
+    for i in 1..KEEP_FILES { assert l.files[i - 1].disk > l.files[i].disk }
+}
+
+priv fn entry(attrs: u64, tag: u64, disk: u64, name: str) -> Vec<u8> {
+    let b = Vec.filled<u8>(128, 0)
+    put(mut b, 48, disk, 8)
+    put(mut b, 56, attrs, 4)
+    put(mut b, 60, name.len() * 2, 4)
+    put(mut b, 64, tag, 4)
+    for i in 0..name.len() { b[68 + i * 2] = name.byte(i) }
+    move b
+}
+
+test "junctions are skipped but cloud folders are not" {
+    assert Entry.read(entry(0x20, 0, 4096, "a.txt"), 0).kind == .File
+    assert Entry.read(entry(0x20, 0, 4096, "a.txt"), 0).disk == 4096
+    assert Entry.read(entry(0x410, 0xA0000003, 0, "junction"), 0).kind == .Link
+    assert Entry.read(entry(0x410, 0x9000601A, 0, "OneDrive"), 0).kind == .Folder
+    let dots = entry(0x10, 0, 0, "..")
+    assert Entry.read(dots, 0).is_dots(dots)
+    let hidden = entry(0x10, 0, 0, ".g")
+    assert !Entry.read(hidden, 0).is_dots(hidden)
+}
+
+/// A 1 KB file record holding a name and, if `disk` isn't 0, one outside data stream.
+priv fn record(base: u64, folder: bool, parent: u64, name: str, disk: u64) -> Vec<u8> {
+    let b = Vec.filled<u8>(1024, 0)
+    put(mut b, 0, 0x454C4946, 4)
+    put(mut b, 4, 48, 2)
+    put(mut b, 6, 3, 2)
+    put(mut b, 20, 56, 2)
+    put(mut b, 22, if folder { 3 } else { 1 }, 2)
+    put(mut b, 32, base, 8)
+    let at: u64 = 56
+    if name.len() > 0 {
+        put(mut b, at, 0x30, 4)
+        put(mut b, at + 4, 152, 4)
+        put(mut b, at + 20, 24, 2)
+        put(mut b, at + 24, parent | (7 << 48), 8)
+        b[at + 24 + 64] = name.len().to_u8()
+        b[at + 24 + 65] = 1
+        for i in 0..name.len() { b[at + 24 + 66 + i * 2] = name.byte(i) }
+        at += 152
+    }
+    if disk > 0 {
+        put(mut b, at, 0x80, 4)
+        put(mut b, at + 4, 72, 4)
+        b[at + 8] = 1
+        put(mut b, at + 40, disk, 8)
+        at += 72
+    }
+    put(mut b, at, 0xFFFFFFFF, 4)
+    // Swap the sector ends out, as NTFS does on disk.
+    put(mut b, 48, 0xABCD, 2)
+    for i in 1..3 {
+        let end = i * 512 - 2
+        b[48 + i * 2] = b[end]
+        b[49 + i * 2] = b[end + 1]
+        put(mut b, end, 0xABCD, 2)
+    }
+    move b
+}
+
+priv fn feed(mut t: Table, at: u64, move rec: Vec<u8>) {
+    assert repair(mut rec)
+    t.add(rec, at)
+}
+
+test "file records become a tree" {
+    let t = Table {}
+    feed(mut t, 5, record(0, true, 5, ".", 0))
+    feed(mut t, 8, record(0, false, 5, "$$BadClus", 999999))
+    feed(mut t, 40, record(0, false, 41, "film.mkv", 7000))
+    feed(mut t, 41, record(0, true, 5, "Videos", 0))
+    feed(mut t, 42, record(0, false, 41, "clip.mp4", 500))
+    // A file whose size sits in a spill record.
+    let spread = record(0, false, 41, "big.iso", 0)
+    put(mut spread, 208, 0x20, 4)
+    put(mut spread, 212, 32, 4)
+    put(mut spread, 240, 0xFFFFFFFF, 4)
+    feed(mut t, 43, move spread)
+    feed(mut t, 44, record(43, false, 0, "", 90000))
+    let tree = Tree.from_tables([move t], 64, 'C')
+    let root = tree.root()
+    assert tree.total[root] == 97500
+    assert tree.nodes.len() == 2
+    let videos = tree.children(root, 5)[0]
+    assert tree.path(videos) == "C:\\Videos"
+    assert tree.nodes[videos].files == 3
+    assert readable(tree.big.files[0].name) == "big.iso"
+    assert tree.big.files[0].disk == 90000
+}
+
+test "a torn record is refused" {
+    let r = record(0, false, 5, "x", 1)
+    r[511] = 0
+    assert !repair(mut r)
+}
+
+test "the table's pieces are followed, forwards and backwards" {
+    let b = Vec.filled<u8>(1024, 0)
+    put(mut b, 20, 56, 2)
+    put(mut b, 56, 0x80, 4)
+    put(mut b, 60, 80, 4)
+    b[64] = 1
+    put(mut b, 88, 64, 2)
+    // 4 clusters at 100, then 2 clusters 40 earlier.
+    let runs: Vec<u8> = [0x11, 4, 100, 0x11, 2, 216, 0]
+    for i in 0..runs.len() { b[120 + i] = runs[i] }
+    put(mut b, 136, 0xFFFFFFFF, 4)
+    let c = table_chunks(b, Volume { cluster: 4096, record: 1024, table_at: 0, table_bytes: 20480 })
+    assert c.len() == 2
+    assert c[0].at == 409600 && c[0].bytes == 16384 && c[0].first == 0
+    // Only the used part of the last piece is read.
+    assert c[1].at == 245760 && c[1].bytes == 4096 && c[1].first == 16
+}
+
+test "walking a real folder finds every file" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path().clone()
+        for i in 0..40 {
+            std.sys.Fs.make_dir_all("$path/sub$i/deep")?
+            std.sys.write_text("$path/sub$i/deep/note.txt", "hello")?
+        }
+        let t = Tree.from_found(walk(path, 4))
+        let files: u64 = 0
+        for n in t.nodes { files += n.files.to_u64() }
+        assert files == 40
+        assert t.nodes.len() == 81
+        assert t.denied == 0
+    }
+}
+
+priv fn part(parent: u32, name_at: u32, name_len: u16, own: u64) -> Node {
+    Node { parent, files: 1, name_at, name_len, name_part: 0, own }
+}
+
+/// C: holds Films (one big film, one tiny folder) and Music.
+priv fn small_drive() -> Snapshot {
+    let mb: u64 = 1_048_576
+    let names: Vec<u8> = std.bytes.of_str("C:FilmsMusicTiny")
+    let t = Tree {
+        nodes: [part(3, 12, 4, 100), part(2, 7, 5, 300 * mb), part(NO_PARENT, 0, 2, mb), part(2, 2, 5, 900 * mb)]
+        names: [move names]
+    }
+    let film: Vec<u8> = std.bytes.of_str("film.mkv")
+    t.big.add(BigFile { disk: 800 * mb, folder: 3, name: move film })
+    t.add_up()
+    t.snapshot(1_000, 25, false)
+}
+
+test "a snapshot sorts folders and leaves out tiny ones" {
+    let s = small_drive()
+    assert s.files == 4
+    assert s.rows.len() == 3
+    assert s.path(0) == "C:"
+    assert s.path(1) == "C:\\Films"
+    assert s.path(2) == "C:\\Music"
+    // The tiny folder isn't listed, but its size still counts.
+    assert s.rows[1].total == 900 * 1_048_576 + 100
+    assert s.file_name(0) == "film.mkv"
+    assert s.big[0].folder == 1
+}
+
+test "a snapshot survives saving, and damage is noticed" {
+    let s = small_drive()
+    let bytes = s.encode()
+    let back = Snapshot.decode(bytes) ?? Snapshot {}
+    assert back.rows == s.rows
+    assert back.big == s.big
+    assert back.names == s.names
+    assert !back.by_table
+    assert back.taken == 1_000 && back.scan_ms == 25 && back.files == 4
+    assert Snapshot.decode(bytes.view_of()[0..bytes.len() - 1]).is_none()
+    // A row that claims to be its own parent's parent would loop forever.
+    bytes[40 + 38] = 2
+    assert Snapshot.decode(bytes).is_none()
+}
+
+test "a folder lists its subfolders and big files by size" {
+    let s = small_drive()
+    let top = list_items(s, 0, false)
+    assert top.len() == 2
+    assert top[0].at == 1 && !top[0].is_file
+    let films = list_items(s, 1, false)
+    assert films.len() == 1 && films[0].is_file
+    assert list_items(s, 0, true).len() == 1
+}
+
+test "long names keep both ends" {
+    assert shorten("short.txt", 20) == "short.txt"
+    assert shorten("abcdefghijklmnopqrstuvwxyz", 10) == "abcdef…xyz"
+}
+
+/// A tree from `path=megabytes` lines, each one a file. Folders appear as needed.
+priv fn scan_of(files: [str]) -> Snapshot {
+    let t = Tree { nodes: [Node { parent: NO_PARENT, files: 0, name_at: 0, name_len: 2, name_part: 0, own: 0 }] }
+    let names = std.bytes.of_str("C:")
+    let known: Vec<str> = [""]
+    for line in files {
+        let parts = line.split("=")
+        let disk = (std.num.parse_u64(parts[1]) ?? 0) * 1_048_576
+        let steps = parts[0].split("/")
+        let at: u64 = 0
+        let path = ""
+        for i in 0..steps.len() - 1 {
+            path = "$path/${steps[i]}"
+            let found: u64 = known.len()
+            for k in 0..known.len() { if known[k] == path { found = k } }
+            if found == known.len() {
+                known.push(path.clone())
+                let name = std.bytes.of_str(steps[i])
+                t.nodes.push(Node {
+                    parent: at.to_u32(), files: 0, own: 0
+                    name_at: names.len().to_u32(), name_len: name.len().to_u16(), name_part: 0
+                })
+                names.append_copy(name)
+            }
+            at = found
+        }
+        t.nodes[at].own += disk
+        t.nodes[at].files += 1
+        t.big.add(BigFile { disk, folder: at.to_u32(), name: std.bytes.of_str(steps[steps.len() - 1]) })
+    }
+    t.names.push(move names)
+    t.big.trim()
+    t.add_up()
+    t.snapshot(0, 0, true)
+}
+
+priv fn told(g: Growth) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in g.changes { out.push("${c.name} ${c.delta / 1_048_576} ${c.note}") }
+    move out
+}
+
+test "growth is reported once, where it happened" {
+    let old = scan_of(["Users/me/Desktop/models/a.gguf=500", "Users/me/Music/x.mp3=100", "Windows/w.dll=900"])
+    let new = scan_of(["Users/me/Desktop/models/a.gguf=500", "Users/me/Desktop/models/b.gguf=700", "Users/me/Music/x.mp3=100", "Windows/w.dll=905"])
+    let g = compare(old, new)
+    assert g.net == 705 * 1_048_576
+    assert told(g) == ["models 700 mostly b.gguf"]
+    assert g.changes[0].inside == "C:\\Users\\me\\Desktop"
+}
+
+test "new, gone and shrunk folders are told apart" {
+    let old = scan_of(["Games/Old/o.bin=300", "Games/Kept/k.bin=50", "Logs/l.log=400"])
+    let new = scan_of(["Games/New/Deep/n.bin=800", "Games/Kept/k.bin=50", "Logs/l.log=100"])
+    let g = compare(old, new)
+    // Only the top new folder counts, growth comes first, and equal amounts keep their order.
+    assert g.changes.len() == 3
+    assert g.changes[0].name == "New" && g.changes[0].kind == .New
+    assert g.changes[1].delta == -300 * 1_048_576 && g.changes[2].delta == -300 * 1_048_576
+    assert g.net == 200 * 1_048_576
+}
+
+test "growth and shrinking in one folder don't hide each other" {
+    let old = scan_of(["Box/A/a.bin=100", "Box/B/b.bin=900"])
+    let new = scan_of(["Box/A/a.bin=900", "Box/B/b.bin=100"])
+    let g = compare(old, new)
+    assert g.net == 0
+    assert told(g) == ["A 800 mostly a.bin", "B -800 mostly b.bin"]
+}
+
+test "many small changes are told by the folder they share" {
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    for i in 0..10 {
+        before.push("Cache/d$i/f=5")
+        after.push("Cache/d$i/f=15")
+    }
+    assert told(compare(scan_of(before), scan_of(after))) == ["Cache 100 spread over many files"]
+}
+
+test "a busy drive still gives a short list" {
+    let before: Vec<str> = ["Keep/k=1"]
+    let after: Vec<str> = ["Keep/k=1"]
+    for i in 0..90 { after.push("Dir$i/f=${30 + i * 10}") }
+    let g = compare(scan_of(before), scan_of(after))
+    assert g.changes.len() <= 40 && g.changes.len() > 10
+}
+
+test "the open folder is found again after a new scan" {
+    let old = scan_of(["Users/me/Desktop/a=50", "Windows/w=90"])
+    let new = scan_of(["Users/me/Music/m=500", "Windows/w=90"])
+    let desktop: u32 = 0
+    for i in 0..old.rows.len() { if old.name(i) == "Desktop" { desktop = i.to_u32() } }
+    assert new.path(follow(old, desktop, new).to_u64()) == "C:\\Users\\me"
+}
+
+test "a week-old scan is compared first, else the oldest" {
+    assert compare_order([80, 85, 92, 93, 99, 100], 100) == [93, 92, 85, 80, 99]
+    assert compare_order([97, 99, 100], 100) == [97, 99]
+    assert compare_order([100], 100).is_empty()
+}
+
+test "old scans thin out, but a rare scan is never lost" {
+    let days: Vec<u64> = []
+    for d in 1000..1200 { days.push(d) }
+    let gone = surplus(days, 1199)
+    // Two weeks of days, eight or nine weeks and a few months remain.
+    assert days.len() - gone.len() < 32
+    assert surplus([1000, 1100, 1199], 1199).is_empty()
+}
+
+test "time spans read naturally" {
+    assert span_text(60) == "1 minute"
+    assert span_text(3 * 3600) == "3 hours"
+    assert span_text(7 * 86_400 + 600) == "7 days"
+}
+
+test "the task runs one fixed command from a protected folder" {
+    let xml = task_xml("PC\\Ann & <Bob>")
+    assert xml.contains("<UserId>PC\\Ann &amp; &lt;Bob&gt;</UserId>")
+    assert xml.contains("<Command>\"C:\\Program Files\\Grew\\grew.exe\"</Command>")
+    assert xml.contains("<Arguments>C: --save \"C:\\Program Files\\Grew\\data\\C.new\"</Arguments>")
+}
+
+test "account names that could change a command are refused" {
+    assert valid_user("PC\\ann")
+    assert !valid_user("PC\\a\" & del x")
+    assert !valid_user("PC\\%PATH%")
+    assert !valid_user("ann")
+}
+
+priv fn search_names(s: Snapshot, query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in search(s, search_words(query)) {
+        out.push(if it.is_file { s.file_name(it.at.to_u64()) } else { s.name(it.at.to_u64()) })
+    }
+    move out
+}
+
+test "search finds folders and files by name, largest first" {
+    let s = scan_of(["Desktop/models/Qwen.gguf=700", "Desktop/old/notes.txt=50", "Work/Models/tiny.bin=90"])
+    assert search_names(s, "models") == ["models", "Models"]
+    assert search_names(s, "QWEN") == ["Qwen.gguf"]
+    // More words narrow it by folder; the order doesn't matter, and a path works.
+    assert search_names(s, "models work") == ["Models"]
+    assert search_names(s, "Desktop\\models") == ["models"]
+    // Things inside a match aren't matches themselves.
+    assert search_names(s, "desktop") == ["Desktop"]
+    assert search_names(s, "   ").is_empty()
+    assert search_names(s, "nowhere").is_empty()
+}
+
+test "search ignores accents and capitals" {
+    let s = scan_of(["MÚSICA/Canción.mp3=60", "Años/ñ.bin=50", "Straße/x=40"])
+    assert search_names(s, "musica") == ["MÚSICA"]
+    assert search_names(s, "cancion") == ["Canción.mp3"]
+    assert search_names(s, "años") == ["Años"]
+    assert search_names(s, "anos") == ["Años"]
+    assert search_names(s, "straße") == ["Straße"]
+}

@@ -1,0 +1,49 @@
+/// Decodes Windows' `FILE_FULL_DIR_INFO` records.
+namespace grew
+
+pub const CLASS_FULL_DIR: u32 = 14
+priv const ATTR_FOLDER: u32 = 0x10
+priv const ATTR_REPARSE: u32 = 0x400
+priv const TAG_JUNCTION: u32 = 0xA000_0003
+priv const TAG_SYMLINK: u32 = 0xA000_000C
+priv const NAME_AT: u64 = 68
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind { File, Folder, Link }
+
+@derive(Copy)
+pub struct Entry {
+    kind: EntryKind
+    /// Bytes reserved on disk, so online-only cloud files count as zero.
+    disk: u64
+    /// Where the UTF-16 name sits in the buffer, in bytes.
+    name_at: u64
+    name_bytes: u64
+    /// Offset of the next record, or 0 after the last one.
+    next: u64
+}
+
+pub fn Entry.read(buf: [u8], at: u64) -> Entry {
+    let step = std.bytes.load_u32_le(buf, at).to_u64()
+    let attrs = std.bytes.load_u32_le(buf, at + 56)
+    // For a reparse point, the EaSize field holds its tag.
+    let tag = std.bytes.load_u32_le(buf, at + 64)
+    let link = attrs & ATTR_REPARSE != 0 && (tag == TAG_JUNCTION || tag == TAG_SYMLINK)
+    let kind: EntryKind = if attrs & ATTR_FOLDER == 0 { .File } else if link { .Link } else { .Folder }
+    Entry {
+        kind
+        disk: std.bytes.load_u64_le(buf, at + 48)
+        name_at: at + NAME_AT
+        name_bytes: std.bytes.load_u32_le(buf, at + 60).to_u64()
+        next: if step == 0 { 0 } else { at + step }
+    }
+}
+
+/// Whether the name is `.` or `..`.
+pub fn Entry.is_dots(e: Entry, buf: [u8]) -> bool {
+    if e.name_bytes > 4 { return false }
+    for i in 0..e.name_bytes / 2 {
+        if std.bytes.load_u16_le(buf, e.name_at + i * 2) != '.' { return false }
+    }
+    true
+}

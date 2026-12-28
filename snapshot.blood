@@ -1,0 +1,208 @@
+/// A finished scan, trimmed to what matters and small enough to keep one per day.
+namespace grew
+
+/// The first bytes also say how the scan was made.
+priv const MAGIC_TABLE: u32 = 0x3157_5247
+priv const MAGIC_WALK: u32 = 0x5757_5247
+priv const HEAD_BYTES: u64 = 40
+priv const ROW_BYTES: u64 = 38
+priv const FILE_BYTES: u64 = 18
+/// Smaller folders are left out; their size still counts in the folder above.
+priv const SMALLEST_FOLDER: u64 = 1_048_576
+
+/// A folder. Row 0 is the top, and a folder's subfolders sit together, largest first.
+@derive(Copy, Eq)
+pub struct Row {
+    parent: u32
+    first: u32
+    count: u32
+    /// Files directly inside.
+    files: u32
+    total: u64
+    /// Bytes of the files directly inside.
+    own: u64
+    name_at: u32
+    name_len: u16
+}
+
+@derive(Copy, Eq)
+pub struct SavedFile { disk: u64, folder: u32, name_at: u32, name_len: u16 }
+
+pub struct Snapshot {
+    /// Seconds since 1970.
+    taken: u64 = 0
+    scan_ms: u64 = 0
+    files: u64 = 0
+    /// Read from the file table. A walk counts a file once per link, so the two don't compare.
+    by_table: bool = true
+    rows: Vec<Row> = []
+    big: Vec<SavedFile> = []
+    names: Vec<u8> = []
+}
+
+pub fn Snapshot.name(s: Snapshot, row: u64) -> str {
+    let r = s.rows[row]
+    s.text(r.name_at, r.name_len)
+}
+
+pub fn Snapshot.file_name(s: Snapshot, file: u64) -> str {
+    let f = s.big[file]
+    s.text(f.name_at, f.name_len)
+}
+
+priv fn Snapshot.text(s: Snapshot, at: u32, len: u16) -> str {
+    readable(s.names.view_of()[at.to_u64()..at.to_u64() + len.to_u64()])
+}
+
+pub fn Snapshot.path(s: Snapshot, row: u64) -> str {
+    let parts: Vec<str> = []
+    let at = row
+    loop {
+        parts.push(s.name(at))
+        if at == 0 { break }
+        at = s.rows[at].parent.to_u64()
+    }
+    parts.reverse()
+    // A walked drive is named `C:\`, one read by its table `C:`.
+    std.text.join(parts, "\\").replace("\\\\", "\\")
+}
+
+pub fn Tree.snapshot(t: Tree, taken: u64, scan_ms: u64, by_table: bool) -> Snapshot {
+    let s = Snapshot { taken, scan_ms, by_table }
+    if t.nodes.is_empty() { return move s }
+    let root = t.root()
+    // A small folder deserves its small subfolders.
+    let least = std.num.min(SMALLEST_FOLDER, t.total[root] / 10_000)
+    let kept: Vec<u32> = []
+    for i in 0..t.nodes.len() {
+        s.files += t.nodes[i].files.to_u64()
+        if i != root && t.total[i] >= least { kept.push(i.to_u32()) }
+    }
+    // Brothers together, largest first.
+    kept.sort_unstable_by { a, b =>
+        let (x, y) = (a.to_u64(), b.to_u64())
+        let (p, q) = (t.nodes[x].parent, t.nodes[y].parent)
+        if p != q { p.cmp(q) } else { t.total[y].cmp(t.total[x]) }
+    }
+    let first_kept = Vec.filled<u32>(t.nodes.len(), NO_PARENT)
+    for k in 0..kept.len() {
+        let p = t.nodes[kept[k].to_u64()].parent.to_u64()
+        if first_kept[p] == NO_PARENT { first_kept[p] = k.to_u32() }
+    }
+    let row_of = Vec.filled<u32>(t.nodes.len(), NO_PARENT)
+    let order: Vec<u32> = [root.to_u32()]
+    s.rows.push(s.row(t, root, 0))
+    let at: u64 = 0
+    while at < order.len() {
+        let node = order[at].to_u64()
+        row_of[node] = at.to_u32()
+        if first_kept[node] != NO_PARENT {
+            let k = first_kept[node].to_u64()
+            s.rows[at].first = s.rows.len().to_u32()
+            while k < kept.len() && t.nodes[kept[k].to_u64()].parent.to_u64() == node {
+                let r = s.row(t, kept[k].to_u64(), at.to_u32())
+                s.rows.push(r)
+                order.push(kept[k])
+                s.rows[at].count += 1
+                k += 1
+            }
+        }
+        at += 1
+    }
+    for b in t.big.files {
+        let folder = row_of[b.folder.to_u64()]
+        if folder != NO_PARENT {
+            s.big.push(SavedFile { disk: b.disk, folder, name_at: s.names.len().to_u32(), name_len: b.name.len().to_u16() })
+            s.names.append_copy(b.name)
+        }
+    }
+    move s
+}
+
+/// The row for `node`, adding its name.
+priv fn Snapshot.row(mut s: Snapshot, t: Tree, node: u64, parent: u32) -> Row {
+    let n = t.nodes[node]
+    let name_at = s.names.len().to_u32()
+    let from = n.name_at.to_u64()
+    for i in from..from + n.name_len.to_u64() { s.names.push(t.names[n.name_part.to_u64()][i]) }
+    Row { parent, first: 0, count: 0, files: n.files, total: t.total[node], own: n.own, name_at, name_len: n.name_len }
+}
+
+pub fn Snapshot.encode(s: Snapshot) -> Vec<u8> {
+    let size = HEAD_BYTES + s.rows.len() * ROW_BYTES + s.big.len() * FILE_BYTES + s.names.len()
+    let out = Vec.with_capacity<u8>(size)
+    out.push_u32_le(if s.by_table { MAGIC_TABLE } else { MAGIC_WALK })
+    out.push_u64_le(s.taken)
+    out.push_u64_le(s.scan_ms)
+    out.push_u64_le(s.files)
+    out.push_u32_le(s.rows.len().to_u32())
+    out.push_u32_le(s.big.len().to_u32())
+    out.push_u32_le(s.names.len().to_u32())
+    for r in s.rows {
+        out.push_u32_le(r.parent)
+        out.push_u32_le(r.first)
+        out.push_u32_le(r.count)
+        out.push_u32_le(r.files)
+        out.push_u64_le(r.total)
+        out.push_u64_le(r.own)
+        out.push_u32_le(r.name_at)
+        out.push_u16_le(r.name_len)
+    }
+    for f in s.big {
+        out.push_u64_le(f.disk)
+        out.push_u32_le(f.folder)
+        out.push_u32_le(f.name_at)
+        out.push_u16_le(f.name_len)
+    }
+    out.append_copy(s.names)
+    move out
+}
+
+/// `.None` for anything damaged or from another version.
+pub fn Snapshot.decode(b: [u8]) -> Option<Snapshot> {
+    if b.len() < HEAD_BYTES { return .None }
+    let magic = std.bytes.load_u32_le(b, 0)
+    if magic != MAGIC_TABLE && magic != MAGIC_WALK { return .None }
+    let rows = std.bytes.load_u32_le(b, 28).to_u64()
+    let big = std.bytes.load_u32_le(b, 32).to_u64()
+    let names = std.bytes.load_u32_le(b, 36).to_u64()
+    if rows == 0 || b.len() != HEAD_BYTES + rows * ROW_BYTES + big * FILE_BYTES + names { return .None }
+    let s = Snapshot {
+        taken: std.bytes.load_u64_le(b, 4)
+        scan_ms: std.bytes.load_u64_le(b, 12)
+        files: std.bytes.load_u64_le(b, 20)
+        by_table: magic == MAGIC_TABLE
+        rows: Vec.with_capacity<Row>(rows)
+        big: Vec.with_capacity<SavedFile>(big)
+    }
+    for i in 0..rows {
+        let at = HEAD_BYTES + i * ROW_BYTES
+        let r = Row {
+            parent: std.bytes.load_u32_le(b, at)
+            first: std.bytes.load_u32_le(b, at + 4)
+            count: std.bytes.load_u32_le(b, at + 8)
+            files: std.bytes.load_u32_le(b, at + 12)
+            total: std.bytes.load_u64_le(b, at + 16)
+            own: std.bytes.load_u64_le(b, at + 24)
+            name_at: std.bytes.load_u32_le(b, at + 32)
+            name_len: std.bytes.load_u16_le(b, at + 36)
+        }
+        let above = i == 0 || r.parent.to_u64() < i
+        if !above || r.first.to_u64() + r.count.to_u64() > rows { return .None }
+        if r.name_at.to_u64() + r.name_len.to_u64() > names { return .None }
+        s.rows.push(r)
+    }
+    for i in 0..big {
+        let at = HEAD_BYTES + rows * ROW_BYTES + i * FILE_BYTES
+        let f = SavedFile {
+            disk: std.bytes.load_u64_le(b, at)
+            folder: std.bytes.load_u32_le(b, at + 8)
+            name_at: std.bytes.load_u32_le(b, at + 12)
+            name_len: std.bytes.load_u16_le(b, at + 16)
+        }
+        if f.folder.to_u64() >= rows || f.name_at.to_u64() + f.name_len.to_u64() > names { return .None }
+        s.big.push(f)
+    }
+    s.names = b[b.len() - names..b.len()].to_vec()
+    .Some(move s)
+}

@@ -1,0 +1,85 @@
+/// The few Windows calls Grew makes. The ones that touch the disk only read.
+namespace grew
+
+pub shareable extern service Win {
+    fn create_file(
+        @ptr path: [u16], access: u32, share: u32, security: Option<std.ffi.Ptr<u8>>,
+        disposition: u32, flags: u32, template: u64,
+    ) -> u64 = "CreateFileW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn info(handle: u64, class: u32, @ptr mut out: [u8], len: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn control(
+        handle: u64, code: u32, input: Option<std.ffi.Ptr<u8>>, input_len: u32,
+        @ptr mut out: [u8], out_len: u32, mut returned: u32, overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "DeviceIoControl"
+    fn read_at(
+        handle: u64, event: u64, apc: u64, context: u64, mut status: IoStatus,
+        @ptr mut out: [u8], len: u32, offset: DiskOffset, key: u64,
+    ) -> i32 = "NtReadFile"
+    fn set_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+    fn own_path(module: u64, @ptr mut out: [u16], len: u32) -> u32 = "GetModuleFileNameW"
+    fn shell(window: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], folder: Option<std.ffi.Ptr<u16>>, show: i32) -> u64 = "ShellExecuteW"
+    /// Finds a byte, which is also how we learn where a buffer sits in memory.
+    fn find_byte(@ptr buf: [u8], byte: i32, len: u64) -> u64 = "memchr"
+}
+
+@repr(C) @derive(Copy)
+pub struct IoStatus { status: u64 = 0, bytes: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct DiskOffset { at: u64 }
+
+priv const INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const LIST_DIRECTORY: u32 = 1
+priv const GENERIC_READ: u32 = 0x8000_0000
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+/// Backup semantics opens a folder; the reparse flag opens a link itself, never its target.
+priv const OPEN_FOLDER: u32 = 0x0220_0000
+/// Reads past Windows' file cache, so a scan doesn't push other apps' files out of memory.
+priv const NO_CACHE: u32 = 0x2000_0000
+pub const PAGE: u64 = 4096
+
+/// Opens a folder for listing. `path` is a NUL-terminated `\\?\` path.
+pub fn open_folder(path: [u16]) -> Option<u64> needs { Win } {
+    let h = Win.create_file(path, LIST_DIRECTORY, SHARE_ALL, .None, OPEN_EXISTING, OPEN_FOLDER, 0)
+    if h == INVALID { .None } else { .Some(h) }
+}
+
+/// Opens a whole drive for raw reading, such as `\\.\C:`. Windows allows it only for administrators.
+pub fn open_drive(letter: u16) -> Option<u64> needs { Win } {
+    let path: Vec<u16> = ['\\', '\\', '.', '\\', letter, ':', 0]
+    let h = Win.create_file(path, GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, NO_CACHE, 0)
+    if h == INVALID { .None } else { .Some(h) }
+}
+
+/// How far into `buf` the next memory page starts. Uncached reads must land on one.
+pub fn page_start(mut buf: Vec<u8>) -> u64 needs { Win } {
+    buf[0] = 0
+    let at = Win.find_byte(buf, 0, 1)
+    (PAGE - at % PAGE) % PAGE
+}
+
+/// Fills `out` from byte `at` of the drive.
+pub fn read_drive(handle: u64, at: u64, mut out: [u8]) -> bool needs { Win } {
+    let status = IoStatus {}
+    let want = out.len()
+    let code = Win.read_at(handle, 0, 0, 0, mut status, mut out, want.to_u32(), DiskOffset { at }, 0)
+    code == 0 && status.bytes == want
+}
+
+/// Starts another program without a window.
+pub fn open_hidden(program: str, args: str) -> bool needs { Win } {
+    let verb = std.sys.utf8_to_utf16_nul("open")
+    Win.shell(0, verb, std.sys.utf8_to_utf16_nul(program), std.sys.utf8_to_utf16_nul(args), .None, 0) > 32
+}
+
+/// Starts this program again without a window. As administrator, Windows asks the user first;
+/// false means they said no.
+pub fn start_hidden(args: str, as_admin: bool) -> bool needs { Win } {
+    let me = Vec.filled<u16>(32768, 0)
+    if Win.own_path(0, mut me, 32768) == 0 { return false }
+    let verb = std.sys.utf8_to_utf16_nul(if as_admin { "runas" } else { "open" })
+    // Windows answers with a number above 32 when it worked.
+    Win.shell(0, verb, me, std.sys.utf8_to_utf16_nul(args), .None, 0) > 32
+}

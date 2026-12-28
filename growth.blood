@@ -1,0 +1,216 @@
+/// Works out what changed between two saved scans, and which old scans are worth keeping.
+namespace grew
+
+priv const LEAST_CHANGE: i64 = 20_971_520
+priv const MOST_CHANGES: u64 = 40
+priv const WEEK: u64 = 7
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Resized, New, Gone }
+
+pub struct Change {
+    kind: ChangeKind
+    delta: i64
+    /// The row to open in the newer scan; for something gone, the folder it was in.
+    folder: u32
+    name: str
+    /// The folder it is in, or empty for the drive itself.
+    inside: str
+    note: str
+}
+
+pub struct Growth {
+    /// Seconds between the two scans, and when the older one was made.
+    span: u64
+    since: u64
+    net: i64
+    /// Growth first, then what was freed, each with the largest on top.
+    changes: Vec<Change>
+}
+
+/// The child of `folder` called `name`, looking first where it was last time.
+priv fn Snapshot.child(s: Snapshot, folder: u64, name: [u8], hint: u64) -> u32 {
+    let r = s.rows[folder]
+    let n = r.count.to_u64()
+    for k in 0..n {
+        let at = r.first.to_u64() + (hint + k) % n
+        let c = s.rows[at]
+        let from = c.name_at.to_u64()
+        if std.bytes.eq(s.names.view_of()[from..from + c.name_len.to_u64()], name) { return at.to_u32() }
+    }
+    NO_PARENT
+}
+
+/// For each folder in `new`, its row in `old`, or `NO_PARENT`.
+priv fn match_rows(old: Snapshot, new: Snapshot) -> Vec<u32> {
+    let old_of = Vec.filled<u32>(new.rows.len(), NO_PARENT)
+    old_of[0] = 0
+    for i in 0..new.rows.len() {
+        if old_of[i] == NO_PARENT { continue }
+        let r = new.rows[i]
+        for k in 0..r.count.to_u64() {
+            let c = new.rows[r.first.to_u64() + k]
+            let from = c.name_at.to_u64()
+            let name = new.names.view_of()[from..from + c.name_len.to_u64()]
+            old_of[r.first.to_u64() + k] = old.child(old_of[i].to_u64(), name, k)
+        }
+    }
+    move old_of
+}
+
+/// The row in `new` for the folder at `row` in `old`, or its nearest folder that still exists.
+pub fn follow(old: Snapshot, row: u32, new: Snapshot) -> u32 {
+    if row == 0 { return 0 }
+    let r = old.rows[row.to_u64()]
+    let above = follow(old, r.parent, new)
+    let from = r.name_at.to_u64()
+    let found = new.child(above.to_u64(), old.names.view_of()[from..from + r.name_len.to_u64()], 0)
+    if found == NO_PARENT { above } else { found }
+}
+
+/// The file in `folder` of `after` that gained the most since `before`, and how much.
+priv fn biggest_gain(before: Snapshot, was: u32, after: Snapshot, folder: u32) -> (str, i64) {
+    // Files too small to be listed have an unknown size, but never above the smallest one listed.
+    let unknown: u64 = if before.big.len() < KEEP_FILES { 0 } else { before.big[before.big.len() - 1].disk }
+    let best: i64 = 0
+    let name = ""
+    for i in 0..after.big.len() {
+        let f = after.big[i]
+        if f.folder != folder { continue }
+        let mine = after.file_name(i)
+        let old_size = unknown
+        for k in 0..before.big.len() {
+            if before.big[k].folder == was && before.file_name(k) == mine { old_size = before.big[k].disk }
+        }
+        let gain = f.disk.to_i64() - old_size.to_i64()
+        if gain > best {
+            best = gain
+            name = move mine
+        }
+    }
+    (move name, best)
+}
+
+/// The path of the folder it is in, or empty for the drive itself.
+pub fn Snapshot.place(s: Snapshot, row: u64) -> str {
+    if row == 0 { "" } else { s.path(s.rows[row].parent.to_u64()) }
+}
+
+/// Changes of at least `least` bytes, each reported once, in the deepest folder that explains it.
+priv fn find_changes(old: Snapshot, new: Snapshot, old_of: Vec<u32>, still: Vec<bool>, least: i64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    // What the folders below have already reported.
+    let told = Vec.filled<i64>(new.rows.len(), 0)
+    for back in 0..new.rows.len() {
+        // Folders come after the one they are in, so going backwards visits the deepest first.
+        let i = new.rows.len() - 1 - back
+        let r = new.rows[i]
+        let up = r.parent.to_u64()
+        let total = r.total.to_i64()
+        if old_of[i] == NO_PARENT {
+            if old_of[up] != NO_PARENT && total >= least {
+                told[up] += total
+                out.push(Change {
+                    kind: .New, delta: total, folder: i.to_u32()
+                    name: new.name(i), inside: new.place(i), note: "new, or nearly empty before"
+                })
+            }
+            continue
+        }
+        let was = old.rows[old_of[i].to_u64()]
+        for k in was.first.to_u64()..was.first.to_u64() + was.count.to_u64() {
+            let lost = old.rows[k].total.to_i64()
+            if !still[k] && lost >= least {
+                told[i] -= lost
+                out.push(Change {
+                    kind: .Gone, delta: -lost, folder: i.to_u32()
+                    name: old.name(k), inside: new.path(i), note: "gone, or nearly empty now"
+                })
+            }
+        }
+        let delta = total - was.total.to_i64()
+        let rest = delta - told[i]
+        if std.i64.abs(rest) >= least {
+            let (file, gain) = if rest > 0 {
+                biggest_gain(old, old_of[i], new, i.to_u32())
+            } else {
+                biggest_gain(new, i.to_u32(), old, old_of[i])
+            }
+            let note = if gain * 2 >= std.i64.abs(rest) {
+                "mostly $file"
+            } else if told[i] != 0 {
+                "besides the other changes listed inside it"
+            } else {
+                "spread over many files"
+            }
+            out.push(Change { kind: .Resized, delta: rest, folder: i.to_u32(), name: new.name(i), inside: new.place(i), note: move note })
+            told[i] = delta
+        }
+        if i > 0 { told[up] += told[i] }
+    }
+    move out
+}
+
+pub fn compare(old: Snapshot, new: Snapshot) -> Growth {
+    let old_of = match_rows(old, new)
+    let still = Vec.filled<bool>(old.rows.len(), false)
+    for o in old_of { if o != NO_PARENT { still[o.to_u64()] = true } }
+    let least = LEAST_CHANGE
+    let changes = find_changes(old, new, old_of, still, least)
+    // A busy drive gets its larger changes only, so the list stays readable.
+    while changes.len() > MOST_CHANGES {
+        least *= 2
+        changes = find_changes(old, new, old_of, still, least)
+    }
+    changes.sort_by { a, b =>
+        if (a.delta > 0) != (b.delta > 0) { b.delta.cmp(a.delta) } else { std.i64.abs(b.delta).cmp(std.i64.abs(a.delta)) }
+    }
+    Growth {
+        span: if new.taken > old.taken { new.taken - old.taken } else { 0 }
+        since: old.taken
+        net: new.rows[0].total.to_i64() - old.rows[0].total.to_i64()
+        changes: move changes
+    }
+}
+
+/// Which saved days to compare `today` with, best first: a week old or just over, else the oldest.
+pub fn compare_order(days: Vec<u64>, today: u64) -> Vec<u64> {
+    let old: Vec<u64> = []
+    let recent: Vec<u64> = []
+    for d in days {
+        if d + WEEK <= today { old.push(d) } else if d < today { recent.push(d) }
+    }
+    old.sort()
+    old.reverse()
+    recent.sort()
+    old.append_copy(recent)
+    move old
+}
+
+/// Saved days that can go: all are kept for two weeks, then one a week, then one a month.
+pub fn surplus(days: Vec<u64>, today: u64) -> Vec<u64> {
+    let newest_first = days.clone()
+    newest_first.sort()
+    newest_first.reverse()
+    let out: Vec<u64> = []
+    let last: (u64, u64) = (0, 0)
+    for d in newest_first {
+        let age = if today > d { today - d } else { 0 }
+        let slot: (u64, u64) = if age <= 14 { (1, d) } else if age <= 70 { (2, d / 7) } else { (3, d / 28) }
+        if slot == last { out.push(d) }
+        last = slot
+    }
+    move out
+}
+
+/// "3 hours", "7 days".
+pub fn span_text(seconds: u64) -> str {
+    let (n, unit) = if seconds < 5400 {
+        ((seconds + 30) / 60, "minute")
+    } else if seconds < 129_600 {
+        ((seconds + 1800) / 3600, "hour")
+    } else {
+        ((seconds + 43_200) / 86_400, "day")
+    }
+    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+}

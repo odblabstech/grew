@@ -1,0 +1,70 @@
+namespace grew
+
+pub fn size(bytes: u64) -> str {
+    let gb = bytes.to_f64() / 1_073_741_824.0
+    if gb >= 1.0 { "${std.text.fmt_f64_fixed(gb, 1)} GB" } else { "${bytes / 1_048_576} MB" }
+}
+
+/// Scans a drive by its file table when allowed, or any folder by walking it.
+priv fn scan(path: str, walk_only: bool, threads: u64) -> (Tree, bool) needs { Win, std.tasks.Tasks } {
+    let whole_drive = path.len() <= 3 && path.len() >= 2 && path.byte(1) == ':'
+    if whole_drive && !walk_only {
+        if read_table(path.byte(0).to_u16()) is .Some(tree) { return (move tree, true) }
+    }
+    (Tree.from_found(walk(path, threads)), false)
+}
+
+priv fn report(t: Tree, by_table: bool, ms: u64) -> str {
+    let files: u64 = 0
+    for n in t.nodes { files += n.files.to_u64() }
+    let root = t.root()
+    let how = if by_table { "file table" } else { "folder walk" }
+    let out = "${t.path(root)}  ${size(t.total[root])}  $files files  ${t.nodes.len()} folders  ${t.denied} denied\n"
+    out.push("$ms ms by $how, peak ${(std.perf.peak_rss_bytes() ?? 0) / 1_048_576} MB of memory\n\nLargest folders\n")
+    for k in t.children(root, 12) { out.push("  ${size(t.total[k])}  ${t.name(k)}\n") }
+    out.push("\nLargest files\n")
+    for b in t.big.files.view_of()[0..std.num.min(t.big.files.len(), 10)] {
+        out.push("  ${size(b.disk)}  ${t.path(b.folder.to_u64())}\\${readable(b.name)}\n")
+    }
+    move out
+}
+
+/// `grew` opens the window. `grew PATH [--walk] [--threads N] [--save FILE]` scans and prints the
+/// result, or saves it for the window. --install USER and --uninstall are for the window's use.
+pub fn main() -> u8 {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks, ui.WindowHost } {
+        let args = std.os.args()
+        if args.is_empty() { return run_window() }
+        if args[0] == "--install" && args.len() == 2 { return if install(args[1]) { 0 } else { 1 } }
+        if args[0] == "--uninstall" { return if uninstall() { 0 } else { 1 } }
+        let path = "C:\\"
+        let walk_only = false
+        let threads: u64 = 8
+        let save = ""
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--walk" {
+                walk_only = true
+            } else if args[i] == "--threads" && i + 1 < args.len() {
+                i += 1
+                threads = std.num.parse_u64(args[i]) ?? threads
+            } else if args[i] == "--save" && i + 1 < args.len() {
+                i += 1
+                save = args[i].clone()
+            } else {
+                path = args[i].clone()
+            }
+            i += 1
+        }
+        let start = std.perf.now_ns()
+        let (t, by_table) = scan(path, walk_only, threads)
+        let ms = (std.perf.now_ns() - start) / 1_000_000
+        let done = if save.len() > 0 {
+            let taken = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+            (try std.sys.Fs.write_atomic(save, t.snapshot(taken, ms, by_table).encode())).is_ok()
+        } else {
+            (try std.sys.Stdio.write_out(report(t, by_table, ms))).is_ok()
+        }
+        if done { 0 } else { 1 }
+    }
+}

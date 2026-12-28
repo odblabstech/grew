@@ -1,0 +1,321 @@
+/// Reads NTFS's master file table straight from the drive: one record per file or folder, stored
+/// almost in one piece. That's far quicker than opening every folder, but needs administrator rights.
+namespace grew
+
+priv const GET_VOLUME_DATA: u32 = 0x0009_0064
+/// Measured: the drive is the limit, and more threads or other sizes are no faster.
+priv const CHUNK_BYTES: u64 = 4_194_304
+priv const READERS: u64 = 2
+priv const ROOT_RECORD: u64 = 5
+/// This record pretends to be as big as the whole drive.
+priv const BAD_CLUSTERS: u64 = 8
+priv const RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF
+
+priv const ATTR_LIST: u32 = 0x20
+priv const ATTR_NAME: u32 = 0x30
+priv const ATTR_DATA: u32 = 0x80
+priv const ATTR_END: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+pub struct Volume { cluster: u64, record: u64, table_at: u64, table_bytes: u64 }
+
+@derive(Copy)
+pub struct Chunk { at: u64, bytes: u64, first: u64 }
+
+/// Consecutive files in one folder, added together.
+@derive(Copy)
+pub struct Group { folder: u32, files: u32, disk: u64 }
+
+/// A file or folder whose details spill into other records.
+pub struct Split { record: u32, folder: u32, is_folder: bool, disk: u64, name: Vec<u8> }
+
+/// What one thread read.
+pub struct Table {
+    part: u16 = 0
+    /// Folders; until the parts are joined, `parent` is the parent's record number.
+    nodes: Vec<Node> = []
+    /// Each folder's own record number.
+    records: Vec<u32> = []
+    names: Vec<u8> = []
+    groups: Vec<Group> = []
+    splits: Vec<Split> = []
+    /// Sizes and names found in spill records; `record` is the file they belong to.
+    spills: Vec<Split> = []
+    big: Largest = Largest {}
+    failed: bool = false
+}
+
+/// Puts back the two bytes NTFS swaps out of every sector. False means a torn or unused record.
+pub fn repair(mut rec: [u8]) -> bool {
+    if std.bytes.load_u32_le(rec, 0) != 0x454C_4946 { return false }
+    let from = std.bytes.load_u16_le(rec, 4).to_u64()
+    let count = std.bytes.load_u16_le(rec, 6).to_u64()
+    if count == 0 || (count - 1) * 512 > rec.len() || from + count * 2 > rec.len() { return false }
+    for i in 1..count {
+        let end = i * 512 - 2
+        if rec[end] != rec[from] || rec[end + 1] != rec[from + 1] { return false }
+        rec[end] = rec[from + i * 2]
+        rec[end + 1] = rec[from + i * 2 + 1]
+    }
+    true
+}
+
+/// Reads one repaired record.
+pub fn Table.add(mut t: Table, rec: [u8], record: u64) {
+    let flags = std.bytes.load_u16_le(rec, 22)
+    if flags & 1 == 0 || record == BAD_CLUSTERS { return }
+    let base = std.bytes.load_u64_le(rec, 32) & RECORD_MASK
+    let disk: u64 = 0
+    let folder: u32 = NO_PARENT
+    let name_at: u64 = 0
+    let name_bytes: u64 = 0
+    let split = false
+    let at = std.bytes.load_u16_le(rec, 20).to_u64()
+    while at + 24 <= rec.len() {
+        let kind = std.bytes.load_u32_le(rec, at)
+        let len = std.bytes.load_u32_le(rec, at + 4).to_u64()
+        if kind == ATTR_END || len < 24 || at + len > rec.len() { break }
+        if kind == ATTR_LIST { split = true }
+        // Hard links have several names; the first one counts.
+        if kind == ATTR_NAME && name_bytes == 0 {
+            let body = at + std.bytes.load_u16_le(rec, at + 20).to_u64()
+            // Kind 2 is a short DOS name.
+            if body + 66 <= rec.len() && rec[body + 65] != 2 {
+                let bytes = rec[body + 64].to_u64() * 2
+                if body + 66 + bytes <= rec.len() {
+                    folder = (std.bytes.load_u64_le(rec, body) & RECORD_MASK).to_u32()
+                    name_at = body + 66
+                    name_bytes = bytes
+                }
+            }
+        }
+        // Small files live inside the record itself and use no extra space.
+        if kind == ATTR_DATA && rec[at + 8] != 0 && len >= 64 && std.bytes.load_u64_le(rec, at + 16) == 0 {
+            let packed = std.bytes.load_u16_le(rec, at + 12) & 0x80FF != 0
+            disk += std.bytes.load_u64_le(rec, if packed && len >= 72 { at + 64 } else { at + 40 })
+        }
+        at += len
+    }
+    let is_folder = flags & 2 != 0
+    if base != 0 || split || name_bytes == 0 {
+        let name = Vec.with_capacity<u8>(name_bytes)
+        push_name(mut name, rec, name_at, name_bytes)
+        if base != 0 {
+            t.spills.push(Split { record: base.to_u32(), folder, is_folder, disk, name: move name })
+        } else {
+            t.splits.push(Split { record: record.to_u32(), folder, is_folder, disk, name: move name })
+        }
+    } else if is_folder {
+        let start = t.names.len()
+        push_name(mut t.names, rec, name_at, name_bytes)
+        t.records.push(record.to_u32())
+        t.nodes.push(Node {
+            parent: folder, files: 0, own: disk
+            name_at: start.to_u32(), name_len: (t.names.len() - start).to_u16(), name_part: t.part
+        })
+    } else {
+        let last = t.groups.len()
+        if last > 0 && t.groups[last - 1].folder == folder {
+            t.groups[last - 1].files += 1
+            t.groups[last - 1].disk += disk
+        } else {
+            t.groups.push(Group { folder, files: 1, disk })
+        }
+        t.big.offer(disk, folder, rec, name_at, name_bytes)
+    }
+}
+
+/// Where the table's own pieces are, read from its first record.
+pub fn table_chunks(rec: [u8], v: Volume) -> Vec<Chunk> {
+    let chunks: Vec<Chunk> = []
+    let at = std.bytes.load_u16_le(rec, 20).to_u64()
+    let first: u64 = 0
+    while at + 64 <= rec.len() {
+        let kind = std.bytes.load_u32_le(rec, at)
+        let len = std.bytes.load_u32_le(rec, at + 4).to_u64()
+        if kind == ATTR_END || len < 24 || at + len > rec.len() { break }
+        if kind == ATTR_DATA && rec[at + 8] != 0 {
+            let p = at + std.bytes.load_u16_le(rec, at + 32).to_u64()
+            let cluster: i64 = 0
+            while p < at + len && rec[p] != 0 {
+                let count_bytes = (rec[p] & 15).to_u64()
+                let move_bytes = (rec[p] >> 4).to_u64()
+                let clusters = little(rec, p + 1, count_bytes)
+                cluster += signed_little(rec, p + 1 + count_bytes, move_bytes)
+                p += 1 + count_bytes + move_bytes
+                let left = clusters * v.cluster
+                let from = cluster.to_u64() * v.cluster
+                while left > 0 && first * v.record < v.table_bytes {
+                    let bytes = std.num.min(std.num.min(left, CHUNK_BYTES), v.table_bytes - first * v.record)
+                    chunks.push(Chunk { at: from, bytes, first })
+                    from += bytes
+                    left -= bytes
+                    first += bytes / v.record
+                }
+            }
+        }
+        at += len
+    }
+    move chunks
+}
+
+priv fn little(b: [u8], at: u64, n: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..n { x |= b[at + i].to_u64() << (i * 8) }
+    x
+}
+
+priv fn signed_little(b: [u8], at: u64, n: u64) -> i64 {
+    if n == 0 { return 0 }
+    let sh: u64 = 64 - n * 8
+    (little(b, at, n) << sh).to_i64() >> sh.to_i64()
+}
+
+priv fn read_chunks(letter: u16, part: u16, v: Volume, chunks: Vec<Chunk>, next: Atomic<u64>) -> Table needs { Win } {
+    let t = Table { part }
+    let .Some(h) = open_drive(letter) else {
+        t.failed = true
+        return move t
+    }
+    let buf = Vec.filled<u8>(CHUNK_BYTES + PAGE, 0)
+    let start = page_start(mut buf)
+    loop {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= chunks.len() { break }
+        let c = chunks[i]
+        if !read_drive(h, c.at, mut buf.slice_mut(start, start + c.bytes)) {
+            t.failed = true
+            break
+        }
+        for r in 0..c.bytes / v.record {
+            let from = start + r * v.record
+            if repair(mut buf.slice_mut(from, from + v.record)) {
+                t.add(buf.view_of()[from..from + v.record], c.first + r)
+            }
+        }
+    }
+    let _ = Win.close(h)
+    move t
+}
+
+/// Reads the whole table of drive `letter`, or `.None` when that isn't possible here.
+pub fn read_table(letter: u16) -> Option<Tree> needs { Win, std.tasks.Tasks } {
+    let .Some(h) = open_drive(letter) else { return .None }
+    let info = Vec.filled<u8>(128, 0)
+    let got: u32 = 0
+    let ok = Win.control(h, GET_VOLUME_DATA, .None, 0, mut info, 128, mut got, .None) != 0
+    let cluster = std.bytes.load_u32_le(info, 44).to_u64()
+    let v = Volume {
+        cluster
+        record: std.bytes.load_u32_le(info, 48).to_u64()
+        table_bytes: std.bytes.load_u64_le(info, 56)
+        table_at: std.bytes.load_u64_le(info, 64) * cluster
+    }
+    let head = Vec.filled<u8>(PAGE * 2, 0)
+    let start = page_start(mut head)
+    // Records bigger than a cluster are legal but rare; the folder walk handles those drives.
+    let usable = ok && v.record >= 512 && v.record <= PAGE && v.cluster >= PAGE
+        && read_drive(h, v.table_at, mut head.slice_mut(start, start + PAGE))
+    let _ = Win.close(h)
+    if !usable || !repair(mut head.slice_mut(start, start + v.record)) { return .None }
+    let chunks = table_chunks(head.view_of()[start..start + v.record], v)
+    let covered: u64 = 0
+    for c in chunks { covered += c.bytes }
+    // A very fragmented table lists its pieces elsewhere.
+    if covered < v.table_bytes { return .None }
+    let next: Atomic<u64> = Atomic.new(0u64)
+    let parts = std.tasks.for_n_bounded(READERS, READERS) { i => read_chunks(letter, i.to_u16(), v, chunks, next) }
+    for p in parts { if p.failed { return .None } }
+    .Some(Tree.from_tables(move parts, v.table_bytes / v.record, letter))
+}
+
+/// Joins the threads' parts; folders are found by their record number.
+pub fn Tree.from_tables(move parts: Vec<Table>, records: u64, letter: u16) -> Tree {
+    let t = Tree {}
+    // Gather what the spill records say about each split file.
+    let where: Map<u32, u64> = Map.new()
+    let splits: Vec<Split> = []
+    for p in mut parts {
+        let mine = std.mem.take(mut p.splits)
+        for s in move mine {
+            where.insert(s.record, splits.len())
+            splits.push(move s)
+        }
+    }
+    for p in mut parts {
+        let spills = std.mem.take(mut p.spills)
+        for s in spills {
+            if where.lookup(s.record) is .Some(i) {
+                splits[i].disk += s.disk
+                if splits[i].name.is_empty() && !s.name.is_empty() {
+                    splits[i].name = s.name.clone()
+                    splits[i].folder = s.folder
+                }
+            }
+        }
+    }
+    let count = splits.len()
+    for p in parts { count += p.nodes.len() }
+    t.nodes = Vec.with_capacity<Node>(count)
+    let node_of = Vec.filled<u32>(records, NO_PARENT)
+    for p in mut parts {
+        let nodes = std.mem.take(mut p.nodes)
+        let ids = std.mem.take(mut p.records)
+        for i in 0..nodes.len() {
+            if ids[i] < records { node_of[ids[i].to_u64()] = t.nodes.len().to_u32() }
+            t.nodes.push(nodes[i])
+        }
+        t.names.push(std.mem.take(mut p.names))
+    }
+    // The last piece holds the split folders' names and the drive's own.
+    let extra: Vec<u8> = []
+    let part = t.names.len().to_u16()
+    for s in splits {
+        if s.is_folder && s.record < records {
+            node_of[s.record.to_u64()] = t.nodes.len().to_u32()
+            t.nodes.push(Node {
+                parent: s.folder, files: 0, own: s.disk
+                name_at: extra.len().to_u32(), name_len: s.name.len().to_u16(), name_part: part
+            })
+            extra.append_copy(s.name)
+        }
+    }
+    let root = node_of[ROOT_RECORD]
+    if root == NO_PARENT { return Tree {} }
+    // Swap record numbers for node numbers. Lost folders hang from the root.
+    for n in mut t.nodes { n.parent = node_at(n.parent, node_of, root) }
+    let top = t.nodes[root.to_u64()]
+    t.nodes[root.to_u64()] = Node { parent: NO_PARENT, name_at: extra.len().to_u32(), name_len: 2, name_part: part, ..top }
+    extra.push(letter.to_u8())
+    extra.push(':')
+    t.names.push(move extra)
+    for p in mut parts {
+        let groups = std.mem.take(mut p.groups)
+        for g in groups { t.put(g, node_of, root) }
+        let big = std.mem.take(mut p.big.files)
+        for b in big {
+            t.big.add(BigFile { disk: b.disk, folder: node_at(b.folder, node_of, root), name: b.name.clone() })
+        }
+    }
+    for s in splits {
+        if !s.is_folder {
+            t.put(Group { folder: s.folder, files: 1, disk: s.disk }, node_of, root)
+            t.big.add(BigFile { disk: s.disk, folder: node_at(s.folder, node_of, root), name: s.name.clone() })
+        }
+    }
+    t.big.trim()
+    t.add_up()
+    move t
+}
+
+priv fn node_at(record: u32, node_of: Vec<u32>, root: u32) -> u32 {
+    if record.to_u64() >= node_of.len() { return root }
+    let n = node_of[record.to_u64()]
+    if n == NO_PARENT { root } else { n }
+}
+
+priv fn Tree.put(mut t: Tree, g: Group, node_of: Vec<u32>, root: u32) {
+    let n = node_at(g.folder, node_of, root).to_u64()
+    t.nodes[n].own += g.disk
+    t.nodes[n].files += g.files
+}

@@ -1,0 +1,310 @@
+/// What the window looks like.
+namespace grew
+
+priv const BAR_WIDTH: f32 = 140.0
+priv const SIZE_WIDTH: f32 = 80.0
+priv const MB: u64 = 1_048_576
+
+/// The colours and text styles of a frame.
+priv struct Look {
+    t: ui.Theme
+    folder: ui.Color
+    freed: ui.Color
+    title: ui.StyleId
+    name: ui.StyleId
+    file: ui.StyleId
+    muted: ui.StyleId
+    small: ui.StyleId
+    warn: ui.StyleId
+    number: ui.StyleId
+    list: ui.StyleId
+    open: ui.StyleId
+    still: ui.StyleId
+    track: ui.StyleId
+}
+
+priv fn look(mut v: ui.View<Msg>) -> Look {
+    let t = ui.Theme.dark()
+    let amber = ui.Color.from_rgb(0xfbbf24, 1.0)
+    let row = ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) }
+    Look {
+        folder: amber, freed: ui.Color.from_rgb(0x4ade80, 1.0)
+        title: v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+        name: v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM) })
+        file: v.style(ui.Style { font: ui.Font.sized(13.5, 0) })
+        muted: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.5, 0) })
+        small: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0) })
+        warn: v.style(ui.Style { color: .Some(amber), font: ui.Font.sized(12.5, 0) })
+        number: v.style(ui.Style { font: ui.Font.aligned(13.0, 0, .Right) })
+        list: v.style(ui.Style { bg: .Some(t.surface), radius: 10.0, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(6.0) })
+        open: v.style(ui.Style {
+            hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+            pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12)), ..row
+        })
+        still: v.style(row)
+        track: v.style(ui.Style { corners: .Capsule, bg: .Some(t.border), clip_children: true })
+        t
+    }
+}
+
+/// Keeps both ends of a long name, where the useful parts are.
+pub fn shorten(name: str, most: u64) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in name.chars() { chars.push(c) }
+    if chars.len() <= most { return name.clone() }
+    let tail = most / 3
+    let out = ""
+    for i in 0..most - tail - 1 { out.push_char(chars[i]) }
+    out.push("…")
+    for i in chars.len() - tail..chars.len() { out.push_char(chars[i]) }
+    move out
+}
+
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    move out
+}
+
+/// The icon for a file, by its extension.
+pub fn file_icon(name: str) -> str {
+    let low = name.lower()
+    for e in [".mp4", ".mkv", ".mov", ".avi", ".webm", ".mp3", ".flac", ".wav"] { if low.ends_with(e) { return "play.fill" } }
+    for e in [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".psd", ".raw"] { if low.ends_with(e) { return "photo" } }
+    "doc"
+}
+
+priv fn mark(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: ui.Color) {
+    v.icon(key, symbol, ui.Size { w: side, h: side }, ui.IconSpec { pt_size: side, tint: .Color { color } })
+    v.decorative()
+}
+
+/// A share of the largest entry, as a bar.
+priv fn bar(mut v: ui.View<Msg>, l: Look, part: f32, color: ui.Color) {
+    v.row("bar", ui.Box { w: .Fixed(BAR_WIDTH), h: .Fixed(6.0), style: l.track }) { mut v =>
+        let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(color) })
+        v.rect("fill", ui.Box { w: .Fixed(BAR_WIDTH * part), h: .Fill, style: fill })
+    }
+}
+
+/// An arrow on rows that open, and the same space on the others.
+priv fn arrow(mut v: ui.View<Msg>, l: Look, opens: bool) {
+    if opens { mark(mut v, "arrow", "chevron.right", 10.0, l.t.muted) } else { v.spacer("arrow", .Fixed(10.0), .Fixed(10.0)) }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let l = look(mut v)
+    let root = v.style(ui.Style { bg: .Some(l.t.bg), pad: ui.Insets.all(20.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        draw_head(s, l, mut v)
+        if s.problem.len() > 0 {
+            v.row("problem", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                mark(mut v, "icon", "exclamationmark.triangle", 15.0, l.folder)
+                v.text_box("text", s.problem, .Fill, .Hug, l.warn)
+                if s.refused { ui.kit.button(mut v, "slow", "Scan without it", ui.kit.ButtonStyle { size: .Sm }, .Dark, .Scan(false)) }
+            }
+        }
+        if s.shot is .Some(shot) {
+            draw_bar(s, shot, l, mut v)
+            if s.tab == .Growth && !s.searching { draw_growth(s, l, mut v) } else { draw_items(s, shot, l, mut v) }
+        } else {
+            v.spacer("empty", .Fill, .Fill)
+        }
+        draw_permission(s, l, mut v)
+    }
+    v.key(.Backspace, ui.Mods {}, .Up)
+    v.key(.F { n: 5 }, ui.Mods {}, .Scan(true))
+    v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Focus)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Focus)
+    if s.query.len() > 0 { v.key(.Escape, ui.Mods {}, .Search("")) }
+}
+
+/// Says whether scanning asks Windows, and lets the user take the permission back.
+priv fn draw_permission(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.row("permission", ui.Box { h: .Fixed(26.0), align: .Center, gap: 10.0 }) { mut v =>
+        if s.ready {
+            v.text_box("text", "Grew may scan without asking Windows.", .Fill, .Hug, l.small)
+            if s.phase == .Idle { ui.kit.button(mut v, "forget", "Remove permission", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Forget) }
+        } else {
+            v.text_box("text", "Windows will ask for permission once. After that, scans run without asking.", .Fill, .Hug, l.small)
+        }
+    }
+}
+
+priv fn draw_head(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.col("what", ui.Box { gap: 3.0 }) { mut v =>
+            let (title, about) = if s.shot is .Some(shot) {
+                let secs = std.text.fmt_f64_fixed(shot.scan_ms.to_f64() / 1000.0, 1)
+                ("$DRIVE  ${size(shot.rows[0].total)}", "${grouped(shot.files)} files, scanned ${s.when} in $secs s")
+            } else {
+                ("What takes up $DRIVE?", "Scanning only reads your files. Nothing is changed or deleted.")
+            }
+            v.text("title", title, l.title)
+            let now = match s.phase {
+                .Idle => move about
+                .Asking => "Waiting for your answer to Windows…"
+                .SettingUp => "Setting up the scanner…"
+                .Scanning => "Reading $DRIVE… ${s.seconds} s"
+            }
+            v.text("info", now, l.muted)
+        }
+        if s.shot.is_some() {
+            let id = v.scope_id().child("search")
+            let field = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id, font: ui.Font.sized(13.0, 0)
+                bg: .Some(l.t.surface), color: .Some(l.t.text), border_w: 1.0, border: .Some(l.t.border)
+            })
+            v.field("search", "Search (Ctrl+F)", s.query, ui.FieldSpec { w: .Fixed(210.0), h: .Fixed(32.0), style: field }) { move text => .Search(move text) }
+            v.on_key(.Enter, ui.Mods {}, .OpenFirst)
+        }
+        if s.phase != .Idle { ui.kit.spinner(mut v, "busy", 18.0, l.t.accent) }
+        let label = if s.phase != .Idle { "Scanning…" } else if s.shot.is_some() { "Scan again" } else { "Scan" }
+        ui.kit.button(mut v, "scan", label, ui.kit.ButtonStyle { kind: .Primary, disabled: s.phase != .Idle }, .Dark, .Scan(true))
+    }
+}
+
+priv fn draw_bar(s: State, shot: Snapshot, l: Look, mut v: ui.View<Msg>) {
+    // No tab is lit during a search.
+    let chosen: u64 = if s.searching { 9 } else { match s.tab { .Folders => 0, .Growth => 1, .Files => 2 } }
+    v.row("tabs", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        ui.kit.segments(mut v, "tabs", ["Folders", "What grew", "Largest files"], chosen, 320.0, .Dark) { i =>
+            .Show(if i == 0 { .Folders } else if i == 1 { .Growth } else { .Files })
+        }
+        if s.searching {
+            let many = if s.found == 1 { "1 result" } else { "${grouped(s.found)} results" }
+            let more = if s.found > s.items.len() { ", largest ${s.items.len()} shown" } else { "" }
+            v.text_box("path", "$many$more", .Fill, .Hug, l.muted)
+        } else if s.tab == .Folders {
+            if s.folder != 0 { ui.kit.icon_button(mut v, "up", "Up one folder", "arrow.up", .Sm, .Secondary, .Dark, .Up) }
+            v.text_box("path", shorten(shot.path(s.folder.to_u64()), 56), .Fill, .Hug, l.muted)
+        }
+    }
+}
+
+priv fn draw_empty(icon: str, title: str, info: str, l: Look, mut v: ui.View<Msg>) {
+    let head = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    v.col("empty", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center, style: l.list }) { mut v =>
+        mark(mut v, "icon", icon, 30.0, l.t.muted)
+        v.text("title", title, head)
+        v.text("info", info, l.muted)
+    }
+}
+
+priv fn draw_items(s: State, shot: Snapshot, l: Look, mut v: ui.View<Msg>) {
+    if s.searching && s.items.is_empty() {
+        draw_empty("magnifyingglass", "Nothing found", "Search knows folders over 1 MB and the 1,000 largest files.", l, mut v)
+        return
+    }
+    // Lists from all over the drive say where each entry is.
+    let anywhere = s.searching || s.tab == .Files
+    let largest = if s.items.len() > 0 { std.num.max(s.items[0].size, 1) } else { 1 }
+    let rest = shot.rows[s.folder.to_u64()].total
+    // A new key per folder starts each list at its top.
+    v.scroll("list-${if s.searching { s.query.clone() } else if anywhere { "files" } else { "${s.folder}" }}", ui.Box { h: .Fill, style: l.list }) { mut v =>
+        for i in 0..s.items.len() {
+            let it = s.items[i]
+            rest -= std.num.min(rest, it.size)
+            let at = it.at.to_u64()
+            // In lists from all over the drive, a file opens the folder it is in.
+            let opens = if it.is_file { anywhere } else { shot.rows[at].count > 0 || shot.rows[at].files > 0 }
+            v.row_ix(i, ui.Box { h: .Fixed(if anywhere { 44.0 } else { 34.0 }), align: .Center, gap: 12.0, style: if opens { l.open } else { l.still } }) { mut v =>
+                if opens { v.on_click(.Open(it.folder(shot))) }
+                let (name, icon, ink, style) = if it.is_file {
+                    let n = shot.file_name(at)
+                    let i = file_icon(n)
+                    (move n, move i, l.t.muted, l.file)
+                } else {
+                    (shot.name(at), "folder.fill", l.folder, l.name)
+                }
+                mark(mut v, "icon", icon, 16.0, ink)
+                v.col("name", ui.Box { gap: 1.0 }) { mut v =>
+                    v.text("n", shorten(name, 54), style)
+                    if anywhere {
+                        let place = if it.is_file { shot.path(it.folder(shot).to_u64()) } else { shot.place(at) }
+                        if place.len() > 0 { v.text("p", shorten(place, 68), l.small) }
+                    }
+                }
+                bar(mut v, l, it.size.to_f32() / largest.to_f32(), l.t.accent)
+                v.text_box("size", size(it.size), .Fixed(SIZE_WIDTH), .Hug, l.number)
+                arrow(mut v, l, opens)
+            }
+        }
+        if !anywhere && rest >= MB {
+            v.row("rest", ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0, style: l.still }) { mut v =>
+                v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
+                v.text_box("n", if s.items.is_empty() { "Only small files" } else { "Everything smaller" }, .Fill, .Hug, l.muted)
+                v.text_box("size", size(rest), .Fixed(SIZE_WIDTH), .Hug, l.number)
+                v.spacer("arrow", .Fixed(10.0), .Fixed(10.0))
+            }
+        }
+    }
+}
+
+priv fn change_text(delta: i64) -> str {
+    if delta > 0 { "+${size(delta.to_u64())}" } else { "−${size((-delta).to_u64())}" }
+}
+
+/// "C: grew by 12.3 GB in 7 days".
+pub fn growth_title(g: Growth) -> str {
+    let span = span_text(g.span)
+    let amount = std.i64.abs(g.net).to_u64()
+    if amount < MB {
+        "$DRIVE stayed the same size in $span"
+    } else if g.net > 0 {
+        "$DRIVE grew by ${size(amount)} in $span"
+    } else {
+        "$DRIVE shrank by ${size(amount)} in $span"
+    }
+}
+
+priv fn draw_growth(s: State, l: Look, mut v: ui.View<Msg>) {
+    let head = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    if s.growth is .Some(g) {
+        let added: i64 = 0
+        let freed: i64 = 0
+        for c in g.changes { if c.delta > 0 { added += c.delta } else { freed -= c.delta } }
+        v.col("summary", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("title", growth_title(g), head)
+            v.text("info", "Compared with ${s.growth_since}. Below: ${size(added.to_u64())} added, ${size(freed.to_u64())} freed.", l.muted)
+        }
+        let largest: i64 = 1
+        for c in g.changes { largest = std.num.max(largest, std.i64.abs(c.delta)) }
+        v.scroll("changes", ui.Box { h: .Fill, style: l.list }) { mut v =>
+            for i in 0..g.changes.len() { draw_change(i, g.changes[i], largest, l, mut v) }
+            let rest = g.net - added + freed
+            if std.i64.abs(rest) >= MB.to_i64() {
+                v.row("rest", ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0, style: l.still }) { mut v =>
+                    v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
+                    v.text_box("n", "Smaller changes together", .Fill, .Hug, l.muted)
+                    v.text_box("size", change_text(rest), .Fixed(SIZE_WIDTH), .Hug, l.number)
+                    v.spacer("arrow", .Fixed(10.0), .Fixed(10.0))
+                }
+            }
+        }
+    } else {
+        draw_empty("clock.arrow.circlepath", "Nothing to compare with yet", "Grew keeps one scan per day. Scan again another day to see what grew.", l, mut v)
+    }
+}
+
+priv fn draw_change(i: u64, c: Change, largest: i64, l: Look, mut v: ui.View<Msg>) {
+    let color = if c.delta > 0 { l.t.accent } else { l.freed }
+    v.row_ix(i, ui.Box { h: .Fixed(48.0), align: .Center, gap: 12.0, style: l.open }) { mut v =>
+        v.on_click(.Open(c.folder))
+        mark(mut v, "icon", if c.kind == .Gone { "folder" } else { "folder.fill" }, 16.0, if c.kind == .Gone { l.t.muted } else { l.folder })
+        v.col("name", ui.Box { gap: 1.0 }) { mut v =>
+            v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("n", shorten(c.name, 34), l.name)
+                v.text("note", shorten(c.note, 44), l.small)
+            }
+            if c.inside.len() > 0 { v.text("p", shorten(c.inside, 68), l.small) }
+        }
+        bar(mut v, l, std.i64.abs(c.delta).to_f32() / largest.to_f32(), color)
+        v.text_box("size", change_text(c.delta), .Fixed(SIZE_WIDTH), .Hug, l.number)
+        arrow(mut v, l, true)
+    }
+}

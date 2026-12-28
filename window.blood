@@ -1,0 +1,321 @@
+/// The window's state. It never scans by itself: a hidden copy of this program does, saves its result
+/// and exits, so the scan's memory goes away and the window needs no special rights.
+namespace grew
+
+pub const DRIVE: str = "C:"
+priv const MOST_ITEMS: u64 = 200
+priv const GIVE_UP_NS: u64 = 120_000_000_000
+priv const SETUP_GIVE_UP_NS: u64 = 30_000_000_000
+
+@derive(Copy, Eq)
+pub enum Tab { Folders, Growth, Files }
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Asking, SettingUp, Scanning }
+
+@derive(Eq)
+pub enum Msg { Open(u32), Up, Show(Tab), Search(str), OpenFirst, Focus, Scan(bool), Ask, Tick, Forget, Recheck }
+
+@derive(Copy)
+pub struct Item { is_file: bool, at: u32, size: u64 }
+
+/// The folder to open for it: itself, or the one a file is in.
+pub fn Item.folder(it: Item, s: Snapshot) -> u32 { if it.is_file { s.big[it.at.to_u64()].folder } else { it.at } }
+
+pub struct State {
+    /// Where scans are saved.
+    dir: str = ""
+    shot: Option<Snapshot> = .None
+    /// When the shown scan was made, for people.
+    when: str = ""
+    folder: u32 = 0
+    tab: Tab = .Folders
+    items: Vec<Item> = []
+    /// While this isn't blank, its results replace the open tab.
+    query: str = ""
+    searching: bool = false
+    /// How many results there are, listed or not.
+    found: u64 = 0
+    /// Worked out when its tab is first opened.
+    growth: Option<Growth> = .None
+    growth_since: str = ""
+    compared: bool = false
+    phase: Phase = .Idle
+    /// Scans can run without asking Windows.
+    ready: bool = false
+    user: str = ""
+    /// The file the scanner will replace, and when it was last written.
+    result: str = ""
+    result_stamp: i64 = 0
+    /// When the current phase began.
+    scan_start: u64 = 0
+    seconds: u64 = 0
+    problem: str = ""
+    /// Windows refused, so offer the scan that needs no permission.
+    refused: bool = false
+}
+
+/// What to list: a folder's largest contents, or the largest files of all.
+pub fn list_items(s: Snapshot, folder: u32, all_files: bool) -> Vec<Item> {
+    let items: Vec<Item> = []
+    if !all_files {
+        let r = s.rows[folder.to_u64()]
+        for i in r.first..r.first + r.count { items.push(Item { is_file: false, at: i, size: s.rows[i.to_u64()].total }) }
+    }
+    for i in 0..s.big.len() {
+        if all_files || s.big[i].folder == folder { items.push(Item { is_file: true, at: i.to_u32(), size: s.big[i].disk }) }
+    }
+    items.sort_by { a, b => b.size.cmp(a.size) }
+    items.truncate(MOST_ITEMS)
+    move items
+}
+
+priv fn State.refresh(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let items: Vec<Item> = []
+    let words = search_words(s.query)
+    s.searching = !words.is_empty()
+    if s.shot is .Some(shot) {
+        if s.searching {
+            items = search(shot, words)
+            s.found = items.len()
+            items.truncate(MOST_ITEMS)
+        } else if s.tab != .Growth { items = list_items(shot, s.folder, s.tab == .Files) }
+    }
+    s.items = move items
+    if s.tab == .Growth && !s.compared { s.find_growth() }
+}
+
+/// `2026-12-28 01:11` in the PC's time zone.
+priv fn local_time(taken: u64) -> str needs { std.sys.Clock } {
+    let utc: i64 = taken.to_i64() * 1_000_000_000
+    let shift = std.sys.Clock.zone_offset(std.time.Timestamp { ns: utc }) ?? 0
+    let local = std.time.format_rfc3339(std.time.Timestamp { ns: utc + shift * 1_000_000_000 })
+    "${local[0..10]} ${local[11..16]}"
+}
+
+/// Shows a scan, staying in the folder that was open.
+priv fn State.show(mut s: State, move shot: Snapshot) needs { std.sys.Fs, std.sys.Clock } {
+    let folder: u32 = 0
+    if s.shot is .Some(before) { folder = follow(before, s.folder, shot) }
+    s.folder = folder
+    s.when = local_time(shot.taken)
+    s.shot = .Some(move shot)
+    s.growth = .None
+    s.compared = false
+    s.refresh()
+}
+
+/// Days, counted from 1970, with a saved scan of the drive.
+priv fn State.saved_days(s: State) -> Vec<u64> needs { std.sys.Fs } {
+    let days: Vec<u64> = []
+    let entries = std.sys.Fs.list(s.dir) ?? []
+    for e in entries {
+        if e.name.len() > 7 && e.name.starts_with("${DRIVE[0..1]}-") && e.name.ends_with(".grew") {
+            let day = std.num.parse_u64(e.name[2..e.name.len() - 5]) ?? 0
+            // Only names this program writes itself.
+            if day > 0 && s.day_file(day).ends_with("\\${e.name}") { days.push(day) }
+        }
+    }
+    move days
+}
+
+priv fn State.day_file(s: State, day: u64) -> str { "${s.dir}\\${DRIVE[0..1]}-$day.grew" }
+
+priv fn State.fresh_file(s: State) -> str { "${s.dir}\\${DRIVE[0..1]}.new" }
+
+priv fn read_snapshot(path: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    Snapshot.decode(bytes)
+}
+
+pub fn State.load_last(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let newest: u64 = 0
+    for d in s.saved_days() { newest = std.num.max(newest, d) }
+    if newest == 0 { return }
+    if read_snapshot(s.day_file(newest)) is .Some(shot) { s.show(move shot) }
+}
+
+/// Compares the shown scan with an older one made the same way.
+priv fn State.find_growth(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    s.compared = true
+    let days = s.saved_days()
+    let found: Option<Growth> = .None
+    if s.shot is .Some(shot) {
+        for day in compare_order(days, shot.taken / 86_400) {
+            if read_snapshot(s.day_file(day)) is .Some(old) {
+                if old.by_table == shot.by_table {
+                    found = .Some(compare(old, shot))
+                    break
+                }
+            }
+        }
+    }
+    if found is .Some(g) { s.growth_since = local_time(g.since) }
+    s.growth = move found
+}
+
+/// When a file was last written, or 0 if it isn't there.
+priv fn stamp(path: str) -> i64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.modified.ns } else { 0 }
+}
+
+priv fn State.fail(mut s: State, problem: str) {
+    s.phase = .Idle
+    s.problem = problem.clone()
+}
+
+priv fn State.enter(mut s: State, phase: Phase) {
+    s.phase = phase
+    s.scan_start = std.perf.now_ns()
+    s.seconds = 0
+}
+
+/// Starts the installed scanner.
+priv fn State.start_scan(mut s: State) needs { Win, std.sys.Fs } {
+    s.result = TASK_RESULT.clone()
+    s.result_stamp = stamp(s.result)
+    if run_scanner() { s.enter(.Scanning) } else { s.fail("The scanner couldn't start.") }
+}
+
+/// Starts a scan that needs no permission, and is slower.
+priv fn State.start_walk(mut s: State) needs { Win, std.sys.Fs } {
+    s.result = s.fresh_file()
+    // Both may fail harmlessly: the folder is there already, or no old result is.
+    let _ = try std.sys.Fs.make_dir_all(s.dir)
+    let _ = try std.sys.Fs.remove(s.result)
+    s.result_stamp = 0
+    if start_hidden("$DRIVE --walk --save \"${s.result}\"", false) {
+        s.enter(.Scanning)
+    } else {
+        s.fail("The scanner couldn't start.")
+    }
+}
+
+/// Picks up the scanner's result once it is there.
+priv fn State.check_scan(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let waited = std.perf.now_ns() - s.scan_start
+    s.seconds = waited / 1_000_000_000
+    let now = stamp(s.result)
+    if now == 0 || now == s.result_stamp {
+        if waited > GIVE_UP_NS {
+            // The task may have been removed by hand; setting it up again repairs that.
+            s.ready = false
+            s.fail("The scan didn't finish.")
+        }
+        return
+    }
+    let bytes = std.sys.Fs.read(s.result) ?? []
+    if Snapshot.decode(bytes) is .Some(shot) {
+        s.phase = .Idle
+        // One scan is kept per day, to compare later.
+        let today = shot.taken / 86_400
+        let _ = try std.sys.Fs.make_dir_all(s.dir)
+        let kept = try std.sys.Fs.write_atomic(s.day_file(today), bytes)
+        if kept.is_err() { s.problem = "This scan couldn't be saved for next time." }
+        let _ = try std.sys.Fs.remove(s.fresh_file())
+        for day in surplus(s.saved_days(), today) { let _ = try std.sys.Fs.remove(s.day_file(day)) }
+        s.show(move shot)
+    } else {
+        s.fail("The scan's result couldn't be read.")
+    }
+}
+
+priv fn State.check_setup(mut s: State) needs { Win, std.sys.Fs } {
+    if scanner_ready() {
+        s.ready = true
+        s.start_scan()
+    } else if std.perf.now_ns() - s.scan_start > SETUP_GIVE_UP_NS {
+        s.refused = true
+        s.fail("The permission couldn't be set up. You can scan without it, which takes a few times longer.")
+    }
+}
+/// Opens a folder, leaving any search.
+priv fn State.open(mut s: State, row: u32) needs { std.sys.Fs, std.sys.Clock } {
+    s.folder = row
+    s.tab = .Folders
+    s.query = ""
+    s.refresh()
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, std.sys.Fs, std.sys.Clock } {
+    match move msg {
+        .Open(row) => s.open(row)
+        .Up => {
+            let up = s.folder
+            if s.shot is .Some(shot) { up = shot.rows[s.folder.to_u64()].parent }
+            if !s.searching && s.tab == .Folders && s.folder != 0 {
+                s.folder = up
+                s.refresh()
+            }
+        }
+        .Show(tab) => {
+            s.tab = tab
+            s.query = ""
+            s.refresh()
+        }
+        .Search(query) => {
+            s.query = move query
+            s.refresh()
+        }
+        .OpenFirst => {
+            let row: Option<u32> = .None
+            if s.searching && s.items.len() > 0 {
+                let it = s.items[0]
+                if s.shot is .Some(shot) { row = .Some(it.folder(shot)) }
+            }
+            if row is .Some(r) { s.open(r) }
+        }
+        .Focus => cmds.focus(ui.key("root").child("head").child("search"))
+        .Scan(fast) => {
+            if s.phase != .Idle { return }
+            s.problem = ""
+            s.refused = false
+            if !fast {
+                s.start_walk()
+            } else if s.ready {
+                s.start_scan()
+            } else {
+                // The question blocks this window, so let it first show what it is waiting for.
+                s.phase = .Asking
+                cmds.after(std.time.millis(60), .Ask)
+                return
+            }
+            cmds.after(std.time.millis(100), .Tick)
+        }
+        .Ask => {
+            if ask_setup(s.user) {
+                s.enter(.SettingUp)
+                cmds.after(std.time.millis(100), .Tick)
+            } else {
+                s.refused = true
+                s.fail("Windows didn't give permission. You can scan without it, which takes a few times longer.")
+            }
+        }
+        .Tick => {
+            if s.phase == .SettingUp { s.check_setup() } else if s.phase == .Scanning { s.check_scan() }
+            if s.phase != .Idle { cmds.after(std.time.millis(100), .Tick) }
+        }
+        .Forget => {
+            if s.phase == .Idle && ask_removal() { cmds.after(std.time.millis(1500), .Recheck) }
+        }
+        .Recheck => s.ready = scanner_ready()
+    }
+}
+priv fn data_home() -> str needs { std.sys.Env } { std.os.env("LOCALAPPDATA") ?? "." }
+
+/// The account the task will run as, PC\name.
+priv fn account() -> str needs { std.sys.Env } {
+    let domain = std.os.env("USERDOMAIN") ?? ""
+    let name = std.os.env("USERNAME") ?? ""
+    "$domain\\$name"
+}
+
+/// Opens the window and stays until it is closed.
+pub fn run_window() -> u8 needs { Win, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    // Drawing in software skips loading the graphics driver: less memory, and it opens sooner.
+    let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_PREFER_WARP"), std.sys.utf8_to_utf16_nul("1"))
+    let base = data_home()
+    let s = State { dir: "$base\\grew", user: account(), ready: scanner_ready() }
+    s.load_last()
+    ui.app.run("Grew", 780.0, 640.0, move s, draw) { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }
+}

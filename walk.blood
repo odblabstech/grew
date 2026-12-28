@@ -1,0 +1,157 @@
+/// Walks folders with a few threads. Each thread keeps its own stack of folders and gives half
+/// away when another one runs dry, so threads almost never wait for each other.
+namespace grew
+
+priv const BUFFER_BYTES: u64 = 65536
+
+/// A folder waiting to be listed.
+pub struct Job {
+    /// NUL-terminated `\\?\` path.
+    path: Vec<u16>
+    /// Where the folder's own name starts in `path`.
+    name_at: u32
+    parent: u32
+}
+
+/// What one thread found. A node's id is `worker << ID_SHIFT | index`.
+pub struct Found {
+    nodes: Vec<Node> = []
+    names: Vec<u8> = []
+    big: Largest = Largest {}
+    denied: u64 = 0
+}
+
+pub const ID_SHIFT: u32 = 26
+pub const MAX_THREADS: u64 = 32
+
+priv fn child_job(parent: Job, id: u32, buf: [u8], e: Entry) -> Job {
+    // Drop the parent's NUL; a drive root already ends in a backslash.
+    let base = parent.path.len() - 1
+    let path = Vec.with_capacity<u16>(base + e.name_bytes / 2 + 2)
+    for i in 0..base { path.push(parent.path[i]) }
+    if path[base - 1] != '\\' { path.push('\\') }
+    let name_at = path.len().to_u32()
+    for i in 0..e.name_bytes / 2 { path.push(std.bytes.load_u16_le(buf, e.name_at + i * 2)) }
+    path.push(0)
+    Job { path: move path, name_at, parent: id }
+}
+
+/// Lists one folder, stacks its subfolders and returns how many there were.
+priv fn list_folder(job: Job, worker: u32, mut f: Found, mut stack: Vec<Job>, mut buf: Vec<u8>) -> u64 needs { Win } {
+    let id = (worker << ID_SHIFT) | f.nodes.len().to_u32()
+    let name_at = f.names.len()
+    let own_name = Vec.with_capacity<u8>(64)
+    for i in job.name_at.to_u64()..job.path.len() - 1 {
+        own_name.push(job.path[i].to_u8())
+        own_name.push((job.path[i] >> 8).to_u8())
+    }
+    push_name(mut f.names, own_name, 0, own_name.len())
+    let own: u64 = 0
+    let files: u32 = 0
+    let folders: u64 = 0
+    if open_folder(job.path) is .Some(h) {
+        // Windows can stop before the buffer is full, so only an empty answer means the end.
+        while Win.info(h, CLASS_FULL_DIR, mut buf, BUFFER_BYTES.to_u32()) != 0 {
+            let at: u64 = 0
+            loop {
+                let e = Entry.read(buf, at)
+                match e.kind {
+                    .File => {
+                        own += e.disk
+                        files += 1
+                        f.big.offer(e.disk, id, buf, e.name_at, e.name_bytes)
+                    }
+                    .Folder => {
+                        if !e.is_dots(buf) {
+                            stack.push(child_job(job, id, buf, e))
+                            folders += 1
+                        }
+                    }
+                    .Link => {}
+                }
+                if e.next == 0 { break }
+                at = e.next
+            }
+        }
+        let _ = Win.close(h)
+    } else {
+        f.denied += 1
+    }
+    f.nodes.push(Node {
+        parent: job.parent, files, own
+        name_at: name_at.to_u32(), name_len: (f.names.len() - name_at).to_u16(), name_part: worker.to_u16()
+    })
+    folders
+}
+
+priv fn work(
+    worker: u32, queue: std.sync.Channel<Vec<Job>>, idle: Atomic<u64>, open: Atomic<u64>,
+) -> Found needs { Win } {
+    let f = Found {}
+    let buf = Vec.filled<u8>(BUFFER_BYTES, 0)
+    let stack: Vec<Job> = []
+    loop {
+        if stack.is_empty() {
+            let _ = idle.fetch_add(1, .Relaxed)
+            let got = try queue.recv()
+            let _ = idle.fetch_sub(1, .Relaxed)
+            match move got {
+                .Ok(batch) => stack = move batch
+                .Err(_) => break
+            }
+        }
+        while (try stack.pop()).ok() is .Some(job) {
+            let folders = list_folder(job, worker, mut f, mut stack, mut buf)
+            // `open` counts folders not listed yet. At zero, every thread can go home.
+            let before = if folders == 0 { open.fetch_sub(1, .AcqRel) } else { open.fetch_add(folders - 1, .AcqRel) }
+            if before == 1 && folders == 0 { queue.close() }
+            if stack.len() > 1 && idle.load(.Relaxed) > queue.len() {
+                let half = stack.len() / 2
+                let batch = Vec.with_capacity<Job>(half)
+                for _ in 0..half {
+                    if (try stack.pop()).ok() is .Some(j) { batch.push(move j) }
+                }
+                let _ = queue.send(move batch)
+            }
+        }
+    }
+    move f
+}
+
+/// `C:\Users` becomes a NUL-terminated `\\?\C:\Users`.
+pub fn wide_path(path: str) -> Vec<u16> {
+    let units = std.sys.utf8_to_utf16_nul(path)
+    units.truncate(units.len() - 1)
+    for u in mut units { if u == '/' { u = '\\' } }
+    let drive = units.len() >= 2 && units[1] == ':'
+    // `C:` alone means the current folder on that drive, so it needs its backslash.
+    if drive && units.len() == 2 { units.push('\\') }
+    if units.len() > 3 && units[units.len() - 1] == '\\' { units.truncate(units.len() - 1) }
+    let share = units.len() > 2 && units[0] == '\\' && units[1] == '\\'
+    let full: Vec<u16> = ['\\', '\\', '?', '\\']
+    if share {
+        full.push('U')
+        full.push('N')
+        full.push('C')
+    }
+    // A share keeps one of its two leading backslashes.
+    let from: u64 = if share { 1 } else { 0 }
+    for i in from..units.len() { full.push(units[i]) }
+    full.push(0)
+    move full
+}
+
+/// Lists everything under `path`, following no links.
+pub fn walk(path: str, threads: u64) -> Vec<Found> needs { Win, std.tasks.Tasks } {
+    let wide = wide_path(path)
+    // Only the root keeps its whole path as a name, without `\\?\`.
+    let first: Vec<Job> = [Job { path: move wide, name_at: 4, parent: NO_PARENT }]
+    let queue = std.sync.Channel.unbounded<Vec<Job>>()
+    let idle: Atomic<u64> = Atomic.new(0u64)
+    let open: Atomic<u64> = Atomic.new(1u64)
+    let _ = queue.send(move first)
+    let n = std.num.clamp(threads, 1, MAX_THREADS)
+    let found = std.tasks.for_n_bounded(n, n) { i => work(i.to_u32(), queue, idle, open) }
+    std.sync.Channel.release(move queue)
+    move found
+}

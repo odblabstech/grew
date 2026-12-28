@@ -1,0 +1,149 @@
+/// The folder tree a scan produces, with sizes added up to the top.
+namespace grew
+
+pub const NO_PARENT: u32 = 0xFFFF_FFFF
+pub const KEEP_FILES: u64 = 1000
+
+@derive(Copy)
+pub struct Node {
+    /// Index of the parent in `Tree.nodes`, or `NO_PARENT`.
+    parent: u32
+    /// Files directly inside.
+    files: u32
+    /// The name is `names[name_part][name_at .. name_at + name_len]` of its tree.
+    name_at: u32
+    name_len: u16
+    name_part: u16
+    /// Bytes on disk of the files directly inside.
+    own: u64
+}
+
+pub struct BigFile {
+    disk: u64
+    folder: u32
+    name: Vec<u8>
+}
+
+/// Keeps only the largest files it is offered.
+pub struct Largest {
+    files: Vec<BigFile> = []
+    floor: u64 = 0
+}
+
+/// Takes the file if it is big enough; its UTF-16 name is at `name_at` in `buf`.
+pub fn Largest.offer(mut l: Largest, disk: u64, folder: u32, buf: [u8], name_at: u64, name_bytes: u64) {
+    if disk <= l.floor { return }
+    let name = Vec.with_capacity<u8>(name_bytes)
+    push_name(mut name, buf, name_at, name_bytes)
+    l.add(BigFile { disk, folder, name: move name })
+}
+
+pub fn Largest.add(mut l: Largest, move file: BigFile) {
+    l.files.push(move file)
+    if l.files.len() >= KEEP_FILES * 2 { l.trim() }
+}
+
+pub fn Largest.trim(mut l: Largest) {
+    l.files.sort_unstable_by { a, b => b.disk.cmp(a.disk) }
+    l.files.truncate(KEEP_FILES)
+    if l.files.len() == KEEP_FILES { l.floor = l.files[KEEP_FILES - 1].disk }
+}
+
+pub struct Tree {
+    nodes: Vec<Node> = []
+    /// One piece per scanning thread, so joining them copies nothing.
+    names: Vec<Vec<u8>> = []
+    /// Bytes in each folder and everything below it.
+    total: Vec<u64> = []
+    big: Largest = Largest {}
+    denied: u64 = 0
+}
+
+/// Adds every folder's size to its parents, children first.
+pub fn Tree.add_up(mut t: Tree) {
+    let n = t.nodes.len()
+    let waiting = Vec.filled<u32>(n, 0)
+    t.total = Vec.with_capacity<u64>(n)
+    for node in t.nodes {
+        t.total.push(node.own)
+        if node.parent != NO_PARENT { waiting[node.parent.to_u64()] += 1 }
+    }
+    for i in 0..n {
+        let at = i
+        // Climb while this was the last child its parent waited for.
+        while waiting[at] == 0 {
+            waiting[at] = NO_PARENT
+            let up = t.nodes[at].parent
+            if up == NO_PARENT { break }
+            let p = up.to_u64()
+            t.total[p] += t.total[at]
+            waiting[p] -= 1
+            // The outer loop still has to reach later folders.
+            if p > i { break }
+            at = p
+        }
+    }
+}
+
+/// Joins what the walker's threads found into one tree.
+pub fn Tree.from_found(move found: Vec<Found>) -> Tree {
+    let t = Tree {}
+    let count: u64 = 0
+    let bases: Vec<u32> = []
+    for f in found {
+        bases.push(count.to_u32())
+        count += f.nodes.len()
+    }
+    t.nodes = Vec.with_capacity<Node>(count)
+    for f in mut found {
+        let nodes = std.mem.take(mut f.nodes)
+        for n in nodes { t.nodes.push(Node { parent: index_of(n.parent, bases), ..n }) }
+        t.names.push(std.mem.take(mut f.names))
+        t.denied += f.denied
+        let big = std.mem.take(mut f.big.files)
+        for b in big {
+            t.big.add(BigFile { disk: b.disk, folder: index_of(b.folder, bases), name: b.name.clone() })
+        }
+    }
+    t.big.trim()
+    t.add_up()
+    move t
+}
+
+priv fn index_of(id: u32, bases: Vec<u32>) -> u32 {
+    if id == NO_PARENT { return id }
+    let low: u32 = (1 << ID_SHIFT) - 1
+    bases[(id >> ID_SHIFT).to_u64()] + (id & low)
+}
+
+pub fn Tree.name(t: Tree, i: u64) -> str {
+    let n = t.nodes[i]
+    let at = n.name_at.to_u64()
+    readable(t.names[n.name_part.to_u64()].view_of()[at..at + n.name_len.to_u64()])
+}
+
+pub fn Tree.path(t: Tree, i: u64) -> str {
+    let parts: Vec<str> = [t.name(i)]
+    let up = t.nodes[i].parent
+    // A drive read while it changes could, in theory, hold a loop.
+    while up != NO_PARENT && parts.len() < 1000 {
+        parts.push(t.name(up.to_u64()))
+        up = t.nodes[up.to_u64()].parent
+    }
+    parts.reverse()
+    std.text.join(parts, "\\").replace("\\\\", "\\")
+}
+
+pub fn Tree.root(t: Tree) -> u64 {
+    for i in 0..t.nodes.len() { if t.nodes[i].parent == NO_PARENT { return i } }
+    0
+}
+
+/// Subfolders of `parent`, largest first.
+pub fn Tree.children(t: Tree, parent: u64, most: u64) -> Vec<u64> {
+    let kids: Vec<u64> = []
+    for i in 0..t.nodes.len() { if t.nodes[i].parent.to_u64() == parent { kids.push(i) } }
+    kids.sort_unstable_by { a, b => t.total[b].cmp(t.total[a]) }
+    kids.truncate(most)
+    move kids
+}
