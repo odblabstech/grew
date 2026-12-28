@@ -30,7 +30,7 @@ pub fn draw_growth(s: State, l: Look, mut v: ui.View<Msg>) {
     let when = if s.bar is .Some(i) { slot_when(s.period, s.slots[i], s.today) } else { period_when(s.period, s.slots) }
     v.row("top", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
         v.col("summary", ui.Box { gap: 3.0 }) { mut v =>
-            v.text("title", growth_title(s.net, when), head)
+            v.text("title", if can_compare(s.slots) { growth_title(s.net, when) } else { "Nothing to compare with yet" }, head)
             v.text("info", growth_info(s), l.muted)
         }
         if s.bar.is_some() { ui.kit.button(mut v, "all", "Show all", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .WholeRange) }
@@ -95,6 +95,12 @@ priv fn draw_chart(s: State, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
+/// Whether any bar has a saved scan to start from.
+pub fn can_compare(slots: Vec<Slot>) -> bool {
+    for slot in slots { if slot.known() { return true } }
+    false
+}
+
 /// The day of the first scan in the chart.
 priv fn first_known(slots: Vec<Slot>) -> u64 {
     for slot in slots { if slot.known() { return slot.first } }
@@ -143,6 +149,12 @@ priv fn draw_lines(s: State, l: Look, mut v: ui.View<Msg>) {
     for i in 0..shown { rest -= s.lines[i].delta }
     let small = s.lines.len() - shown
     v.scroll("lines", ui.Box { h: .Fill, style: l.list }) { mut v =>
+        if !can_compare(s.slots) {
+            v.row("none", ui.Box { h: .Fixed(34.0), align: .Center, style: l.still }) { mut v =>
+                v.text_box("n", "Scans made with and without permission count differently, so each is only compared with its own kind.", .Fill, .Hug, l.muted)
+            }
+            return
+        }
         for i in 0..shown { draw_change(i, s.lines[i], largest, l, mut v) }
         if small > 0 {
             v.row("small", ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0, style: l.open }) { mut v =>

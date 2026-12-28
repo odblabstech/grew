@@ -430,6 +430,12 @@ test "a day's bar runs to the next scan, and the bars add up" {
     assert growth_title(5 * 1_073_741_824, "today") == "C: grew by 5.0 GB today"
 }
 
+test "without a saved scan of its kind there is nothing to compare" {
+    let none: Vec<Past> = []
+    assert !can_compare(make_slots(.Week, none, 95, MONDAY))
+    assert can_compare(make_slots(.Week, [past(MONDAY, 95)], 95, MONDAY))
+}
+
 test "the start of a saved scan tells its size and how it was made" {
     let s = small_drive()
     let p = past_of(s.encode(), 7) ?? Past { day: 0, taken: 0, total: 0, by_table: true }

@@ -81,10 +81,11 @@ priv fn draw_scan(s: State, l: Look, mut v: ui.View<Msg>) {
             } else if s.shot.is_some() { "Scanned ${s.when}" } else { "A scan shows folder sizes." }
             .Asking => "Waiting for your answer…"
             .SettingUp => "Setting up the scanner…"
+            .Removing => "Removing the permission…"
             .Scanning => "Reading $DRIVE… ${s.seconds} s"
         }
         v.text("info", now, l.small)
-        let label = if s.phase != .Idle { "Scanning…" } else if s.shot.is_some() { "Scan again" } else { "Scan" }
+        let label = if s.phase != .Idle && s.phase != .Removing { "Scanning…" } else if s.shot.is_some() { "Scan again" } else { "Scan" }
         ui.kit.button(mut v, "scan", label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.phase != .Idle }, .Dark, .Scan(true))
         if s.phase == .Idle && !s.ready { v.text("ask", "Windows will ask once.", l.small) }
         let here = s.tab == .Settings && !s.searching

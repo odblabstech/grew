@@ -27,6 +27,9 @@ pub fn scanner_ready() -> bool needs { std.sys.Fs } {
     std.text.trim(found) == SCANNER_VERSION
 }
 
+/// Whether anything of the scanner is still there. Its folder is the last thing `uninstall` takes away.
+pub fn still_installed() -> bool needs { Win } { is_there(HOME) }
+
 /// Asks Windows for the permission. False means the user said no.
 pub fn ask_setup(user: str) -> bool needs { Win } { valid_user(user) && start_hidden("--install \"$user\"", true) }
 

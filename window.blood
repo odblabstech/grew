@@ -29,7 +29,7 @@ priv const AUTO_SCAN_NS: u64 = 600_000_000_000
 pub enum Tab { Browse, Growth, Files, Settings }
 
 @derive(Copy, Eq)
-pub enum Phase { Idle, Asking, SettingUp, Scanning }
+pub enum Phase { Idle, Asking, SettingUp, Scanning, Removing }
 
 @derive(Eq)
 pub enum Msg {
@@ -139,6 +139,17 @@ pub struct State {
     problem: str = ""
     /// Windows refused, so offer the scan that needs no permission.
     refused: bool = false
+}
+
+/// Waits until the scanner is really gone. Being busy meanwhile keeps Grew from starting it.
+priv fn State.check_removal(mut s: State) needs { Win, std.sys.Fs } {
+    let left = still_installed()
+    if left && std.perf.now_ns() - s.scan_start <= SETUP_GIVE_UP_NS { return }
+    s.phase = .Idle
+    s.ready = scanner_ready()
+    s.daily = daily_on()
+    s.switching = false
+    if left { s.problem = "Not everything could be removed from C:\\Program Files\\Grew." }
 }
 
 /// What to list: a folder's largest contents, or the largest files of all.
@@ -580,9 +591,10 @@ priv fn State.follow(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
         s.live.stop()
         s.narrow = .None
         s.live_stamp = written
+        let was_current = s.live.current
         s.live = follow_drive(DRIVE.byte(0).to_u16(), TASK_INDEX) ?? Live {}
         s.lost = !s.live.current
-        s.news = s.live.current
+        s.news = was_current || s.live.current
         // They, and any search, came from what was known before.
         let _ = s.live.touched.insert(s.place_id)
         s.live.paths_changed = true
@@ -846,10 +858,18 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             }
         }
         .Tick => {
-            if s.phase == .SettingUp { s.check_setup() } else if s.phase == .Scanning { s.check_scan() }
+            if s.phase == .SettingUp {
+                s.check_setup()
+            } else if s.phase == .Scanning {
+                s.check_scan()
+            } else if s.phase == .Removing {
+                s.check_removal()
+            }
         }
         .Forget => {
-            if s.phase == .Idle && ask_removal() { cmds.after(std.time.millis(1500), .Recheck) }
+            if s.phase != .Idle { return }
+            s.problem = ""
+            if ask_removal() { s.enter(.Removing) }
         }
         .Recheck => {
             s.ready = scanner_ready()

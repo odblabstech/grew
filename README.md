@@ -89,7 +89,7 @@ redirected, for example `grew C:\ | more`.
 Windows only lets administrators read the file table. If you agree, Grew asks once, installs a copy
 of itself in `C:\Program Files\Grew` and adds a Windows task called "Grew scan", which later scans
 start. The daily scan is a second task without administrator rights that only starts the first one.
-Settings shows what is on, and "Remove" there is meant to take the copy and both tasks away again.
+Settings shows what is on, and "Remove" there takes the copy and both tasks away again.
 Without permission, Grew can still browse and walk folders, but search only knows large files and
 folders, and there is no daily scan.
 
