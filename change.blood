@@ -1,0 +1,147 @@
+/// The only part of Grew that changes the user's files: new folder, rename, and delete to the Recycle
+/// Bin. It is still being tested, so it works only inside one folder made for that, and everything
+/// here goes through `inside` first.
+namespace grew
+
+/// Every function that can change the user's files has to say `needs { Writer }`.
+pub shareable extern service Writer {
+    /// Never replaces anything: it fails when the new name is taken.
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn make_folder(@ptr path: [u16], security: Option<std.ffi.Ptr<u8>>) -> i32 = "CreateDirectoryW"
+    fn recycle(@ptr path: [u16]) -> i32 = "grew_recycle"
+    fn recycle_state() -> i32 = "grew_recycle_state"
+}
+
+/// Only a folder holding a file with this name can be opened for testing.
+pub const TEST_MARK: str = "grew-test-folder.txt"
+priv const LONGEST_NAME: u64 = 255
+/// Windows' Recycle Bin can't take longer paths from other apps.
+priv const LONGEST_PATH: u64 = 259
+
+@derive(Copy, Eq)
+pub enum Deleting { No, Working, Done, Failed, NoBin, Cancelled, Erased }
+
+/// Where a folder really is, after following every link on the way. Empty when it can't be opened.
+pub fn real_path(folder: str) -> str needs { Win } {
+    let .Some(h) = browse_folder(wide_path(folder)) else { return "" }
+    let out = Vec.filled<u16>(32768, 0)
+    let n = Win.final_path(h, mut out, 32768, 0).to_u64()
+    let _ = Win.close(h)
+    if n == 0 || n >= out.len() { return "" }
+    let bytes: Vec<u8> = []
+    for i in 0..n { bytes.push_u16_le(out[i]) }
+    let name: Vec<u8> = []
+    push_name(mut name, bytes, 0, bytes.len())
+    let path = readable(name)
+    // Names of network folders start differently; those aren't supported here.
+    if !path.starts_with("\\\\?\\") || path.starts_with("\\\\?\\UNC\\") { return "" }
+    path = path[4..].clone()
+    while path.ends_with("\\") { path = path[0..path.len() - 1].clone() }
+    move path
+}
+
+/// The real path of a folder made for testing, or empty when it isn't one.
+pub fn test_folder(folder: str) -> str needs { Win } {
+    let real = real_path(folder)
+    // A whole drive is never a test folder, whatever is in it.
+    if folder_of(real).is_empty() || !is_there(join_path(real, TEST_MARK)) { return "" }
+    move real
+}
+
+/// The real path of something directly in `folder`, or `.None` when that isn't in the test folder.
+/// Only the folder's links are followed: a link that is itself deleted or renamed stays a link.
+pub fn inside(folder: str, name: str, only_in: str) -> Option<str> needs { Win } {
+    if only_in.is_empty() || !name_problem(name).is_empty() { return .None }
+    let real = real_path(folder)
+    // Both come from Windows in the same spelling, so capitals must match too.
+    if real != only_in && !real.starts_with("$only_in\\") { return .None }
+    .Some(join_path(real, name))
+}
+
+/// Why Windows wouldn't take this name, or empty when it is fine.
+pub fn name_problem(name: str) -> str {
+    if std.text.trim(name).is_empty() { return "Type a name first." }
+    for c in name.chars() {
+        if c < 32 { return "A name can't have control characters." }
+    }
+    for bad in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|"] {
+        if name.contains(bad) { return "A name can't have any of these: \\ / : * ? \" < > |" }
+    }
+    if name.ends_with(".") || name.ends_with(" ") { return "A name can't end with a dot or a space." }
+    if std.sys.utf8_to_utf16_nul(name).len() - 1 > LONGEST_NAME { return "This name is too long." }
+    let first = std.text.trim(name.split(".")[0]).upper()
+    let device = first == "CON" || first == "PRN" || first == "AUX" || first == "NUL"
+    if first.len() == 4 && (first.starts_with("COM") || first.starts_with("LPT")) {
+        let d = first.byte(3)
+        device = d >= '0' && d <= '9'
+    }
+    if device { return "Windows keeps the name $first for itself." }
+    ""
+}
+
+/// `New folder`, or `New folder (2)` and so on when that is taken.
+pub fn free_name(folder: str) -> str needs { Win } {
+    let name = "New folder"
+    let n: u64 = 2
+    while is_there(join_path(folder, name)) {
+        name = "New folder ($n)"
+        n += 1
+    }
+    move name
+}
+
+priv const REFUSED: str = "This isn't in the test folder, so nothing was changed."
+
+/// Makes a folder. Returns why it couldn't, or empty.
+pub fn make_folder(folder: str, name: str, only_in: str) -> str needs { Win, Writer } {
+    let problem = name_problem(name)
+    if !problem.is_empty() { return move problem }
+    let .Some(path) = inside(folder, name, only_in) else { return REFUSED }
+    if is_there(path) { return "There is already something called $name here." }
+    let done = Writer.make_folder(wide_path(path), .None) != 0
+    if done { "" } else { "Windows couldn't make this folder." }
+}
+
+/// Gives something another name in the same folder. Returns why it couldn't, or empty.
+pub fn rename(path: str, name: str, only_in: str) -> str needs { Win, Writer } {
+    let folder = folder_of(path)
+    let old = path[folder.len() + 1..].clone()
+    let problem = name_problem(name)
+    if !problem.is_empty() { return move problem }
+    let .Some(from) = inside(folder, old, only_in) else { return REFUSED }
+    let .Some(to) = inside(folder, name, only_in) else { return REFUSED }
+    if !is_there(from) { return "$old isn't there any more." }
+    let done = Writer.move_file(wide_path(from), wide_path(to), 0) != 0
+    if done { return "" }
+    match Win.last_error() {
+        80 | 183 => "There is already something called $name here."
+        5 => "Windows doesn't allow renaming $old, or something in it is open."
+        32 => "$old is open in another app."
+        _ => "Windows couldn't rename $old."
+    }
+}
+
+/// Starts moving something to the Recycle Bin. Returns why it couldn't, or empty.
+pub fn start_delete(path: str, only_in: str) -> str needs { Win, Writer } {
+    let folder = folder_of(path)
+    let name = path[folder.len() + 1..].clone()
+    let .Some(real) = inside(folder, name, only_in) else { return REFUSED }
+    if !is_there(real) { return "$name isn't there any more." }
+    let wide = std.sys.utf8_to_utf16_nul(real)
+    if wide.len() - 1 > LONGEST_PATH { return "The path of $name is too long for the Recycle Bin." }
+    let started = Writer.recycle(wide) != 0
+    if started { "" } else { "Deleting couldn't start." }
+}
+
+/// How deleting is going. An end is told only once.
+pub fn delete_state() -> Deleting needs { Writer } {
+    match Writer.recycle_state() {
+        0 => .No
+        1 => .Working
+        2 => .Done
+        4 => .NoBin
+        5 => .Cancelled
+        6 => .Erased
+        _ => .Failed
+    }
+}

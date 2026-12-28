@@ -31,7 +31,11 @@ pub enum Tab { Browse, Growth, Files, Settings }
 @derive(Copy, Eq)
 pub enum Phase { Idle, Asking, SettingUp, Scanning, Removing }
 
+/// What Grew asks before it changes something. Each keeps the path it is about, so a list that moves
+/// meanwhile can't turn it into something else.
 @derive(Eq)
+pub enum Question { Nothing, Delete(str), Rename(str), NewFolder(str) }
+
 pub enum Msg {
     /// Opens a folder.
     Go(str), Back, Ahead, Up, Reload
@@ -43,6 +47,7 @@ pub enum Msg {
     Range(Period), Bar(u64), WholeRange, Small
     /// Opens a folder, or the nearest one above it that still exists.
     Visit(str), Daily, SavedScans
+    AskDelete, AskRename, AskFolder, Typed(ui.FieldChange), Yes, No, CheckDelete
 }
 
 @derive(Copy)
@@ -139,6 +144,15 @@ pub struct State {
     problem: str = ""
     /// Windows refused, so offer the scan that needs no permission.
     refused: bool = false
+    /// Files can be changed only in this folder, by its real path. Empty: nowhere.
+    only_in: str = ""
+    question: Question = .Nothing
+    /// The name being typed.
+    typed: ui.TextField = ui.TextField {}
+    /// What is on its way to the Recycle Bin, or empty.
+    deleting: str = ""
+    /// What was just done, for people.
+    done: str = ""
 }
 
 /// Waits until the scanner is really gone. Being busy meanwhile keeps Grew from starting it.
@@ -687,8 +701,143 @@ priv fn State.scan_alone(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } 
     s.news = true
 }
 
-priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// Asks before changing the picked thing.
+priv fn State.ask(mut s: State, delete: bool, mut cmds: ui.Cmds<Msg>) {
+    if s.only_in.is_empty() || !s.deleting.is_empty() || !(s.anywhere() || s.tab == .Browse) { return }
+    let .Some(i) = s.picked else { return }
+    if i.to_u64() >= s.things.len() { return }
+    s.problem = ""
+    let path = s.path_of(i.to_u64())
+    for p in s.places {
+        if p.path.lower() == path.lower() {
+            s.problem = "${p.name} is one of Windows' own folders, so Grew leaves it alone."
+            return
+        }
+    }
+    if delete {
+        s.question = .Delete(move path)
+        return
+    }
+    let name = s.things[i.to_u64()].name.clone()
+    // The ending says which app opens a file, so typing leaves it as it is.
+    let end = if s.things[i.to_u64()].is_folder { name.len() } else { stem(name) }
+    s.typed.set(name)
+    s.typed.select(0, end)
+    s.question = .Rename(move path)
+    cmds.focus(name_field())
+}
+
+/// How long a file's name is without its ending.
+pub fn stem(name: str) -> u64 {
+    let b: [u8] = name
+    let i = b.len()
+    while i > 1 {
+        i -= 1
+        if b[i] == '.' { return i }
+    }
+    b.len()
+}
+
+priv fn name_field() -> ui.Id { ui.key("root").child("main").child("change").child("name") }
+
+/// Does what was asked. A name that doesn't work keeps the question open.
+priv fn State.answer(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let question = std.mem.replace(mut s.question, .Nothing)
+    let name = s.typed.value.clone()
+    match move question {
+        .Nothing => {}
+        .Delete(path) => {
+            s.problem = start_delete(path, s.only_in)
+            if s.problem.is_empty() { s.deleting = move path }
+        }
+        .Rename(path) => {
+            if path == join_path(folder_of(path), name) { return }
+            s.problem = rename(path, name, s.only_in)
+            if !s.problem.is_empty() {
+                s.question = .Rename(move path)
+                return
+            }
+            s.done = "Renamed to $name."
+            s.show_change(join_path(folder_of(path), name))
+        }
+        .NewFolder(folder) => {
+            s.problem = make_folder(folder, name, s.only_in)
+            if !s.problem.is_empty() {
+                s.question = .NewFolder(move folder)
+                return
+            }
+            s.done = "Made $name."
+            s.show_change(join_path(folder, name))
+        }
+    }
+}
+
+/// Lists again and picks what was just made or renamed, if it is listed.
+priv fn State.show_change(mut s: State, path: str) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    s.known = Map.new()
+    s.refresh()
+    for i in 0..s.things.len() {
+        if s.path_of(i) == path {
+            s.picked = .Some(i.to_u32())
+            s.reveal_line(i)
+        }
+    }
+}
+
+priv fn State.check_delete(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let now = delete_state()
+    if now == .Working { return }
+    let path = std.mem.take(mut s.deleting)
+    if path.is_empty() { return }
+    let name = path[folder_of(path).len() + 1..].clone()
+    match now {
+        .Done => s.done = "${shorten(name, 40)} is in the Recycle Bin. You can put it back from there."
+        .NoBin => s.problem = "$name was not deleted: it can't go to the Recycle Bin, and Grew doesn't erase for good."
+        .Erased => s.problem = "$name was too large for the Recycle Bin and is gone for good, as you told Windows."
+        .Cancelled => s.done = "$name was not deleted."
+        _ => s.problem = "Windows couldn't delete $name."
+    }
+    s.known = Map.new()
+    s.refresh_kept()
+}
+
+/// Whether a message leaves an open question as it is. Doing anything else takes the question away.
+priv fn keeps_question(msg: Msg) -> bool {
+    match msg {
+        .Typed | .Yes | .No | .Tick | .CheckDelete | .Recheck | .Ask => true
+        .Wheel | .Fit | .Thumb | .Drop => true
+        _ => false
+    }
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !keeps_question(msg) {
+        // Enter on a line of the list answers the question instead of opening the line.
+        if s.question != .Nothing && msg is .OpenPicked {
+            s.answer()
+            return
+        }
+        s.question = .Nothing
+        s.done = ""
+    }
     match move msg {
+        .AskDelete => s.ask(true, mut cmds)
+        .AskRename => s.ask(false, mut cmds)
+        .AskFolder => {
+            if s.only_in.is_empty() || s.tab != .Browse || s.searching || s.closed { return }
+            s.problem = ""
+            s.typed.set(free_name(s.place))
+            s.typed.select_all()
+            s.question = .NewFolder(s.place.clone())
+            cmds.focus(name_field())
+        }
+        .Typed(change) => { let _ = s.typed.apply_change(change) }
+        .Yes => s.answer()
+        .No => {
+            s.question = .Nothing
+            s.problem = ""
+        }
+        .CheckDelete => s.check_delete()
         .Go(path) => {
             s.go(move path)
             s.rest()
@@ -902,7 +1051,8 @@ priv fn account() -> str needs { std.sys.Env } {
 }
 
 /// Opens the window, in the user's own folder unless another is given, and stays until it is closed.
-pub fn run_window(folder: str) -> u8 needs { Win, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+/// `only_in` is the real path of a test folder, the only place where files can be changed.
+pub fn run_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     // Drawing in software skips loading the graphics driver: less memory, and it opens sooner.
     let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_PREFER_WARP"), std.sys.utf8_to_utf16_nul("1"))
     // Smoothing letters in grey, like newer Windows apps do. Colour would take three more copies of all
@@ -912,7 +1062,7 @@ pub fn run_window(folder: str) -> u8 needs { Win, ui.WindowHost, std.sys.Fs, std
     let asked = folder.replace("/", "\\")
     while asked.ends_with("\\") { asked = asked[0..asked.len() - 1].clone() }
     let place = if !asked.is_empty() { move asked } else if places.is_empty() { DRIVE.clone() } else { places[0].path.clone() }
-    let s = State { dir: history_dir(), user: account(), ready: scanner_ready(), daily: daily_on(), free: free_bytes(), places: move places, place: move place }
+    let s = State { dir: history_dir(), user: account(), ready: scanner_ready(), daily: daily_on(), free: free_bytes(), places: move places, place: move place, only_in: only_in.clone() }
     s.load_last()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -922,6 +1072,7 @@ pub fn run_window(folder: str) -> u8 needs { Win, ui.WindowHost, std.sys.Fs, std
         let more = r.next(mut s, { s, mut shell =>
             shell.window(ui.app.MAIN, "Grew", 1040.0, 700.0)
             if s.phase != .Idle { shell.every("tick", std.time.millis(100), .Tick) }
+            if !s.deleting.is_empty() { shell.every("deleting", std.time.millis(100), .CheckDelete) }
         }, { _, s, mut v => draw(s, mut v) }) { mut s, move msg, mut cmds =>
             update(mut s, move msg, mut cmds)
         }

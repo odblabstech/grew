@@ -10,9 +10,14 @@ Package {
             "SetEnvironmentVariableW", "GetModuleFileNameW", "ShellExecuteW",
             "GetFileAttributesW", "SHGetFolderPathW", "GetLogicalDrives", "GetDiskFreeSpaceExW",
             "OpenFileById", "GetLastError",
+            "MoveFileExW", "CreateDirectoryW", "GetFinalPathNameByHandleW", "grew_recycle", "grew_recycle_state",
         ]
         // libvcruntime puts Microsoft's C++ runtime inside the exe; not every PC has it installed.
-        windows: Link { libs: ["ntdll", "shell32", "libvcruntime"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        windows: Link {
+            c_sources: ["recycle.c"]
+            libs: ["ntdll", "shell32", "ole32", "uuid", "libvcruntime"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
     }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }]
 }

@@ -1,0 +1,114 @@
+/// Changing files, above all what must be refused. Everything happens in folders made for the test.
+namespace grew
+
+test "names Windows would change or misread are refused" {
+    for good in ["a", ".gitignore", "photo 1.jpg", "\u{F1}and\u{FA}", "console.txt", "com10", "a..b", " a"] { assert name_problem(good).is_empty() }
+    for bad in [
+        "", " ", ".", "..", "a.", "a ", "a\\b", "a/b", "..\\up", "C:", "a:stream", "a*", "a?", "a\"b", "<a>", "a|b"
+        "nul", "CON.txt", "com1", "LPT9.log", "a\nb", "nul .txt"
+    ] { assert !name_problem(bad).is_empty() }
+    assert name_problem("a".repeat(255)).is_empty()
+    assert !name_problem("a".repeat(256)).is_empty()
+}
+
+test "typing a new name leaves the ending alone" {
+    assert stem("photo.jpg") == 5
+    assert stem("a.tar.gz") == 5
+    assert stem("README") == 6
+    assert stem(".gitignore") == 10
+}
+
+/// A test folder `play` next to a folder `real` that must never change, with links from one to the other.
+priv fn build(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for f in ["play\\inner", "real\\deep", "play-other"] { std.sys.Fs.make_dir_all("$dir\\$f")? }
+    std.sys.write_text("$dir\\play\\$TEST_MARK", "")?
+    for f in ["play\\a.txt", "play\\b.txt", "real\\keep.txt", "real\\deep\\keep.txt", "play-other\\keep.txt"] {
+        std.sys.write_text("$dir\\$f", f)?
+    }
+    let _ = std.sys.Process.run(std.sys.Command.win_shell("C:\\Windows\\System32\\cmd.exe", "mklink /J \"$dir\\play\\link\" \"$dir\\real\""))?
+}
+
+test "only a marked folder can be used for testing" {
+    provide { std.sys.Host, Win } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build(dir)?
+        assert test_folder("$dir\\play").ends_with("\\play")
+        assert test_folder("$dir\\play\\").ends_with("\\play")
+        assert test_folder("$dir\\real").is_empty()
+        assert test_folder("$dir\\play\\link").is_empty()
+        assert test_folder("$dir\\absent").is_empty()
+        assert test_folder("C:\\").is_empty()
+        assert test_folder("").is_empty()
+    }
+}
+
+test "nothing outside the test folder can be reached" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build(dir)?
+        let play = test_folder("$dir\\play")
+        assert inside("$dir\\play", "a.txt", play).is_some()
+        assert inside("$dir\\play\\inner", "new", play).is_some()
+        // The link itself is in the test folder, but what it leads to isn't.
+        assert inside("$dir\\play", "link", play).is_some()
+        let outside: Vec<str> = [
+            "$dir\\play\\link", "$dir\\play\\link\\deep", "$dir\\real", "$dir\\play-other", dir.clone()
+            "$dir\\play\\..\\real", "$dir\\play\\inner\\..\\..\\real", "$dir\\play\\absent", "C:", "C:\\Windows", ""
+        ]
+        for folder in outside {
+            assert inside(folder, "keep.txt", play).is_none()
+            assert !start_delete("$folder\\keep.txt", play).is_empty()
+            assert !rename("$folder\\keep.txt", "gone.txt", play).is_empty()
+            assert !make_folder(folder, "new", play).is_empty()
+        }
+        // The test folder itself stays, and without one nothing can change at all.
+        assert !start_delete("$dir\\play", play).is_empty()
+        assert !rename("$dir\\play", "played", play).is_empty()
+        assert !start_delete("$dir\\play\\a.txt", "").is_empty()
+        assert !rename("$dir\\play\\a.txt", "c.txt", "").is_empty()
+        assert !make_folder("$dir\\play", "new", "").is_empty()
+        // A new name can't move something elsewhere.
+        for name in ["..\\a.txt", "$dir\\real\\a.txt", "link\\a.txt", "..", "a.txt:x"] {
+            assert !rename("$dir\\play\\a.txt", name, play).is_empty()
+        }
+        assert delete_state() == .No
+        for f in ["real\\keep.txt", "real\\deep\\keep.txt", "play-other\\keep.txt", "play\\a.txt"] {
+            assert std.sys.Fs.read_text("$dir\\$f")? == f
+        }
+        assert read_folder("$dir\\real", true) is .Some(left) && left.len() == 2
+    }
+}
+
+test "folders are made and things renamed without replacing anything" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build(dir)?
+        let play = test_folder("$dir\\play")
+        assert free_name(play) == "New folder"
+        assert make_folder(play, "New folder", play).is_empty()
+        assert free_name(play) == "New folder (2)"
+        assert !make_folder(play, "new FOLDER", play).is_empty()
+        assert !make_folder(play, "a.txt", play).is_empty()
+
+        assert rename("$play\\a.txt", "\u{F1}and\u{FA}.txt", play).is_empty()
+        assert std.sys.Fs.read_text("$play\\\u{F1}and\u{FA}.txt")? == "play\\a.txt"
+        assert !is_there("$play\\a.txt")
+        // The other file keeps its name and its contents.
+        assert rename("$play\\\u{F1}and\u{FA}.txt", "b.txt", play).contains("already")
+        assert std.sys.Fs.read_text("$play\\b.txt")? == "play\\b.txt"
+        assert rename("$play\\\u{F1}and\u{FA}.txt", "INNER", play).contains("already")
+        // Only the capitals change.
+        assert rename("$play\\b.txt", "B.txt", play).is_empty()
+        assert rename("$play\\gone.txt", "x.txt", play).contains("any more")
+        // Renaming a link leaves alone what it leads to.
+        assert rename("$play\\link", "link 2", play).is_empty()
+        assert std.sys.Fs.read_text("$dir\\real\\keep.txt")? == "real\\keep.txt"
+        assert std.sys.Fs.read_text("$play\\link 2\\keep.txt")? == "real\\keep.txt"
+    }
+}

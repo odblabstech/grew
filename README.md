@@ -53,7 +53,22 @@ Run `grew` with no arguments to open the window, or `grew --open FOLDER` to open
 | Ctrl+H | show or hide hidden files |
 | F5 | read the folder again |
 
-It can't copy, move, rename or delete yet.
+Opened like this, it never changes your files: it can't copy, move, rename or delete.
+
+### Trying out changes
+
+New folder, rename and delete to the Recycle Bin are being tested, and work only inside one folder you set
+aside for it. Put an empty file called `grew-test-folder.txt` in that folder, then run
+`grew --test-changes FOLDER`. Everything outside it is refused, also through links that lead out of it.
+
+| Keys | |
+|---|---|
+| Delete | move to the Recycle Bin, after asking |
+| F2 | rename |
+| Ctrl+Shift+N | new folder |
+
+Renaming never replaces another file. When something is too large for the Recycle Bin, Windows asks before it
+erases it for good. That was tried on Windows 11 with the Recycle Bin's normal settings only.
 
 ## How it keeps up
 

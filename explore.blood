@@ -18,6 +18,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
             draw_head(s, l, mut v)
             draw_tabs(s, l, mut v)
+            if !s.only_in.is_empty() { draw_actions(s, l, mut v) }
             draw_problem(s, l, mut v)
             if s.tab == .Growth && !s.searching {
                 draw_growth(s, l, mut v)
@@ -47,7 +48,62 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .Hidden)
     v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Focus)
     v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Focus)
-    if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
+    if s.question != .Nothing { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
+    if !s.only_in.is_empty() {
+        v.key(.Delete, none, .AskDelete)
+        v.key(.F { n: 2 }, none, .AskRename)
+        v.key(.Char { ch: 'n' }, ui.Mods { ctrl: true, shift: true }, .AskFolder)
+        v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .AskFolder)
+    }
+}
+
+/// Buttons to change files, or the question about the change that was asked for.
+priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.row("change", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        match s.question {
+            .Nothing => {
+                let text = if !s.deleting.is_empty() {
+                    "Moving to the Recycle Bin…"
+                } else if !s.done.is_empty() {
+                    s.done.clone()
+                } else {
+                    "Test: only ${shorten(s.only_in, 55)} can change."
+                }
+                v.text_box("about", text, .Fill, .Hug, l.muted)
+                let picked = (s.anywhere() || s.tab == .Browse) && s.picked.is_some() && s.deleting.is_empty()
+                if s.tab == .Browse && !s.searching && !s.closed { action(mut v, "folder", "New folder", .AskFolder) }
+                if picked {
+                    action(mut v, "rename", "Rename", .AskRename)
+                    action(mut v, "delete", "Delete", .AskDelete)
+                }
+            }
+            .Delete(path) => {
+                let name = path[folder_of(path).len() + 1..].clone()
+                v.text_box("about", "Move “${shorten(name, 50)}” to the Recycle Bin?", .Fill, .Hug, l.name)
+                action(mut v, "no", "Cancel", .No)
+                ui.kit.button(mut v, "yes", "Move to Recycle Bin", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .Yes)
+            }
+            .Rename => draw_name(s, l, "Rename", mut v)
+            .NewFolder => draw_name(s, l, "Make folder", mut v)
+        }
+    }
+}
+
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, move msg)
+}
+
+priv fn draw_name(s: State, l: Look, label: str, mut v: ui.View<Msg>) {
+    let id = v.scope_id().child("name")
+    let field = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id, font: ui.Font.sized(13.0, 0)
+        bg: .Some(l.t.surface), color: .Some(l.t.text), border_w: 1.0, border: .Some(l.t.accent)
+    })
+    v.text_field("name", "Name", s.typed, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field }) { move change => .Typed(move change) }
+    v.on_key(.Enter, ui.Mods {}, .Yes)
+    v.on_key(.Escape, ui.Mods {}, .No)
+    action(mut v, "no", "Cancel", .No)
+    ui.kit.button(mut v, "yes", label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .Yes)
 }
 
 priv fn page(s: State) -> i32 { std.num.max((s.view / s.line()).to_i32() - 1, 1) }

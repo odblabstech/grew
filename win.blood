@@ -29,6 +29,8 @@ pub shareable extern service Win {
     fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
     /// `out` must have room for 260 units.
     fn special_folder(window: u64, id: i32, token: u64, flags: u32, @ptr mut out: [u16]) -> i32 = "SHGetFolderPathW"
+    /// Where something open really is, whatever links led to it.
+    fn final_path(handle: u64, @ptr mut out: [u16], len: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
     fn drives() -> u32 = "GetLogicalDrives"
     fn free_space(@ptr folder: [u16], mut free: u64, mut whole: u64, mut unused: u64) -> i32 = "GetDiskFreeSpaceExW"
     /// The same as `shell`, starting in a folder.
