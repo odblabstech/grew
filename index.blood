@@ -9,16 +9,16 @@
 /// show the file's size, but folders count it once.
 namespace grew
 
-priv const INDEX_MAGIC: u32 = 0x3158_5247
-priv const INDEX_HEAD: u64 = 32
+priv const INDEX_MAGIC: u32 = 0x3258_5247
+pub const INDEX_HEAD: u64 = 40
 priv const COLUMNS: u64 = 4
 /// Marks a folder in the parent column; Windows' record numbers here stay far below it.
-priv const FOLDER_BIT: u32 = 0x8000_0000
+pub const FOLDER_BIT: u32 = 0x8000_0000
 /// Marks something hidden, or inside a hidden folder.
-priv const HIDDEN_BIT: u32 = 0x4000_0000
-priv const NUMBER_MASK: u32 = 0x3FFF_FFFF
+pub const HIDDEN_BIT: u32 = 0x4000_0000
+pub const NUMBER_MASK: u32 = 0x3FFF_FFFF
 /// Sizes are counted in these, so 32 bits reach 16 TB.
-priv const UNIT: u64 = 4096
+pub const UNIT: u64 = 4096
 /// Seconds from 1601, where Windows starts counting, to 1970.
 priv const EPOCH_1601: u64 = 11_644_473_600
 /// Pieces a search is cut into; more than there are threads, so a slow piece holds nobody up.
@@ -81,20 +81,38 @@ pub fn unix_seconds(filetime: u64) -> u32 {
 
 /// The numbers needed to find anything in an index's bytes. `slots` includes the `links`.
 @derive(Copy, Eq)
-pub struct IndexShape { slots: u64, names_at: u64, items: u64, links: u64 }
+pub struct IndexShape {
+    slots: u64 = 0
+    names_at: u64 = 0
+    items: u64 = 0
+    links: u64 = 0
+    /// Where the log of changes was when the scan began.
+    mark: JournalMark = JournalMark {}
+}
 
 /// `.None` for anything that isn't a whole index.
-pub fn index_shape(b: [u8]) -> Option<IndexShape> {
+pub fn index_shape(b: [u8]) -> Option<IndexShape> { index_head(b, b.len()) }
+
+/// The same from the first bytes of an index of `size` bytes.
+pub fn index_head(b: [u8], size: u64) -> Option<IndexShape> {
     if b.len() < INDEX_HEAD || std.bytes.load_u32_le(b, 0) != INDEX_MAGIC { return .None }
     let slots = std.bytes.load_u32_le(b, 4).to_u64()
     let names = std.bytes.load_u32_le(b, 8).to_u64()
     let links = std.bytes.load_u32_le(b, 16).to_u64()
     let names_at = INDEX_HEAD + (slots * COLUMNS + links) * 4
-    if slots <= ROOT_RECORD + links || b.len() != names_at + names { return .None }
+    if slots <= ROOT_RECORD + links || size != names_at + names { return .None }
     .Some(IndexShape {
         slots, names_at, links
         items: std.bytes.load_u32_le(b, 12).to_u64()
+        mark: JournalMark { id: std.bytes.load_u64_le(b, 24), usn: std.bytes.load_u64_le(b, 32) }
     })
+}
+
+/// Notes in a finished index where the log of changes was.
+pub fn set_mark(mut b: Vec<u8>, mark: JournalMark) {
+    if b.len() < INDEX_HEAD { return }
+    b.put_u64_le(24, mark.id)
+    b.put_u64_le(32, mark.usn)
 }
 
 @inline
@@ -119,6 +137,12 @@ pub fn index_file(b: [u8], s: IndexShape, slot: u64) -> u64 {
     let records = s.slots - s.links
     if slot < records { return slot }
     std.bytes.load_u32_le(b, INDEX_HEAD + (s.slots * COLUMNS + slot - records) * 4).to_u64()
+}
+
+pub fn index_name(b: [u8], s: IndexShape, slot: u64) -> str {
+    let from = s.names_at + name_start(b, s, slot)
+    let to = s.names_at + name_start(b, s, slot + 1)
+    if to > from { readable(b[from..to - 1]) } else { "" }
 }
 
 pub fn index_path(b: [u8], s: IndexShape, slot: u64) -> str {
@@ -318,7 +342,7 @@ pub struct Hit {
 }
 
 /// The better fit comes first, then the larger thing.
-priv fn hit_order(x: Hit, y: Hit) -> std.Ordering {
+pub fn hit_order(x: Hit, y: Hit) -> std.Ordering {
     if x.fit != y.fit { return y.fit.cmp(x.fit) }
     if x.units != y.units { y.units.cmp(x.units) } else { x.slot.cmp(y.slot) }
 }

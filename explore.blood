@@ -70,11 +70,13 @@ priv fn draw_side(s: State, l: Look, mut v: ui.View<Msg>) {
 priv fn draw_scan(s: State, l: Look, mut v: ui.View<Msg>) {
     v.col("scan", ui.Box { gap: 8.0 }) { mut v =>
         if s.shot is .Some(shot) {
-            v.text("total", "$DRIVE  ${size(shot.rows[0].total)}", l.title)
+            v.text("total", "$DRIVE  ${size(if s.live.has_index() && s.total > 0 { s.total } else { shot.rows[0].total })}", l.title)
             v.text("files", "${grouped(shot.files)} files", l.small)
         }
         let now = match s.phase {
-            .Idle => if s.shot.is_some() { "Scanned ${s.when}" } else { "A scan shows folder sizes." }
+            .Idle => if s.live.has_index() {
+                if s.busy { "Catching up…" } else { "Up to date" }
+            } else if s.shot.is_some() { "Scanned ${s.when}" } else { "A scan shows folder sizes." }
             .Asking => "Waiting for your answer…"
             .SettingUp => "Setting up the scanner…"
             .Scanning => "Reading $DRIVE… ${s.seconds} s"
@@ -167,7 +169,7 @@ priv fn draw_problem(s: State, l: Look, mut v: ui.View<Msg>) {
 priv fn draw_nothing(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.searching {
         let info = if s.every_file {
-            "Files made since the last scan aren't known yet."
+            if s.live.has_index() { "Nothing you can open on $DRIVE has that name." } else { "Files made since the last scan aren't known yet." }
         } else {
             "Scan again to search every file, not only the large ones."
         }

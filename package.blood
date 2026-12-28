@@ -8,6 +8,7 @@ Package {
             "DeviceIoControl", "NtReadFile", "memchr",
             "SetEnvironmentVariableW", "GetModuleFileNameW", "ShellExecuteW",
             "GetFileAttributesW", "SHGetFolderPathW", "GetLogicalDrives",
+            "OpenFileById", "GetLastError",
         ]
         windows: Link { libs: ["ntdll", "shell32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }

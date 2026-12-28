@@ -1,0 +1,527 @@
+/// Keeps a full index current without scanning, from the log Windows keeps of every file change.
+///
+/// Any program may read that log, but without administrator rights it gives numbers only: which
+/// file changed and the folder it is in. Its name and size are then asked for by number, which works
+/// just for files the user may see. The index on disk stays as it is; what changed since is kept
+/// here, and folder sizes as differences.
+namespace grew
+
+priv const QUERY_JOURNAL: u32 = 0x0009_00F4
+/// The kind of reading that needs no administrator rights.
+priv const READ_JOURNAL: u32 = 0x0009_03AB
+priv const JOURNAL_BYTES: u64 = 262_144
+/// Reads per round, so that catching up doesn't freeze the window.
+priv const JOURNAL_READS: u64 = 16
+
+priv const DATA_CHANGED: u32 = 0x77
+priv const CREATED: u32 = 0x100
+priv const DELETED: u32 = 0x200
+priv const RENAMED: u32 = 0x2000
+priv const DETAILS_CHANGED: u32 = 0x0012_8000
+
+priv const PAGE_BYTES: u64 = 4096
+/// 4 MB of the index at most.
+priv const MOST_PAGES: u64 = 1024
+/// Marks a search result that comes from here and not from the index.
+pub const LIVE_BIT: u32 = 0x8000_0000
+priv const DEEPEST: u64 = 1000
+
+/// A place in the log: which log, and where in it.
+@derive(Copy, Eq)
+pub struct JournalMark { id: u64 = 0, usn: u64 = 0 }
+
+/// Reads single entries of an index without loading it all.
+pub struct Pages {
+    shape: IndexShape = IndexShape {}
+    file: str = ""
+    size: u64 = 0
+    handle: u64 = 0
+    held: Map<u64, Vec<u8>> = Map.new()
+    broken: bool = false
+}
+
+/// An index that is already in memory, in pages.
+pub fn Pages.of(b: [u8], shape: IndexShape) -> Pages {
+    let p = Pages { shape, size: b.len() }
+    let at: u64 = 0
+    while at < b.len() {
+        p.held.insert(at / PAGE_BYTES, b[at..std.num.min(at + PAGE_BYTES, b.len())].to_vec())
+        at += PAGE_BYTES
+    }
+    move p
+}
+
+/// Makes sure the page with byte `at` is in memory.
+priv fn Pages.fetch(mut p: Pages, at: u64) needs { Win } {
+    let page = at / PAGE_BYTES
+    if p.held.contains(page) { return }
+    if p.held.len() >= MOST_PAGES { p.held = Map.new() }
+    let from = page * PAGE_BYTES
+    let want = std.num.min(PAGE_BYTES, p.size - from)
+    let buf = Vec.filled<u8>(want, 0)
+    if p.handle == 0 { p.handle = open_to_read(p.file) ?? 0 }
+    if p.handle == 0 || !read_drive(p.handle, from, mut buf.slice_mut(0, want)) { p.broken = true }
+    p.held.insert(page, move buf)
+}
+
+/// Lets go of the file, so that a scan can replace it.
+pub fn Pages.rest(mut p: Pages) needs { Win } {
+    if p.handle != 0 { let _ = Win.close(p.handle) }
+    p.handle = 0
+}
+
+priv fn Pages.number(mut p: Pages, at: u64) -> u32 needs { Win } {
+    p.fetch(at)
+    let .Some(page) = p.held.get_view(at / PAGE_BYTES) else { return 0 }
+    std.bytes.load_u32_le(page.view_of(), at % PAGE_BYTES)
+}
+
+priv fn Pages.cell(mut p: Pages, column: u64, slot: u64) -> u32 needs { Win } {
+    p.number(INDEX_HEAD + (column * p.shape.slots + slot) * 4)
+}
+
+priv fn Pages.name(mut p: Pages, slot: u64) -> Vec<u8> needs { Win } {
+    let names = p.size - p.shape.names_at
+    let from = p.cell(1, slot).to_u64()
+    let to = if slot + 1 == p.shape.slots { names } else { p.cell(1, slot + 1).to_u64() }
+    let out: Vec<u8> = []
+    if to <= from || to > names { return move out }
+    // The last byte of a name is its zero.
+    let at = p.shape.names_at + from
+    let end = p.shape.names_at + to - 1
+    while at < end {
+        p.fetch(at)
+        let .Some(page) = p.held.get_view(at / PAGE_BYTES) else { return move out }
+        out.push(page[at % PAGE_BYTES])
+        at += 1
+    }
+    move out
+}
+
+/// A file or folder that changed since the scan.
+pub struct LiveItem {
+    parent: u32
+    name: str
+    folder: bool
+    hidden: bool
+    gone: bool
+    units: u32
+    changed: u32
+}
+
+/// Where something is and how big it is, whichever side knows it.
+@derive(Copy)
+priv struct Spot { there: bool = false, parent: u32 = 0, folder: bool = false, hidden: bool = false, units: u32 = 0 }
+
+/// A change from the log that hasn't been looked at.
+@derive(Copy)
+pub struct Waiting { id: u64, parent: u32, reasons: u32 }
+
+/// What Windows says about a file now.
+pub struct FileNow { name: str, folder: bool, hidden: bool, units: u32, changed: u32, links: u32 }
+
+pub enum Looked {
+    Found(FileNow)
+    Gone
+    /// The user may not see it.
+    Closed
+}
+
+pub enum Poll {
+    Quiet
+    /// Something is waiting to be looked at.
+    News
+    /// The log no longer reaches back far enough, so only a scan can help.
+    Lost
+}
+
+pub struct Live {
+    /// Without an index this is empty, and only the numbers of changed folders are followed.
+    pages: Pages = Pages {}
+    volume: u64 = 0
+    mark: JournalMark = JournalMark {}
+    waiting: Vec<Waiting> = []
+    done: u64 = 0
+    items: Map<u32, LiveItem> = Map.new()
+    /// How much bigger each folder is than in the index, in units.
+    delta: Map<u32, i64> = Map.new()
+    /// Numbers of the changed things and the folders they are or were in.
+    touched: std.Set<u32> = std.Set.new()
+    /// A folder changed, so what the user can reach may have too.
+    folders_changed: bool = false
+    /// A folder got another name or place, and with it the path of everything inside.
+    paths_changed: bool = false
+}
+
+/// The log of a drive opened with `open_drive` or `open_log`, and where it starts and ends.
+pub fn journal_ends(volume: u64) -> Option<(JournalMark, u64)> needs { Win } {
+    let out = Vec.filled<u8>(80, 0)
+    let got: u32 = 0
+    if Win.control(volume, QUERY_JOURNAL, .None, 0, mut out, 80, mut got, .None) == 0 { return .None }
+    let first = std.bytes.load_u64_le(out, 8)
+    .Some((JournalMark { id: std.bytes.load_u64_le(out, 0), usn: std.bytes.load_u64_le(out, 16) }, first))
+}
+
+/// Starts following drive `letter`: from where `index_file` ends if the log reaches back that far,
+/// else from now on and without an index.
+pub fn follow_drive(letter: u16, index_file: str) -> Option<Live> needs { Win, std.sys.Fs } {
+    let .Some(volume) = open_log(letter) else { return .None }
+    let .Some((now, first)) = journal_ends(volume) else {
+        let _ = Win.close(volume)
+        return .None
+    }
+    let l = Live { volume, mark: now }
+    if (try std.sys.Fs.stat(index_file)).ok() is .Some(st) {
+        let size = st.len
+        if open_to_read(index_file) is .Some(h) {
+            let head = Vec.filled<u8>(INDEX_HEAD, 0)
+            let ok = size > INDEX_HEAD && read_drive(h, 0, mut head.slice_mut(0, INDEX_HEAD))
+            let _ = Win.close(h)
+            if ok {
+                if index_head(head, size) is .Some(shape) {
+                    if shape.mark.id == now.id && shape.mark.usn >= first && shape.mark.usn <= now.usn {
+                        l.mark = shape.mark
+                        l.pages = Pages { shape, file: index_file.clone(), size }
+                    }
+                }
+            }
+        }
+    }
+    .Some(move l)
+}
+
+pub fn Live.stop(mut l: Live) needs { Win } {
+    l.rest()
+    if l.volume != 0 { let _ = Win.close(l.volume) }
+    l.volume = 0
+}
+
+/// Lets go of the index file between rounds.
+pub fn Live.rest(mut l: Live) needs { Win } { l.pages.rest() }
+
+pub fn Live.has_index(l: Live) -> bool { l.pages.shape.slots > 0 }
+
+/// Reads what is new in the log. Many changes to one file become one.
+pub fn Live.poll(mut l: Live) -> Poll needs { Win } {
+    if l.done < l.waiting.len() { return .News }
+    l.waiting.clear()
+    l.done = 0
+    let at: Map<u32, u64> = Map.new()
+    let ask = Vec.filled<u8>(40, 0)
+    let out: Vec<u8> = []
+    for _ in 0..JOURNAL_READS {
+        ask.put_u64_le(0, l.mark.usn)
+        ask.put_u32_le(8, DATA_CHANGED | CREATED | DELETED | RENAMED | DETAILS_CHANGED)
+        ask.put_u64_le(32, l.mark.id)
+        if out.is_empty() { out = Vec.filled<u8>(JOURNAL_BYTES, 0) }
+        let got: u32 = 0
+        if Win.control_with(l.volume, READ_JOURNAL, ask, 40, mut out, JOURNAL_BYTES.to_u32(), mut got, .None) == 0 { return .Lost }
+        if got < 8 { break }
+        let next = std.bytes.load_u64_le(out, 0)
+        let ended = next == l.mark.usn || got == 8
+        l.mark.usn = next
+        read_changes(out.view_of()[8..got.to_u64()], mut l.waiting, mut at)
+        if ended { break }
+    }
+    if l.waiting.is_empty() { .Quiet } else { .News }
+}
+
+/// Decodes the log's records, joining those of the same file.
+pub fn read_changes(b: [u8], mut waiting: Vec<Waiting>, mut at: Map<u32, u64>) {
+    let from: u64 = 0
+    while from + 60 <= b.len() {
+        let len = std.bytes.load_u32_le(b, from).to_u64()
+        if len < 60 || from + len > b.len() { break }
+        // Newer kinds of records exist, but only for programs that ask for them.
+        if std.bytes.load_u16_le(b, from + 4) == 2 {
+            let w = Waiting {
+                id: std.bytes.load_u64_le(b, from + 8)
+                parent: record_of(std.bytes.load_u64_le(b, from + 16))
+                reasons: std.bytes.load_u32_le(b, from + 40)
+            }
+            let record = record_of(w.id)
+            if at.lookup(record) is .Some(i) {
+                let before = waiting[i]
+                // Another id means the number went to a new file.
+                let kept = if before.id == w.id { before.reasons } else { CREATED }
+                waiting[i] = Waiting { reasons: w.reasons | kept, ..w }
+            } else {
+                at.insert(record, waiting.len())
+                waiting.push(w)
+            }
+        }
+        from += len
+    }
+}
+
+/// The slot in the index for a file's 64-bit number; the rest counts how often it was reused.
+pub fn record_of(id: u64) -> u32 { (id & RECORD_MASK).to_u32() }
+
+/// Looks at what is waiting for up to `ns`. True when all is done.
+pub fn Live.catch_up(mut l: Live, ns: u64) -> bool needs { Win } {
+    let start = std.perf.now_ns()
+    let buf = Vec.filled<u8>(65_600, 0)
+    while l.done < l.waiting.len() {
+        let w = l.waiting[l.done]
+        l.done += 1
+        if l.has_index() {
+            let looked = if w.reasons & DELETED != 0 { Looked.Gone } else { look_at(l.volume, w.id, mut buf) }
+            l.apply(w, looked)
+        } else {
+            let _ = l.touched.insert(w.parent)
+            let _ = l.touched.insert(record_of(w.id))
+            l.folders_changed = true
+        }
+        if l.done % 16 == 0 && std.perf.now_ns() - start > ns { break }
+    }
+    l.done >= l.waiting.len()
+}
+
+/// Asks Windows about a file by its number.
+priv fn look_at(volume: u64, id: u64, mut buf: Vec<u8>) -> Looked needs { Win } {
+    let ask = Vec.filled<u8>(24, 0)
+    ask.put_u32_le(0, 24)
+    ask.put_u64_le(8, id)
+    let h = open_by_number(volume, ask)
+    let .Some(file) = h else {
+        // 87 is what Windows says about a number nobody has any more.
+        let code = Win.last_error()
+        return if code == 87 || code == 2 || code == 3 { .Gone } else { .Closed }
+    }
+    defer { let _ = Win.close(file) }
+    if Win.info(file, 0, mut buf, 40) == 0 { return .Closed }
+    let changed = unix_seconds(std.bytes.load_u64_le(buf, 16))
+    let hidden = std.bytes.load_u32_le(buf, 32) & 2 != 0
+    if Win.info(file, 1, mut buf, 24) == 0 { return .Closed }
+    let disk = std.bytes.load_u64_le(buf, 0)
+    let links = std.bytes.load_u32_le(buf, 16)
+    let folder = buf[21] != 0
+    if buf[20] != 0 { return .Gone }
+    if Win.info(file, 2, mut buf, 65_600) == 0 { return .Closed }
+    let end = 4 + std.bytes.load_u32_le(buf, 0).to_u64()
+    let from = end
+    while from > 4 && std.bytes.load_u16_le(buf, from - 2) != '\\' { from -= 2 }
+    let name: Vec<u8> = []
+    push_name(mut name, buf, from, end - from)
+    // Small files live inside the file table; the index counts them as nothing too.
+    let units = if folder || disk < 1024 { 0 } else { std.num.min((disk + UNIT - 1) / UNIT, 0xFFFF_FFFF).to_u32() }
+    .Found(FileNow { name: readable(name), folder, hidden, units, changed, links })
+}
+
+priv fn Live.records(l: Live) -> u64 { l.pages.shape.slots - l.pages.shape.links }
+
+priv fn Live.spot(mut l: Live, record: u32) -> Spot needs { Win } {
+    if l.items.get_view(record) is .Some(it) {
+        return Spot { there: !it.gone, parent: it.parent, folder: it.folder, hidden: it.hidden, units: it.units }
+    }
+    if record.to_u64() >= l.records() { return Spot {} }
+    let up = l.pages.cell(0, record.to_u64())
+    if up == NO_PARENT { return Spot {} }
+    Spot {
+        there: true, parent: up & NUMBER_MASK, folder: up & FOLDER_BIT != 0, hidden: up & HIDDEN_BIT != 0
+        units: l.pages.cell(2, record.to_u64())
+    }
+}
+
+/// What the index says about a folder's size, in units.
+priv fn Live.base(mut l: Live, record: u32) -> i64 needs { Win } {
+    if record.to_u64() >= l.records() { return 0 }
+    l.pages.cell(2, record.to_u64()).to_i64()
+}
+
+/// The size of a file, or of a folder with all in it, in units.
+priv fn Live.units(mut l: Live, record: u32, spot: Spot) -> i64 needs { Win } {
+    if spot.folder { l.base(record) + (l.delta.lookup(record) ?? 0) } else { spot.units.to_i64() }
+}
+
+/// Adds to a folder and all above it.
+priv fn Live.grow(mut l: Live, folder: u32, by: i64) needs { Win } {
+    if by == 0 { return }
+    let at = folder
+    for _ in 0..DEEPEST {
+        l.delta.insert(at, (l.delta.lookup(at) ?? 0) + by)
+        if at.to_u64() == ROOT_RECORD { break }
+        // A folder that is gone was taken off those above it already, and one still to come will be
+        // added with all it holds.
+        let spot = l.spot(at)
+        if !spot.there { break }
+        at = spot.parent
+    }
+}
+
+/// Takes in one change.
+pub fn Live.apply(mut l: Live, w: Waiting, looked: Looked) needs { Win } {
+    let record = record_of(w.id)
+    if record.to_u64() == ROOT_RECORD { return }
+    let old = l.spot(record)
+    let fresh = w.reasons & CREATED != 0
+    match looked {
+        .Closed => {
+            // Nothing can be said about it, except that a new file isn't the old one.
+            if fresh && old.there { l.remove(record, old) }
+        }
+        .Gone => { if old.there { l.remove(record, old) } }
+        .Found(look) => {
+            let moved = !old.there || fresh || w.reasons & RENAMED != 0
+            let parent = if moved { w.parent } else { old.parent }
+            // A file with several names may be reported by any of them.
+            let name = if moved || look.links <= 1 { look.name.clone() } else { l.name(record) }
+            // A new folder can get the number of a deleted one, but not what was in it. The same name in
+            // the same place is no new folder: the scan saw it just after it was made.
+            let replaced = old.folder != look.folder
+                || (look.folder && (old.parent != w.parent || l.name(record) != look.name))
+            if old.there && fresh && replaced { l.remove(record, old) }
+            let size = if look.folder { l.units(record, Spot { folder: true, ..old }) } else { look.units.to_i64() }
+            let was = l.spot(record)
+            if was.there {
+                let before = l.units(record, was)
+                if was.parent == parent {
+                    l.grow(parent, size - before)
+                } else {
+                    l.grow(was.parent, -before)
+                }
+            }
+            let _ = l.touched.insert(record)
+            let _ = l.touched.insert(parent)
+            // Another name of the same file can be in another folder.
+            let _ = l.touched.insert(w.parent)
+            if look.folder && was.there && (was.parent != parent || l.name(record) != name) { l.paths_changed = true }
+            if old.there { let _ = l.touched.insert(old.parent) }
+            l.folders_changed = l.folders_changed || look.folder
+            l.items.insert(record, LiveItem {
+                parent, name: move name, folder: look.folder, hidden: look.hidden, gone: false
+                units: look.units, changed: look.changed
+            })
+            if !was.there || was.parent != parent { l.grow(parent, size) }
+        }
+    }
+}
+
+priv fn Live.remove(mut l: Live, record: u32, old: Spot) needs { Win } {
+    l.grow(old.parent, -l.units(record, old))
+    // Nothing is left of it, whatever the index says.
+    if old.folder { l.delta.insert(record, -l.base(record)) }
+    let _ = l.touched.insert(record)
+    let _ = l.touched.insert(old.parent)
+    l.folders_changed = l.folders_changed || old.folder
+    l.items.insert(record, LiveItem {
+        parent: old.parent, name: "", folder: old.folder, hidden: old.hidden, gone: true, units: 0, changed: 0
+    })
+}
+
+pub fn Live.name(mut l: Live, record: u32) -> str needs { Win } {
+    if l.items.get_view(record) is .Some(it) { return it.name.clone() }
+    if record.to_u64() >= l.records() { return "" }
+    readable(l.pages.name(record.to_u64()))
+}
+
+/// The path of a folder as it is now, or empty when it is gone. `known` remembers the answers.
+pub fn Live.path(mut l: Live, record: u32, mut known: Map<u32, str>) -> str needs { Win } { l.path_from(record, mut known, 0) }
+
+priv fn Live.path_from(mut l: Live, record: u32, mut known: Map<u32, str>, depth: u64) -> str needs { Win } {
+    if record.to_u64() == ROOT_RECORD { return DRIVE.clone() }
+    if known.lookup(record) is .Some(path) { return move path }
+    let spot = l.spot(record)
+    let path = ""
+    if spot.there && depth < DEEPEST {
+        let above = l.path_from(spot.parent, mut known, depth + 1)
+        if !above.is_empty() { path = join_path(above, l.name(record)) }
+    }
+    known.insert(record, path.clone())
+    move path
+}
+
+/// Bytes on disk of a folder and all in it, if it is the one called `name`.
+pub fn Live.folder_size(mut l: Live, record: u32, name: str) -> Option<u64> needs { Win } {
+    let spot = l.spot(record)
+    // The number could belong to another drive, behind a link.
+    if !spot.there || !spot.folder || l.name(record) != name { return .None }
+    .Some(std.num.max(l.units(record, spot), 0).to_u64() * UNIT)
+}
+
+/// Bytes in use on the whole drive.
+pub fn Live.total(mut l: Live) -> u64 needs { Win } {
+    let root = ROOT_RECORD.to_u32()
+    std.num.max(l.base(root) + (l.delta.lookup(root) ?? 0), 0).to_u64() * UNIT
+}
+
+/// Whether the index's own entry for this file is out of date.
+pub fn Live.knows(l: Live, record: u32) -> bool { l.items.contains(record) }
+
+/// What the folders above something add to a search.
+@derive(Copy)
+priv struct Above { words: u32, hidden: bool, there: bool }
+
+/// The words in a name, one bit each, and whether it starts with the first.
+pub fn words_in(name: [u8], words: Vec<Vec<u8>>) -> (u32, bool) {
+    let bits: u32 = 0
+    let starts = false
+    for w in 0..words.len() {
+        let at = next_match(name, 0, name.len(), words[w], first_byte(words[w]))
+        if at < name.len() {
+            bits |= 1u32 << w.to_u32()
+            if w == 0 && at == 0 { starts = true }
+        }
+    }
+    (bits, starts)
+}
+
+priv fn Live.above(mut l: Live, record: u32, words: Vec<Vec<u8>>, mut known: Map<u32, Above>, depth: u64) -> Above needs { Win } {
+    if record.to_u64() == ROOT_RECORD { return Above { words: 0, hidden: false, there: true } }
+    if known.lookup(record) is .Some(a) { return a }
+    let spot = l.spot(record)
+    let a = Above { words: 0, hidden: spot.hidden, there: false }
+    if spot.there && depth < DEEPEST {
+        let up = l.above(spot.parent, words, mut known, depth + 1)
+        let (own, _) = words_in(l.name(record), words)
+        a = Above { words: own | up.words, hidden: spot.hidden || up.hidden, there: up.there }
+    }
+    known.insert(record, a)
+    a
+}
+
+/// Searches what changed since the scan, by the same rules as `search_index`.
+pub fn Live.search(mut l: Live, words: Vec<Vec<u8>>, show_hidden: bool) -> Vec<Hit> needs { Win } {
+    let out: Vec<Hit> = []
+    if words.is_empty() { return move out }
+    let all = (1u32 << words.len().to_u32()) - 1
+    let named: Vec<(u32, u32, bool)> = []
+    l.items.for_each { record, it =>
+        if !it.gone && (show_hidden || !it.hidden) {
+            let (own, starts) = words_in(it.name, words)
+            if own != 0 { named.push((record, own, starts)) }
+        }
+    }
+    let known: Map<u32, Above> = Map.new()
+    for (record, own, starts) in named {
+        let spot = l.spot(record)
+        let up = l.above(spot.parent, words, mut known, 0)
+        if !up.there || own | up.words != all || (up.hidden && !show_hidden) { continue }
+        let fit: u8 = if own == all { 2 } else { 0 }
+        out.push(Hit {
+            slot: record | LIVE_BIT, units: std.num.clamp(l.units(record, spot), 0, 0xFFFF_FFFF).to_u32()
+            fit: if starts { fit + 1 } else { fit }
+        })
+    }
+    move out
+}
+
+/// The largest files that changed since the scan, as numbers.
+pub fn Live.large_files(l: Live, least: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    l.items.for_each { record, it =>
+        if !it.gone && !it.folder && it.units.to_u64() * UNIT >= least { out.push(record) }
+    }
+    move out
+}
+
+/// A line for something that changed; its folder is `folder`.
+pub fn Live.thing(mut l: Live, record: u32, folder: str) -> Thing needs { Win } {
+    let spot = l.spot(record)
+    let bytes = std.num.max(l.units(record, spot), 0).to_u64() * UNIT
+    let changed: u32 = if l.items.get_view(record) is .Some(it) { it.changed } else { 0 }
+    Thing {
+        name: l.name(record), folder: folder.clone(), is_folder: spot.folder, hidden: spot.hidden
+        size: bytes, sized: bytes > 0, changed, record
+    }
+}

@@ -7,7 +7,9 @@ Early work: expect rough edges. Blood's Windows support is experimental too.
 
 ## What it does
 
-- Browses folders live, with folder sizes from the last scan. Double-click opens a file.
+- Browses folders with their sizes. Double-click opens a file.
+- Keeps up by itself: new, renamed, moved and deleted files show up within about a second, in folders,
+  sizes and search, also those that changed while Grew was closed.
 - Searches every file and folder on C: by name. It leaves out what your account can't open, and
   hidden things unless you ask for them.
 - Scans a whole NTFS drive by reading its file table, or any folder by walking it.
@@ -40,7 +42,17 @@ Run `grew` with no arguments to open the window, or `grew --open FOLDER` to open
 | Ctrl+H | show or hide hidden files |
 | F5 | read the folder again |
 
-It can't copy, move, rename or delete yet. Search and folder sizes are as fresh as the last scan.
+It can't copy, move, rename or delete yet.
+
+## How it keeps up
+
+Windows logs every file change on an NTFS drive (the USN change journal). Grew notes its place in that
+log when it scans, and from then on reads only what is new, without administrator rights. When the log
+no longer reaches back far enough, or the last scan is over a day old, it scans again by itself.
+
+This works on C: once you have given the permission below. Without it, only the open folder keeps up.
+On other drives, press F5. A second name (hard link) given to an existing file isn't found by search
+until the next scan.
 
 To scan from a terminal:
 

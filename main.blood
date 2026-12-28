@@ -11,9 +11,11 @@ priv fn scan(path: str, walk_only: bool, threads: u64, index_file: str) -> (Tree
     let whole_drive = path.len() <= 3 && path.len() >= 2 && path.byte(1) == ':'
     if whole_drive && !walk_only {
         if index_file.len() > 0 {
-            if read_for_both(path.byte(0).to_u16()) is .Some((tree, parts, records)) {
+            if read_for_both(path.byte(0).to_u16()) is .Some((tree, parts, records, mark)) {
+                let index = build_index(move parts, records, path.byte(0).to_u16())
+                set_mark(mut index, mark)
                 // Without it, search only knows large files, but the scan is still good.
-                let _ = try std.sys.Fs.write_atomic(index_file, build_index(move parts, records, path.byte(0).to_u16()))
+                let _ = try std.sys.Fs.write_atomic(index_file, index)
                 return (move tree, true)
             }
         } else if read_table(path.byte(0).to_u16()) is .Some(tree) { return (move tree, true) }

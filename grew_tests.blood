@@ -671,3 +671,156 @@ test "search leaves out what is hidden, and all inside it" {
         assert !index_is_hidden(b, s, 5)
     }
 }
+
+/// The small drive of `small_index`, being followed.
+priv fn small_live() -> Live {
+    let b = small_index()
+    let shape = index_shape(b) ?? IndexShape {}
+    Live { pages: Pages.of(b, shape) }
+}
+
+priv fn seen(name: str, folder: bool, units: u32) -> Looked {
+    .Found(FileNow { name: name.clone(), folder, hidden: false, units, changed: 5, links: 1 })
+}
+
+priv fn live_path(mut l: Live, record: u32) -> str needs { Win } {
+    let known: Map<u32, str> = Map.new()
+    l.path(record, mut known)
+}
+
+priv fn live_names(mut l: Live, query: str) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    let hits = l.search(search_words(query), false)
+    hits.sort_by { a, b => hit_order(a, b) }
+    for h in hits { out.push(live_path(mut l, h.slot & ~LIVE_BIT)) }
+    move out
+}
+
+// Reasons in the log: 0x100 created, 0x200 deleted, 0x2000 renamed, 2 grew.
+
+test "a new file shows up, and every folder above grows" {
+    provide { std.sys.Host, Win } {
+        let l = small_live()
+        assert l.total() == 65536
+        l.apply(Waiting { id: 60 | (3 << 48), parent: 50, reasons: 0x100 }, seen("new film.mkv", false, 10))
+        assert live_path(mut l, 60) == "C:\\Videos\\Summer Trip\\new film.mkv"
+        assert l.total() == 65536 + 40960
+        assert l.folder_size(41, "Videos") == .Some(61440 + 40960)
+        assert l.folder_size(50, "Summer Trip") == .Some(45056 + 40960)
+        assert l.folder_size(50, "Another").is_none()
+        assert live_names(mut l, "film") == ["C:\\Videos\\Summer Trip\\new film.mkv"]
+        assert live_names(mut l, "videos new") == ["C:\\Videos\\Summer Trip\\new film.mkv"]
+        assert live_names(mut l, "absent new").is_empty()
+        // Growing later counts only the difference.
+        l.apply(Waiting { id: 60 | (3 << 48), parent: 50, reasons: 2 }, seen("new film.mkv", false, 15))
+        assert l.total() == 65536 + 61440
+        assert l.touched.contains(50)
+    }
+}
+
+test "a deleted file and folder take their size with them" {
+    provide { std.sys.Host, Win } {
+        let l = small_live()
+        l.apply(Waiting { id: 53, parent: 50, reasons: 0x200 }, .Gone)
+        assert l.total() == 65536 - 40960
+        assert live_path(mut l, 53) == ""
+        // The folder goes before word of its last file comes; that file must not count twice.
+        l.apply(Waiting { id: 50, parent: 41, reasons: 0x200 }, .Gone)
+        assert l.total() == 65536 - 45056
+        l.apply(Waiting { id: 51, parent: 50, reasons: 0x200 }, .Gone)
+        assert l.total() == 65536 - 45056
+        assert l.folder_size(41, "Videos") == .Some(61440 - 45056)
+        assert live_names(mut l, "film").is_empty()
+        assert l.knows(51) && !l.knows(40)
+    }
+}
+
+test "a moved folder keeps its contents and size" {
+    provide { std.sys.Host, Win } {
+        let l = small_live()
+        l.apply(Waiting { id: 50, parent: 5, reasons: 0x2000 }, seen("Trips", true, 0))
+        assert live_path(mut l, 53) == "C:\\Trips\\big.iso"
+        assert l.total() == 65536
+        assert l.folder_size(41, "Videos") == .Some(61440 - 45056)
+        assert l.folder_size(50, "Trips") == .Some(45056)
+        assert l.touched.contains(41) && l.touched.contains(5)
+        assert l.folders_changed && l.paths_changed
+    }
+}
+
+test "a new folder with an old number starts empty" {
+    provide { std.sys.Host, Win } {
+        let l = small_live()
+        l.apply(Waiting { id: 50 | (9 << 48), parent: 5, reasons: 0x100 }, seen("Fresh", true, 0))
+        assert l.folder_size(50, "Fresh") == .Some(0)
+        assert l.total() == 65536 - 45056
+        l.apply(Waiting { id: 61, parent: 50, reasons: 0x100 }, seen("a.txt", false, 1))
+        assert l.folder_size(50, "Fresh") == .Some(4096)
+        // But the scan may have seen a folder already that the log calls new.
+        let same = small_live()
+        same.apply(Waiting { id: 50, parent: 41, reasons: 0x100 }, seen("Summer Trip", true, 0))
+        assert same.folder_size(50, "Summer Trip") == .Some(45056)
+        assert same.total() == 65536
+    }
+}
+
+test "a file can arrive before its new folder" {
+    provide { std.sys.Host, Win } {
+        let l = small_live()
+        l.apply(Waiting { id: 62, parent: 63, reasons: 0x100 }, seen("first.bin", false, 4))
+        assert l.total() == 65536
+        assert live_names(mut l, "first").is_empty()
+        l.apply(Waiting { id: 63, parent: 41, reasons: 0x100 }, seen("Later", true, 0))
+        assert l.total() == 65536 + 16384
+        assert live_names(mut l, "first") == ["C:\\Videos\\Later\\first.bin"]
+    }
+}
+
+test "what the user may not see stays unknown" {
+    provide { std.sys.Host, Win } {
+        let l = small_live()
+        l.apply(Waiting { id: 60, parent: 50, reasons: 0x100 }, .Closed)
+        assert !l.knows(60)
+        l.apply(Waiting { id: 53, parent: 50, reasons: 2 }, .Closed)
+        assert l.total() == 65536 && !l.knows(53)
+        // New things in a hidden folder stay out of a search, unless asked for.
+        l.apply(Waiting { id: 60, parent: 5, reasons: 0x100 }, .Found(FileNow { name: "secret", folder: true, hidden: true, units: 0, changed: 0, links: 1 }))
+        l.apply(Waiting { id: 61, parent: 60, reasons: 0x100 }, seen("plan.txt", false, 1))
+        assert live_names(mut l, "plan").is_empty()
+        assert l.search(search_words("plan"), true).len() == 1
+    }
+}
+
+/// One record of the log, without a name, as Windows gives it to ordinary programs.
+priv fn logged(id: u64, parent: u64, reasons: u64) -> Vec<u8> {
+    let b = Vec.filled<u8>(64, 0)
+    put(mut b, 0, 64, 4)
+    put(mut b, 4, 2, 2)
+    put(mut b, 8, id, 8)
+    put(mut b, 16, parent, 8)
+    put(mut b, 40, reasons, 4)
+    move b
+}
+
+test "many log records of one file become one" {
+    let b = logged(70, 5, 0x100)
+    b.append_copy(logged(71, 5, 2))
+    b.append_copy(logged(70, 41, 0x2000))
+    // The same number in a new file.
+    b.append_copy(logged(71 | (1 << 48), 41, 2))
+    b.append_copy(logged(72, 5, 2).view_of()[0..30].to_vec())
+    let waiting: Vec<Waiting> = []
+    let at: Map<u32, u64> = Map.new()
+    read_changes(b, mut waiting, mut at)
+    assert waiting.len() == 2
+    assert waiting[0].reasons == 0x2100 && waiting[0].parent == 41
+    assert waiting[1].id == 71 | (1 << 48) && waiting[1].reasons & 0x100 != 0
+}
+
+test "an index remembers its place in the log" {
+    let b = small_index()
+    set_mark(mut b, JournalMark { id: 0x01DC_0000_0000_0007, usn: 5_000_000_000 })
+    let .Some(s) = index_shape(b) else { assert false; return }
+    assert s.mark.id == 0x01DC_0000_0000_0007 && s.mark.usn == 5_000_000_000
+    assert index_head(b.view_of()[0..40], b.len()) == .Some(s)
+}

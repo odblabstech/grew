@@ -282,7 +282,13 @@ pub fn find_table(letter: u16) -> Option<(Volume, Vec<Chunk>)> needs { Win } {
 }
 
 /// Reads the table once for both a tree and the parts of a full index.
-pub fn read_for_both(letter: u16) -> Option<(Tree, Vec<IndexPart>, u64)> needs { Win, std.tasks.Tasks } {
+pub fn read_for_both(letter: u16) -> Option<(Tree, Vec<IndexPart>, u64, JournalMark)> needs { Win, std.tasks.Tasks } {
+    // Taken first, so that a change made during the scan is seen twice instead of never.
+    let mark = JournalMark {}
+    if open_log(letter) is .Some(h) {
+        if journal_ends(h) is .Some((now, _)) { mark = now }
+        let _ = Win.close(h)
+    }
     let .Some((v, chunks)) = find_table(letter) else { return .None }
     let next: Atomic<u64> = Atomic.new(0u64)
     let parts = std.tasks.for_n_bounded(READERS, READERS) { i =>
@@ -305,7 +311,7 @@ pub fn read_for_both(letter: u16) -> Option<(Tree, Vec<IndexPart>, u64)> needs {
     }
     if failed { return .None }
     let records = v.table_bytes / v.record
-    .Some((Tree.from_tables(move tables, records, letter), move indexes, records))
+    .Some((Tree.from_tables(move tables, records, letter), move indexes, records, mark))
 }
 
 /// Reads the whole table of drive `letter`, or `.None` when that isn't possible here.

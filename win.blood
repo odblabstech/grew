@@ -12,6 +12,13 @@ pub shareable extern service Win {
         handle: u64, code: u32, input: Option<std.ffi.Ptr<u8>>, input_len: u32,
         @ptr mut out: [u8], out_len: u32, mut returned: u32, overlapped: Option<std.ffi.Ptr<u8>>,
     ) -> i32 = "DeviceIoControl"
+    /// The same as `control`, with something to ask.
+    fn control_with(
+        handle: u64, code: u32, @ptr input: [u8], input_len: u32,
+        @ptr mut out: [u8], out_len: u32, mut returned: u32, overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "DeviceIoControl"
+    fn open_by_id(volume: u64, @ptr id: [u8], access: u32, share: u32, security: Option<std.ffi.Ptr<u8>>, flags: u32) -> u64 = "OpenFileById"
+    fn last_error() -> u32 = "GetLastError"
     fn read_at(
         handle: u64, event: u64, apc: u64, context: u64, mut status: IoStatus,
         @ptr mut out: [u8], len: u32, offset: DiskOffset, key: u64,
@@ -37,6 +44,8 @@ pub struct DiskOffset { at: u64 }
 
 priv const INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFF
 priv const LIST_DIRECTORY: u32 = 1
+priv const TRAVERSE: u32 = 0x20
+priv const READ_ATTRIBUTES: u32 = 0x80
 priv const GENERIC_READ: u32 = 0x8000_0000
 priv const SHARE_ALL: u32 = 7
 priv const OPEN_EXISTING: u32 = 3
@@ -74,6 +83,24 @@ pub fn open_file(path: str, folder: str) -> bool needs { Win } {
 pub fn open_drive(letter: u16) -> Option<u64> needs { Win } {
     let path: Vec<u16> = ['\\', '\\', '.', '\\', letter, ':', 0]
     let h = Win.create_file(path, GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, NO_CACHE, 0)
+    if h == INVALID { .None } else { .Some(h) }
+}
+
+/// Opens a drive only to follow its log of changes, which Windows allows everyone.
+pub fn open_log(letter: u16) -> Option<u64> needs { Win } {
+    let path: Vec<u16> = ['\\', '\\', '.', '\\', letter, ':', 0]
+    let h = Win.create_file(path, TRAVERSE, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_ONLY, 0)
+    if h == INVALID { .None } else { .Some(h) }
+}
+
+/// Opens a file by its number, to ask about it and no more. `id` is a `FILE_ID_DESCRIPTOR`.
+pub fn open_by_number(volume: u64, id: [u8]) -> Option<u64> needs { Win } {
+    let h = Win.open_by_id(volume, id, READ_ATTRIBUTES, SHARE_ALL, .None, OPEN_FOLDER)
+    if h == INVALID { .None } else { .Some(h) }
+}
+
+pub fn open_to_read(path: str) -> Option<u64> needs { Win } {
+    let h = Win.create_file(wide_path(path), GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, 0, 0)
     if h == INVALID { .None } else { .Some(h) }
 }
 
