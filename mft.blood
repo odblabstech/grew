@@ -5,16 +5,17 @@ namespace grew
 priv const GET_VOLUME_DATA: u32 = 0x0009_0064
 /// Measured: the drive is the limit, and more threads or other sizes are no faster.
 priv const CHUNK_BYTES: u64 = 4_194_304
-priv const READERS: u64 = 2
-priv const ROOT_RECORD: u64 = 5
+pub const READERS: u64 = 2
+pub const ROOT_RECORD: u64 = 5
 /// This record pretends to be as big as the whole drive.
-priv const BAD_CLUSTERS: u64 = 8
-priv const RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF
+pub const BAD_CLUSTERS: u64 = 8
+pub const RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF
 
-priv const ATTR_LIST: u32 = 0x20
-priv const ATTR_NAME: u32 = 0x30
-priv const ATTR_DATA: u32 = 0x80
-priv const ATTR_END: u32 = 0xFFFF_FFFF
+priv const ATTR_BASICS: u32 = 0x10
+pub const ATTR_LIST: u32 = 0x20
+pub const ATTR_NAME: u32 = 0x30
+pub const ATTR_DATA: u32 = 0x80
+pub const ATTR_END: u32 = 0xFFFF_FFFF
 
 @derive(Copy)
 pub struct Volume { cluster: u64, record: u64, table_at: u64, table_bytes: u64 }
@@ -60,43 +61,67 @@ pub fn repair(mut rec: [u8]) -> bool {
     true
 }
 
-/// Reads one repaired record.
-pub fn Table.add(mut t: Table, rec: [u8], record: u64) {
-    let flags = std.bytes.load_u16_le(rec, 22)
-    if flags & 1 == 0 || record == BAD_CLUSTERS { return }
-    let base = std.bytes.load_u64_le(rec, 32) & RECORD_MASK
-    let disk: u64 = 0
-    let folder: u32 = NO_PARENT
-    let name_at: u64 = 0
-    let name_bytes: u64 = 0
-    let split = false
+/// What one record says about its file.
+@derive(Copy)
+pub struct Facts {
+    is_folder: bool = false
+    /// The record number of the folder it is in.
+    folder: u32 = NO_PARENT
+    /// Where the UTF-16 name sits in the record.
+    name_at: u64 = 0
+    name_bytes: u64 = 0
+    /// Hard links have several names; the first one counts, these are the others.
+    links: u64 = 0
+    disk: u64 = 0
+    /// Seconds since 1970.
+    changed: u32 = 0
+    /// More details are in other records.
+    split: bool = false
+}
+
+pub fn in_use(rec: [u8]) -> bool { std.bytes.load_u16_le(rec, 22) & 1 != 0 }
+
+pub fn facts_of(rec: [u8]) -> Facts {
+    let f = Facts { is_folder: std.bytes.load_u16_le(rec, 22) & 2 != 0 }
     let at = std.bytes.load_u16_le(rec, 20).to_u64()
     while at + 24 <= rec.len() {
         let kind = std.bytes.load_u32_le(rec, at)
         let len = std.bytes.load_u32_le(rec, at + 4).to_u64()
         if kind == ATTR_END || len < 24 || at + len > rec.len() { break }
-        if kind == ATTR_LIST { split = true }
-        // Hard links have several names; the first one counts.
-        if kind == ATTR_NAME && name_bytes == 0 {
+        if kind == ATTR_LIST { f.split = true }
+        if kind == ATTR_BASICS {
+            let body = at + std.bytes.load_u16_le(rec, at + 20).to_u64()
+            if body + 16 <= rec.len() { f.changed = unix_seconds(std.bytes.load_u64_le(rec, body + 8)) }
+        }
+        if kind == ATTR_NAME {
             let body = at + std.bytes.load_u16_le(rec, at + 20).to_u64()
             // Kind 2 is a short DOS name.
             if body + 66 <= rec.len() && rec[body + 65] != 2 {
                 let bytes = rec[body + 64].to_u64() * 2
-                if body + 66 + bytes <= rec.len() {
-                    folder = (std.bytes.load_u64_le(rec, body) & RECORD_MASK).to_u32()
-                    name_at = body + 66
-                    name_bytes = bytes
+                if f.name_bytes > 0 {
+                    f.links += 1
+                } else if body + 66 + bytes <= rec.len() {
+                    f.folder = (std.bytes.load_u64_le(rec, body) & RECORD_MASK).to_u32()
+                    f.name_at = body + 66
+                    f.name_bytes = bytes
                 }
             }
         }
         // Small files live inside the record itself and use no extra space.
         if kind == ATTR_DATA && rec[at + 8] != 0 && len >= 64 && std.bytes.load_u64_le(rec, at + 16) == 0 {
             let packed = std.bytes.load_u16_le(rec, at + 12) & 0x80FF != 0
-            disk += std.bytes.load_u64_le(rec, if packed && len >= 72 { at + 64 } else { at + 40 })
+            f.disk += std.bytes.load_u64_le(rec, if packed && len >= 72 { at + 64 } else { at + 40 })
         }
         at += len
     }
-    let is_folder = flags & 2 != 0
+    f
+}
+
+/// Reads one repaired record.
+pub fn Table.add(mut t: Table, rec: [u8], record: u64) {
+    if !in_use(rec) || record == BAD_CLUSTERS { return }
+    let base = std.bytes.load_u64_le(rec, 32) & RECORD_MASK
+    let Facts { is_folder, folder, name_at, name_bytes, disk, split, .. } = facts_of(rec)
     if base != 0 || split || name_bytes == 0 {
         let name = Vec.with_capacity<u8>(name_bytes)
         push_name(mut name, rec, name_at, name_bytes)
@@ -171,35 +196,41 @@ priv fn signed_little(b: [u8], at: u64, n: u64) -> i64 {
     (little(b, at, n) << sh).to_i64() >> sh.to_i64()
 }
 
-priv fn read_chunks(letter: u16, part: u16, v: Volume, chunks: Vec<Chunk>, next: Atomic<u64>) -> Table needs { Win } {
-    let t = Table { part }
-    let .Some(h) = open_drive(letter) else {
-        t.failed = true
-        return move t
-    }
+/// Reads pieces until none are left, handing over each usable record. False means a failed read.
+pub fn each_record(
+    letter: u16, v: Volume, chunks: Vec<Chunk>, next: Atomic<u64>, take: |[u8], u64| -> (),
+) -> bool needs { Win } {
+    let .Some(h) = open_drive(letter) else { return false }
     let buf = Vec.filled<u8>(CHUNK_BYTES + PAGE, 0)
     let start = page_start(mut buf)
-    loop {
+    let ok = true
+    while ok {
         let i = next.fetch_add(1, .Relaxed)
         if i >= chunks.len() { break }
         let c = chunks[i]
-        if !read_drive(h, c.at, mut buf.slice_mut(start, start + c.bytes)) {
-            t.failed = true
-            break
-        }
-        for r in 0..c.bytes / v.record {
-            let from = start + r * v.record
-            if repair(mut buf.slice_mut(from, from + v.record)) {
-                t.add(buf.view_of()[from..from + v.record], c.first + r)
+        ok = read_drive(h, c.at, mut buf.slice_mut(start, start + c.bytes))
+        if ok {
+            for r in 0..c.bytes / v.record {
+                let from = start + r * v.record
+                if repair(mut buf.slice_mut(from, from + v.record)) {
+                    take(buf.view_of()[from..from + v.record], c.first + r)
+                }
             }
         }
     }
     let _ = Win.close(h)
+    ok
+}
+
+priv fn read_chunks(letter: u16, part: u16, v: Volume, chunks: Vec<Chunk>, next: Atomic<u64>) -> Table needs { Win } {
+    let t = Table { part }
+    let ok = each_record(letter, v, chunks, next) { rec, record => t.add(rec, record) }
+    t.failed = !ok
     move t
 }
 
-/// Reads the whole table of drive `letter`, or `.None` when that isn't possible here.
-pub fn read_table(letter: u16) -> Option<Tree> needs { Win, std.tasks.Tasks } {
+/// Finds the table of drive `letter`, or `.None` when it can't be read here.
+pub fn find_table(letter: u16) -> Option<(Volume, Vec<Chunk>)> needs { Win } {
     let .Some(h) = open_drive(letter) else { return .None }
     let info = Vec.filled<u8>(128, 0)
     let got: u32 = 0
@@ -223,12 +254,17 @@ pub fn read_table(letter: u16) -> Option<Tree> needs { Win, std.tasks.Tasks } {
     for c in chunks { covered += c.bytes }
     // A very fragmented table lists its pieces elsewhere.
     if covered < v.table_bytes { return .None }
+    .Some((v, move chunks))
+}
+
+/// Reads the whole table of drive `letter`, or `.None` when that isn't possible here.
+pub fn read_table(letter: u16) -> Option<Tree> needs { Win, std.tasks.Tasks } {
+    let .Some((v, chunks)) = find_table(letter) else { return .None }
     let next: Atomic<u64> = Atomic.new(0u64)
     let parts = std.tasks.for_n_bounded(READERS, READERS) { i => read_chunks(letter, i.to_u16(), v, chunks, next) }
     for p in parts { if p.failed { return .None } }
     .Some(Tree.from_tables(move parts, v.table_bytes / v.record, letter))
 }
-
 /// Joins the threads' parts; folders are found by their record number.
 pub fn Tree.from_tables(move parts: Vec<Table>, records: u64, letter: u16) -> Tree {
     let t = Tree {}

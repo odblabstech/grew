@@ -1,0 +1,58 @@
+/// Measures the full index from a terminal, before anything is built on it.
+namespace grew
+
+priv const REPEATS: u64 = 15
+
+priv fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 2) }
+priv fn mb(bytes: u64) -> str { std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0, 1) }
+
+/// `--index FILE`: indexes drive C: and leaves the figures in FILE.txt.
+pub fn make_index(file: str) -> bool needs { Win, std.tasks.Tasks, std.sys.Fs } {
+    let start = std.perf.now_ns()
+    let b = read_index('C')
+    let built = std.perf.now_ns()
+    if b.is_empty() { return false }
+    let size = b.len()
+    let saved = (try std.sys.Fs.write_atomic(file, b)).is_ok()
+    let wrote = std.perf.now_ns()
+    let peak = std.perf.peak_rss_bytes() ?? 0
+    let text = "read and build ${ms(built - start)} ms, save ${ms(wrote - built)} ms, peak ${mb(peak)} MB, file ${mb(size)} MB\n"
+    saved && (try std.sys.write_text("$file.txt", text)).is_ok()
+}
+
+/// `--probe FILE [--all] QUERY...`: loads an index and times each query. --all lists every result.
+pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let before = std.perf.rss_bytes() ?? 0
+    let start = std.perf.now_ns()
+    let read = try std.sys.Fs.read(file)
+    let .Some(b) = (move read).ok() else { return false }
+    let .Some(s) = index_shape(b) else { return false }
+    let loaded = std.perf.now_ns()
+    let out = ""
+    if !list_all {
+        out.push("load ${ms(loaded - start)} ms, memory ${mb(before)} -> ${mb(std.perf.rss_bytes() ?? 0)} MB, peak ${mb(std.perf.peak_rss_bytes() ?? 0)} MB\n")
+        out.push("${s.items} items in ${s.slots} slots, ${s.links} extra links, names ${mb(b.len() - s.names_at)} MB, total ${mb(index_size(b, s, ROOT_RECORD))} MB\n")
+    }
+    for q in queries {
+        let words = search_words(q)
+        let times: Vec<u64> = []
+        let found = Hits {}
+        for _ in 0..if list_all { 1u64 } else { REPEATS } {
+            let t = std.perf.now_ns()
+            found = search_index(b, s, words, if list_all { s.slots } else { 200 })
+            times.push(std.perf.now_ns() - t)
+        }
+        if list_all {
+            for h in found.best { out.push("${index_path(b, s, h.slot.to_u64())}\n") }
+            continue
+        }
+        let first = times[0]
+        times.sort()
+        out.push("'$q': ${found.count} found, first ${ms(first)} ms, middle ${ms(times[REPEATS / 2])} ms, slowest ${ms(times[REPEATS - 1])} ms\n")
+        for h in found.best.view_of()[0..std.num.min(found.best.len(), 2)] {
+            out.push("    ${mb(index_size(b, s, h.slot.to_u64()))} MB\n")
+        }
+    }
+    if !list_all { out.push("memory after searching ${mb(std.perf.rss_bytes() ?? 0)} MB, peak ${mb(std.perf.peak_rss_bytes() ?? 0)} MB\n") }
+    (try std.sys.Stdio.write_out(out)).is_ok()
+}

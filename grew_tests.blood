@@ -405,3 +405,99 @@ test "search ignores accents and capitals" {
     assert search_names(s, "anos") == ["Años"]
     assert search_names(s, "straße") == ["Straße"]
 }
+
+priv fn feed_index(mut p: IndexPart, at: u64, move rec: Vec<u8>) {
+    assert repair(mut rec)
+    p.add(rec, at)
+}
+
+/// A small drive, read by two threads, with a file spread over two records and one lost file.
+priv fn small_index() -> Vec<u8> {
+    let p = IndexPart {}
+    feed_index(mut p, 5, record(0, true, 5, ".", 0))
+    feed_index(mut p, 8, record(0, false, 5, "BadClus", 999999))
+    feed_index(mut p, 41, record(0, true, 5, "Videos", 0))
+    feed_index(mut p, 40, record(0, false, 41, "film.mkv", 8192))
+    let q = IndexPart { part: 1 }
+    feed_index(mut q, 50, record(0, true, 41, "Summer Trip", 0))
+    feed_index(mut q, 51, record(0, false, 50, "FILM two.mp4", 4096))
+    feed_index(mut q, 52, record(0, false, 63, "lost film", 4096))
+    feed_index(mut q, 53, record(0, false, 50, "", 0))
+    feed_index(mut q, 54, record(53, false, 50, "big.iso", 40960))
+    feed_index(mut q, 55, record(53, false, 41, "other name.iso", 0))
+    build_index([move p, move q], 64, 'C')
+}
+
+priv fn found_in(b: [u8], query: str) -> Vec<str> needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    if index_shape(b) is .Some(s) {
+        for h in search_index(b, s, search_words(query), 50).best { out.push(index_path(b, s, h.slot.to_u64())) }
+    }
+    move out
+}
+
+test "an index holds every file, with folder sizes added up" {
+    let b = small_index()
+    let .Some(s) = index_shape(b) else { assert false; return }
+    assert s.items == 7
+    assert s.links == 1
+    assert index_size(b, s, 5) == 57344
+    assert index_size(b, s, 41) == 53248
+    assert index_size(b, s, 50) == 45056
+    assert index_path(b, s, 53) == "C:\\Videos\\Summer Trip\\big.iso"
+    assert index_path(b, s, 52) == "C:\\lost film"
+}
+
+test "a damaged index is refused" {
+    let b = small_index()
+    assert index_shape(b.view_of()[0..b.len() - 1]).is_none()
+    assert index_shape(b.view_of()[0..10]).is_none()
+    b[0] = 0
+    assert index_shape(b).is_none()
+}
+
+test "the index is searched like a scan" {
+    provide { std.tasks.PoolTasks } {
+        let b = small_index()
+        assert found_in(b, "film") == ["C:\\Videos\\film.mkv", "C:\\Videos\\Summer Trip\\FILM two.mp4", "C:\\lost film"]
+        assert found_in(b, "videos film") == ["C:\\Videos\\film.mkv", "C:\\Videos\\Summer Trip\\FILM two.mp4"]
+        assert found_in(b, "trip two") == ["C:\\Videos\\Summer Trip\\FILM two.mp4"]
+        assert found_in(b, "videos trip") == ["C:\\Videos\\Summer Trip"]
+        assert found_in(b, "o").len() == 4
+        assert found_in(b, "absent").is_empty()
+        assert found_in(b, "film absent").is_empty()
+        assert found_in(b, "").is_empty()
+    }
+}
+
+test "fast matching agrees with plain matching" {
+    // Accents, capitals and names of many lengths, so matches land on every side of a 32-byte block.
+    let bits: [str; 8] = ["a", "\u{C1}", "Mu", "\u{F1}", "si", "CA", "\u{E9}", "x"]
+    let names: Vec<u8> = []
+    let seed: u64 = 7
+    for _ in 0..400 {
+        for _ in 0..1 + seed % 23 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            for c in std.bytes.of_str(bits[(seed / 65536) % 8]) { names.push(c) }
+        }
+        names.push(0)
+    }
+    for q in ["a", "n", "musi", "ca", "eax", "sica", "\u{D1}a"] {
+        let word = search_words(q)[0].clone()
+        let first = first_byte(word)
+        let at: u64 = 0
+        while at < names.len() {
+            let fast = next_match(names, at, names.len(), word, first)
+            let slow = at
+            while slow < names.len() && !goes_on(names, slow, word) { slow += 1 }
+            assert fast == slow
+            at = fast + 1
+        }
+    }
+}
+
+test "file times count from 1970" {
+    assert unix_seconds(116444736000000000) == 0
+    assert unix_seconds(116444736010000000) == 1
+    assert unix_seconds(0) == 0
+}

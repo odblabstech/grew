@@ -37,6 +37,12 @@ pub fn main() -> u8 {
         if args.is_empty() { return run_window() }
         if args[0] == "--install" && args.len() == 2 { return if install(args[1]) { 0 } else { 1 } }
         if args[0] == "--uninstall" { return if uninstall() { 0 } else { 1 } }
+        if args[0] == "--index" && args.len() == 2 { return if make_index(args[1]) { 0 } else { 1 } }
+        if args[0] == "--probe" && args.len() > 2 {
+            let list_all = args[2] == "--all"
+            let from: u64 = if list_all { 3 } else { 2 }
+            return if probe(args[1], args.view_of()[from..], list_all) { 0 } else { 1 }
+        }
         let path = "C:\\"
         let walk_only = false
         let threads: u64 = 8

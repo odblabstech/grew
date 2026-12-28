@@ -4,7 +4,7 @@ namespace grew
 priv const MOST_WORDS: u64 = 16
 
 /// Plain letters for the bytes C3 80 to C3 BF, the accented Latin letters; `_` keeps the letter.
-priv const LATIN: str = "aaaaaa_ceeeeiiii_nooooo_ouuuuy__aaaaaa_ceeeeiiii_nooooo_ouuuuy_y"
+pub const LATIN: str = "aaaaaa_ceeeeiiii_nooooo_ouuuuy__aaaaaa_ceeeeiiii_nooooo_ouuuuy_y"
 
 /// Adds `name` in small letters without accents, so that "musica" finds "Música".
 priv fn push_plain(mut out: Vec<u8>, name: [u8]) {
