@@ -3,6 +3,10 @@
 /// The bytes in memory are the bytes on disk, so loading decodes nothing. A header is followed by
 /// four columns of 32-bit numbers with one slot per record of the file table, then all names, each
 /// ended by a zero byte and in slot order. An empty slot's name starts where the next one does.
+///
+/// A hard-linked file has several names. The first has the file's own slot; the others get slots
+/// after the last record, and a list between the columns and the names says whose they are. They
+/// show the file's size, but folders count it once.
 namespace grew
 
 priv const INDEX_MAGIC: u32 = 0x3158_5247
@@ -36,8 +40,8 @@ pub struct IndexPart {
     /// Details that belong to the record in `slot`.
     spills: Vec<IndexRow> = []
     names: Vec<u8> = []
-    /// Second and later names of the same file, which the index leaves out.
-    links: u64 = 0
+    /// Second and later names; `slot` is the file they belong to.
+    links: Vec<IndexRow> = []
     failed: bool = false
 }
 
@@ -48,13 +52,21 @@ pub fn IndexPart.add(mut p: IndexPart, rec: [u8], record: u64) {
     let base = std.bytes.load_u64_le(rec, 32) & RECORD_MASK
     let start = p.names.len()
     push_name(mut p.names, rec, f.name_at, f.name_bytes)
-    p.links += f.links
+    let slot = (if base != 0 { base } else { record }).to_u32()
     let row = IndexRow {
-        slot: (if base != 0 { base } else { record }).to_u32()
+        slot
         parent: f.folder, name_at: start.to_u32(), changed: f.changed
         name_len: (p.names.len() - start).to_u16(), part: p.part, folder: f.is_folder, disk: f.disk
     }
     if base != 0 { p.spills.push(row) } else { p.rows.push(row) }
+    if f.links == 0 { return }
+    other_names(rec) { folder, at, bytes =>
+        let from = p.names.len()
+        push_name(mut p.names, rec, at, bytes)
+        p.links.push(IndexRow {
+            parent: folder, name_at: from.to_u32(), name_len: (p.names.len() - from).to_u16(), disk: 0, ..row
+        })
+    }
 }
 
 /// A file's last change as seconds since 1970.
@@ -63,7 +75,7 @@ pub fn unix_seconds(filetime: u64) -> u32 {
     if s <= EPOCH_1601 { 0 } else { std.num.min(s - EPOCH_1601, 0xFFFF_FFFF).to_u32() }
 }
 
-/// The numbers needed to find anything in an index's bytes.
+/// The numbers needed to find anything in an index's bytes. `slots` includes the `links`.
 @derive(Copy, Eq)
 pub struct IndexShape { slots: u64, names_at: u64, items: u64, links: u64 }
 
@@ -72,12 +84,12 @@ pub fn index_shape(b: [u8]) -> Option<IndexShape> {
     if b.len() < INDEX_HEAD || std.bytes.load_u32_le(b, 0) != INDEX_MAGIC { return .None }
     let slots = std.bytes.load_u32_le(b, 4).to_u64()
     let names = std.bytes.load_u32_le(b, 8).to_u64()
-    let names_at = INDEX_HEAD + slots * COLUMNS * 4
-    if slots <= ROOT_RECORD || b.len() != names_at + names { return .None }
+    let links = std.bytes.load_u32_le(b, 16).to_u64()
+    let names_at = INDEX_HEAD + (slots * COLUMNS + links) * 4
+    if slots <= ROOT_RECORD + links || b.len() != names_at + names { return .None }
     .Some(IndexShape {
-        slots, names_at
+        slots, names_at, links
         items: std.bytes.load_u32_le(b, 12).to_u64()
-        links: std.bytes.load_u32_le(b, 16).to_u64()
     })
 }
 
@@ -95,6 +107,13 @@ priv fn name_start(b: [u8], s: IndexShape, slot: u64) -> u64 {
 pub fn index_parent(b: [u8], s: IndexShape, slot: u64) -> u64 { (cell(b, s, 0, slot) & ~FOLDER_BIT).to_u64() }
 pub fn index_size(b: [u8], s: IndexShape, slot: u64) -> u64 { cell(b, s, 2, slot).to_u64() * UNIT }
 
+/// The slot of the file itself, for the slot of one of its other names.
+pub fn index_file(b: [u8], s: IndexShape, slot: u64) -> u64 {
+    let records = s.slots - s.links
+    if slot < records { return slot }
+    std.bytes.load_u32_le(b, INDEX_HEAD + (s.slots * COLUMNS + slot - records) * 4).to_u64()
+}
+
 pub fn index_path(b: [u8], s: IndexShape, slot: u64) -> str {
     let parts: Vec<str> = []
     let at = slot
@@ -110,24 +129,21 @@ pub fn index_path(b: [u8], s: IndexShape, slot: u64) -> str {
 }
 
 /// Joins the threads' parts into the finished bytes. Empty when the drive's top folder is missing.
-pub fn build_index(move parts: Vec<IndexPart>, slots: u64, letter: u16) -> Vec<u8> {
+pub fn build_index(move parts: Vec<IndexPart>, records: u64, letter: u16) -> Vec<u8> {
     let rows: Vec<IndexRow> = []
     let count: u64 = 0
-    let links: u64 = 0
-    for p in parts {
-        count += p.rows.len()
-        links += p.links
-    }
+    for p in parts { count += p.rows.len() }
     rows = Vec.with_capacity<IndexRow>(count)
     for p in mut parts {
         let mine = std.mem.take(mut p.rows)
         for r in mine { rows.push(r) }
     }
-    let row_of = Vec.filled<u32>(slots, NO_PARENT)
-    for i in 0..rows.len() { if rows[i].slot.to_u64() < slots { row_of[rows[i].slot.to_u64()] = i.to_u32() } }
+    let row_of = Vec.filled<u32>(records, NO_PARENT)
+    for i in 0..rows.len() { if rows[i].slot.to_u64() < records { row_of[rows[i].slot.to_u64()] = i.to_u32() } }
+    let links: Vec<IndexRow> = []
     for p in parts {
         for s in p.spills {
-            if s.slot.to_u64() >= slots || row_of[s.slot.to_u64()] == NO_PARENT { continue }
+            if s.slot.to_u64() >= records || row_of[s.slot.to_u64()] == NO_PARENT { continue }
             let i = row_of[s.slot.to_u64()].to_u64()
             rows[i].disk += s.disk
             if s.name_len == 0 { continue }
@@ -137,11 +153,19 @@ pub fn build_index(move parts: Vec<IndexPart>, slots: u64, letter: u16) -> Vec<u
                 rows[i].part = s.part
                 rows[i].parent = s.parent
             } else {
-                links += 1
+                links.push(s)
             }
         }
     }
-    if slots <= ROOT_RECORD || row_of[ROOT_RECORD] == NO_PARENT { return [] }
+    for p in parts {
+        for l in p.links {
+            if l.name_len > 0 && l.slot.to_u64() < records && row_of[l.slot.to_u64()] != NO_PARENT { links.push(l) }
+        }
+    }
+    // One file's names together, so they can be found from its record.
+    links.sort_by { a, b => a.slot.cmp(b.slot) }
+    let slots = records + links.len()
+    if records <= ROOT_RECORD || row_of[ROOT_RECORD] == NO_PARENT { return [] }
     // Records without any name are Windows' own bookkeeping.
     let names: u64 = 3
     let items: u64 = 0
@@ -149,16 +173,18 @@ pub fn build_index(move parts: Vec<IndexPart>, slots: u64, letter: u16) -> Vec<u
         if r.name_len > 0 && r.slot.to_u64() != ROOT_RECORD { names += r.name_len.to_u64() + 1 }
         if r.name_len > 0 { items += 1 }
     }
-    let out = Vec.filled<u8>(INDEX_HEAD + slots * COLUMNS * 4 + names, 0)
+    for l in links { names += l.name_len.to_u64() + 1 }
+    items += links.len()
+    let names_at = INDEX_HEAD + (slots * COLUMNS + links.len()) * 4
+    let out = Vec.filled<u8>(names_at + names, 0)
     out.put_u32_le(0, INDEX_MAGIC)
     out.put_u32_le(4, slots.to_u32())
     out.put_u32_le(8, names.to_u32())
     out.put_u32_le(12, items.to_u32())
-    out.put_u32_le(16, links.to_u32())
-    let names_at = INDEX_HEAD + slots * COLUMNS * 4
+    out.put_u32_le(16, links.len().to_u32())
     let at: u64 = 0
-    let total = Vec.filled<u64>(slots, 0)
-    for slot in 0..slots {
+    let total = Vec.filled<u64>(records, 0)
+    for slot in 0..records {
         let cell_at = INDEX_HEAD + slot * 4
         out.put_u32_le(cell_at + slots * 4, at.to_u32())
         let i = row_of[slot]
@@ -192,8 +218,23 @@ pub fn build_index(move parts: Vec<IndexPart>, slots: u64, letter: u16) -> Vec<u
             }
         }
     }
+    for i in 0..links.len() {
+        let l = links[i]
+        let cell_at = INDEX_HEAD + (records + i) * 4
+        let file = rows[row_of[l.slot.to_u64()].to_u64()]
+        out.put_u32_le(cell_at, parent_of(l, rows, row_of))
+        out.put_u32_le(cell_at + slots * 4, at.to_u32())
+        out.put_u32_le(cell_at + slots * 12, file.changed)
+        out.put_u32_le(INDEX_HEAD + (slots * COLUMNS + i) * 4, l.slot)
+        let from = l.name_at.to_u64()
+        let len = l.name_len.to_u64()
+        let name = parts[l.part.to_u64()].names.view_of()[from..from + len]
+        for k in 0..len { out[names_at + at + k] = name[k] }
+        at += len + 1
+    }
     for slot in 0..slots {
-        let units = (total[slot] + UNIT - 1) / UNIT
+        let whose = if slot < records { slot } else { links[slot - records].slot.to_u64() }
+        let units = (total[whose] + UNIT - 1) / UNIT
         out.put_u32_le(INDEX_HEAD + (slots * 2 + slot) * 4, std.num.min(units, 0xFFFF_FFFF).to_u32())
     }
     move out

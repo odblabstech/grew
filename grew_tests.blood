@@ -411,6 +411,19 @@ priv fn feed_index(mut p: IndexPart, at: u64, move rec: Vec<u8>) {
     p.add(rec, at)
 }
 
+/// Adds another name to a file record that already has a name and a data stream.
+priv fn second_name(mut b: Vec<u8>, parent: u64, name: str) {
+    let at: u64 = 56 + 152 + 72
+    put(mut b, at, 0x30, 4)
+    put(mut b, at + 4, 152, 4)
+    put(mut b, at + 20, 24, 2)
+    put(mut b, at + 24, parent | (7 << 48), 8)
+    b[at + 24 + 64] = name.len().to_u8()
+    b[at + 24 + 65] = 1
+    for i in 0..name.len() { b[at + 24 + 66 + i * 2] = name.byte(i) }
+    put(mut b, at + 152, 0xFFFFFFFF, 4)
+}
+
 /// A small drive, read by two threads, with a file spread over two records and one lost file.
 priv fn small_index() -> Vec<u8> {
     let p = IndexPart {}
@@ -425,6 +438,11 @@ priv fn small_index() -> Vec<u8> {
     feed_index(mut q, 53, record(0, false, 50, "", 0))
     feed_index(mut q, 54, record(53, false, 50, "big.iso", 40960))
     feed_index(mut q, 55, record(53, false, 41, "other name.iso", 0))
+    // One file with three names: two in its own record and one in a spill record.
+    let linked = record(0, false, 41, "first.exe", 8192)
+    second_name(mut linked, 50, "second.exe")
+    feed_index(mut q, 56, move linked)
+    feed_index(mut q, 57, record(56, false, 5, "third.exe", 0))
     build_index([move p, move q], 64, 'C')
 }
 
@@ -439,13 +457,29 @@ priv fn found_in(b: [u8], query: str) -> Vec<str> needs { std.tasks.Tasks } {
 test "an index holds every file, with folder sizes added up" {
     let b = small_index()
     let .Some(s) = index_shape(b) else { assert false; return }
-    assert s.items == 7
-    assert s.links == 1
-    assert index_size(b, s, 5) == 57344
-    assert index_size(b, s, 41) == 53248
+    assert s.items == 11
+    assert s.links == 3
+    // The file with three names counts once, in the folder of its first name.
+    assert index_size(b, s, 5) == 65536
+    assert index_size(b, s, 41) == 61440
     assert index_size(b, s, 50) == 45056
     assert index_path(b, s, 53) == "C:\\Videos\\Summer Trip\\big.iso"
     assert index_path(b, s, 52) == "C:\\lost film"
+}
+
+test "every name of a hard-linked file is found" {
+    provide { std.tasks.PoolTasks } {
+        let b = small_index()
+        let .Some(s) = index_shape(b) else { assert false; return }
+        assert found_in(b, ".exe").len() == 3
+        assert found_in(b, "second") == ["C:\\Videos\\Summer Trip\\second.exe"]
+        assert found_in(b, "third") == ["C:\\third.exe"]
+        assert found_in(b, "videos other") == ["C:\\Videos\\other name.iso"]
+        for h in search_index(b, s, search_words(".exe"), 9).best {
+            assert index_file(b, s, h.slot.to_u64()) == 56
+            assert index_size(b, s, h.slot.to_u64()) == 8192
+        }
+    }
 }
 
 test "a damaged index is refused" {
@@ -463,7 +497,7 @@ test "the index is searched like a scan" {
         assert found_in(b, "videos film") == ["C:\\Videos\\film.mkv", "C:\\Videos\\Summer Trip\\FILM two.mp4"]
         assert found_in(b, "trip two") == ["C:\\Videos\\Summer Trip\\FILM two.mp4"]
         assert found_in(b, "videos trip") == ["C:\\Videos\\Summer Trip"]
-        assert found_in(b, "o").len() == 4
+        assert found_in(b, "o").len() == 6
         assert found_in(b, "absent").is_empty()
         assert found_in(b, "film absent").is_empty()
         assert found_in(b, "").is_empty()

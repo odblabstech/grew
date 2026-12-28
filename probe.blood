@@ -31,7 +31,7 @@ pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { std.task
     let out = ""
     if !list_all {
         out.push("load ${ms(loaded - start)} ms, memory ${mb(before)} -> ${mb(std.perf.rss_bytes() ?? 0)} MB, peak ${mb(std.perf.peak_rss_bytes() ?? 0)} MB\n")
-        out.push("${s.items} items in ${s.slots} slots, ${s.links} extra links, names ${mb(b.len() - s.names_at)} MB, total ${mb(index_size(b, s, ROOT_RECORD))} MB\n")
+        out.push("${s.items} items in ${s.slots} slots, ${s.links} of them other names of a file, names ${mb(b.len() - s.names_at)} MB, total ${mb(index_size(b, s, ROOT_RECORD))} MB\n")
     }
     for q in queries {
         let words = search_words(q)

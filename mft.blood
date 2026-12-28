@@ -117,6 +117,26 @@ pub fn facts_of(rec: [u8]) -> Facts {
     f
 }
 
+/// Calls `take` with the folder and the place of each name after the first.
+pub fn other_names(rec: [u8], take: |u32, u64, u64| -> ()) {
+    let at = std.bytes.load_u16_le(rec, 20).to_u64()
+    let first = true
+    while at + 24 <= rec.len() {
+        let kind = std.bytes.load_u32_le(rec, at)
+        let len = std.bytes.load_u32_le(rec, at + 4).to_u64()
+        if kind == ATTR_END || len < 24 || at + len > rec.len() { break }
+        let body = at + std.bytes.load_u16_le(rec, at + 20).to_u64()
+        if kind == ATTR_NAME && body + 66 <= rec.len() && rec[body + 65] != 2 {
+            let bytes = rec[body + 64].to_u64() * 2
+            if bytes > 0 && body + 66 + bytes <= rec.len() {
+                if !first { take((std.bytes.load_u64_le(rec, body) & RECORD_MASK).to_u32(), body + 66, bytes) }
+                first = false
+            }
+        }
+        at += len
+    }
+}
+
 /// Reads one repaired record.
 pub fn Table.add(mut t: Table, rec: [u8], record: u64) {
     if !in_use(rec) || record == BAD_CLUSTERS { return }
