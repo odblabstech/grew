@@ -9,7 +9,7 @@ Early work: expect rough edges. Blood's Windows support is experimental too.
 
 ## What it does
 
-- Browses folders with their sizes. Double-click opens a file.
+- Browses folders with their sizes, newest first until you click another column. Double-click opens a file.
 - Shows what is in the picked file next to the list: pictures, text and code, the first page of a PDF, and
   a frame of a video.
 - Copies, moves, renames and deletes to the Recycle Bin, also by dragging, with undo. It leaves Windows'
@@ -21,12 +21,13 @@ Early work: expect rough edges. Blood's Windows support is experimental too.
 - Scans a whole NTFS drive by reading its file table, or any folder by walking it.
 - Lists the largest files.
 - Shows what grew: a chart by day, week or month, and which apps and folders added or freed space.
-  Click a bar to see only that day, week or month.
+  Click a bar to see only that day, week or month. A folder your account can't open, such as the one
+  with Windows' restore points, has a lock and only its total.
 
 On one test PC with 2.1 million files, the file table took about 2.4 seconds to scan and the
 folder walk about 9 to 11 seconds.
-The window took 60 to 70 MB of memory there, and 75 to 90 MB after searching all those files. The full
-index took 93 MB on disk.
+The window of the published `grew.exe` took about 70 MB of memory there, and about 100 MB after searching
+all those files. The full index took 93 MB on disk.
 
 ## What you need
 
@@ -43,6 +44,12 @@ mkdir target
 blood build grew.main -o target\grew.exe
 blood test
 ```
+
+Built like this, Grew takes about 45 MB more memory than the published `grew.exe`. With ClearType on,
+Blood's `ui` library keeps the letters it has drawn on three sheets of 2048 x 2048 pixels, far more than
+Grew needs. The published one is built with `UI_ATLAS_DIM` in the library's `pkg/ui/win/ui_win.h` set to
+1024 instead, and is otherwise the same. Blood's [issue 440](https://github.com/anomalyco/blood/issues/440)
+is about this.
 
 ## Use
 

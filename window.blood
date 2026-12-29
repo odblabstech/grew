@@ -89,7 +89,8 @@ pub struct State {
     /// Windows doesn't let the user open this folder.
     closed: bool = false
     tab: Tab = .Browse
-    sort: Sort = .Name
+    /// Newest first, unless a column is clicked.
+    sort: Sort = .Changed
     reversed: bool = false
     show_hidden: bool = false
     /// The lines of the list: a folder's contents, results or large files.
@@ -152,6 +153,8 @@ pub struct State {
     bar: Option<u64> = .None
     net: i64 = 0
     lines: Vec<Line> = []
+    /// Changes smaller than this have no line.
+    least: i64 = 0
     /// Small changes are listed too.
     small_too: bool = false
     /// Windows has the daily scan planned.
@@ -476,13 +479,21 @@ priv fn State.find_growth(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock }
             let later: Option<Snapshot> = if until == 0 { .None } else { read_snapshot(day_file(s.dir, until)) }
             let g = if later is .Some(new) { compare(old, new) } else { compare(old, shot) }
             s.net = g.net
+            s.least = g.least
             let known: Map<str, bool> = Map.new()
             let seen: Vec<Change> = []
             for c in move g.changes {
-                // What is gone counts as the folder it was in.
-                if can_reach(nearest(c.path), mut known) { seen.push(move c) }
+                // What is gone counts as the folder it was in. What is in a closed folder counts as that
+                // folder: leaving it out would make the lines add up to less than the drive grew.
+                let shut = closed_above(nearest(c.path), mut known)
+                if shut.is_empty() { seen.push(move c) } else { seen.push(Change { kind: .Resized, delta: c.delta, path: move shut }) }
             }
             s.lines = lines_of(seen)
+            for i in 0..s.lines.len() {
+                if closed_above(nearest(s.lines[i].path), mut known).is_empty() { continue }
+                s.lines[i].closed = true
+                s.lines[i].detail = closed_detail(s.lines[i].path)
+            }
         }
     }
     s.shot = .Some(move shot)
@@ -1608,9 +1619,6 @@ pub fn run_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer, 
 priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     // Drawing in software skips loading the graphics driver: less memory, and it opens sooner.
     let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_PREFER_WARP"), std.sys.utf8_to_utf16_nul("1"))
-    // Smoothing letters in grey, like newer Windows apps do. Colour would take three more copies of all
-    // letters at 16 MB each.
-    let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_CLEARTYPE"), std.sys.utf8_to_utf16_nul("0"))
     let places = find_places()
     let asked = folder.replace("/", "\\")
     while asked.ends_with("\\") { asked = asked[0..asked.len() - 1].clone() }

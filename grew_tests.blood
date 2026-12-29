@@ -374,6 +374,27 @@ test "several changes of one app make one line, growth apart from what was freed
     ]
 }
 
+test "what isn't told is smaller than the least, also on a busy drive" {
+    let before: Vec<str> = ["Keep/k=1"]
+    let after: Vec<str> = ["Keep/k=16"]
+    let quiet = compare(scan_of(before), scan_of(after))
+    assert quiet.changes.is_empty() && quiet.least == 20 * 1_048_576
+    for i in 0..300 { after.push("Dir$i/f=${30 + i}") }
+    let busy = compare(scan_of(before), scan_of(after))
+    assert busy.least > quiet.least
+    for c in busy.changes { assert c.delta >= busy.least }
+}
+
+test "a closed folder says what it is" {
+    assert closed_detail("C:\\System Volume Information") == "Windows' restore points · your account can't open it"
+    assert closed_detail("C:\\Users\\other") == "C:\\Users\\other · your account can't open it"
+}
+
+test "a folder opens with the newest things first" {
+    let s = State {}
+    assert s.sort == .Changed && !s.reversed
+}
+
 test "small changes are kept apart from those that matter" {
     let lines = lines_of([change("C:\\a", 5000), change("C:\\b", -900), change("C:\\c", 60), change("C:\\d", 50), change("C:\\e", 40)])
     assert shown_lines(lines) == 3

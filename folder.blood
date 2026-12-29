@@ -108,6 +108,13 @@ pub fn can_reach(path: str, mut known: Map<str, bool>) -> bool needs { Win } {
     answer
 }
 
+/// The topmost folder on the way to `path` that the user can't open, or empty when all can be.
+pub fn closed_above(path: str, mut known: Map<str, bool>) -> str needs { Win } {
+    if can_reach(path, mut known) { return "" }
+    let above = closed_above(folder_of(path), mut known)
+    if above.is_empty() { path.clone() } else { move above }
+}
+
 /// Orders names as people do: no difference between capitals or accents, and 9 before 10.
 pub fn by_name(a: [u8], b: [u8]) -> std.Ordering {
     let i: u64 = 0

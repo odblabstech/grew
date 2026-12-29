@@ -22,6 +22,8 @@ pub struct Growth {
     net: i64
     /// The largest first, whether it was added or freed.
     changes: Vec<Change>
+    /// Smaller changes are only in `net`.
+    least: i64
 }
 
 /// What one app or folder added or freed.
@@ -31,6 +33,8 @@ pub struct Line {
     /// The folder to open.
     path: str
     delta: i64
+    /// The user can't open it.
+    closed: bool = false
 }
 
 /// The child of `folder` called `name`, looking first where it was last time.
@@ -146,7 +150,7 @@ pub fn compare(old: Snapshot, new: Snapshot) -> Growth {
         changes = find_changes(old, new, old_of, still, least)
     }
     changes.sort_by { a, b => std.i64.abs(b.delta).cmp(std.i64.abs(a.delta)) }
-    Growth { net: new.rows[0].total.to_i64() - old.rows[0].total.to_i64(), changes: move changes }
+    Growth { net: new.rows[0].total.to_i64() - old.rows[0].total.to_i64(), changes: move changes, least }
 }
 
 /// How many parts of a path name the app it belongs to, or all of them when it is just a folder.
@@ -217,6 +221,19 @@ pub fn lines_of(changes: Vec<Change>) -> Vec<Line> {
     }
     out.sort_by { a, b => std.i64.abs(b.delta).cmp(std.i64.abs(a.delta)) }
     move out
+}
+
+/// Says what a folder is that the user can't open to look for themselves.
+pub fn closed_detail(path: str) -> str {
+    let low = path.lower()
+    let what = if low.ends_with("\\system volume information") {
+        "Windows' restore points"
+    } else if low.ends_with("\\windowsapps") {
+        "apps from the Microsoft Store"
+    } else {
+        path.clone()
+    }
+    "$what · your account can't open it"
 }
 
 /// How many lines matter next to the largest one. The others are small.

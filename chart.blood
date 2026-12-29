@@ -173,7 +173,8 @@ priv fn draw_lines(s: State, l: Look, mut v: ui.View<Msg>) {
         // What is left is spread too thin to name.
         if (small == 0 || s.small_too) && (s.lines.is_empty() || std.i64.abs(rest) >= MB) {
             v.row("rest", ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0, style: l.still }) { mut v =>
-                v.text_box("n", if s.lines.is_empty() { "Only changes under 20 MB" } else { "Changes under 20 MB" }, .Fill, .Hug, l.muted)
+                let under = "under ${size(s.least.to_u64())}"
+                v.text_box("n", if s.lines.is_empty() { "Only changes $under" } else { "Changes $under" }, .Fill, .Hug, l.muted)
                 v.text_box("size", change_text(rest), .Fixed(LINE_AMOUNT), .Hug, l.number)
                 v.spacer("arrow", .Fixed(10.0), .Fixed(10.0))
             }
@@ -182,14 +183,14 @@ priv fn draw_lines(s: State, l: Look, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_change(i: u64, c: Line, largest: i64, l: Look, mut v: ui.View<Msg>) {
-    v.row_ix(i, ui.Box { h: .Fixed(46.0), align: .Center, gap: 12.0, style: l.open }) { mut v =>
-        v.on_click(.Visit(c.path.clone()))
+    v.row_ix(i, ui.Box { h: .Fixed(46.0), align: .Center, gap: 12.0, style: if c.closed { l.still } else { l.open } }) { mut v =>
+        if !c.closed { v.on_click(.Visit(c.path.clone())) }
         v.col("name", ui.Box { gap: 1.0 }) { mut v =>
             v.text("n", shorten(c.title, 44), l.name)
             v.text("p", shorten(c.detail, 78), l.small)
         }
         bar(mut v, l, LINE_BAR, std.i64.abs(c.delta).to_f32() / largest.to_f32(), if c.delta > 0 { l.t.accent } else { l.freed })
         v.text_box("size", change_text(c.delta), .Fixed(LINE_AMOUNT), .Hug, l.number)
-        mark(mut v, "arrow", "chevron.right", 10.0, l.t.muted)
+        mark(mut v, "arrow", if c.closed { "lock" } else { "chevron.right" }, 10.0, l.t.muted)
     }
 }
