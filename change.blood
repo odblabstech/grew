@@ -1,6 +1,7 @@
 /// The only part of Grew that changes the user's files: new folder, rename, copy, move, and delete to
-/// the Recycle Bin. It is still being tested, so it works only inside one folder made for that, and
-/// everything here goes through `inside` or `fenced` first. `change.c` checks each file once more.
+/// the Recycle Bin. `only_in` says where: the real path of a folder made for testing, or `EVERYWHERE`,
+/// which leaves out what belongs to Windows and to programs. Everything here goes through `inside` or
+/// `fenced` first, and what is taken from somewhere through `stays`. `change.c` checks each file once more.
 namespace grew
 
 /// Every function that can change the user's files has to say `needs { Writer }`.
@@ -24,6 +25,8 @@ pub shareable extern service Writer {
     fn drag_start(@ptr list: [u16], units: u32, may_move: i32) -> i32 = "grew_drag_start"
 }
 
+/// The fence for normal use. The path of one more folder to leave alone may follow it; the tests use that.
+pub const EVERYWHERE: str = "*"
 /// Only a folder holding a file with this name can be opened for testing.
 pub const TEST_MARK: str = "grew-test-folder.txt"
 priv const LONGEST_NAME: u64 = 255
@@ -31,11 +34,13 @@ priv const LONGEST_NAME: u64 = 255
 /// once everything on it was moved.
 priv const KEEP_BOTH: i32 = 1
 priv const EMPTY_CLIPBOARD: i32 = 2
+/// What Windows says when a plain move would go to another drive.
+priv const OTHER_DRIVE: u32 = 17
 /// Windows' Recycle Bin can't take longer paths from other apps.
 priv const LONGEST_PATH: u64 = 259
 
 @derive(Copy, Eq)
-pub enum Work { Nothing, Delete, Copy, Move, Uncopy }
+pub enum Work { Nothing, Delete, Copy, Move, Uncopy, PutBack }
 
 @derive(Copy, Eq)
 pub enum Did { MakeFolder, Rename, Copy, Move, Delete }
@@ -80,7 +85,7 @@ pub fn test_folder(folder: str) -> str needs { Win } {
     move real
 }
 
-/// The real path of something directly in `folder`, or `.None` when that isn't in the test folder.
+/// The real path of something directly in `folder`, or `.None` when nothing may change there.
 /// Only the folder's links are followed: a link that is itself deleted or renamed stays a link.
 pub fn inside(folder: str, name: str, only_in: str) -> Option<str> needs { Win } {
     if !name_problem(name).is_empty() { return .None }
@@ -88,10 +93,17 @@ pub fn inside(folder: str, name: str, only_in: str) -> Option<str> needs { Win }
     if real.is_empty() { .None } else { .Some(join_path(real, name)) }
 }
 
-/// The real path of a folder, or empty when it isn't the test folder or in it.
+/// Whether only one folder may change, for testing.
+pub fn is_test(only_in: str) -> bool { !only_in.is_empty() && !only_in.starts_with(EVERYWHERE) }
+
+/// The real path of a folder, or empty when nothing in it may change.
 pub fn fenced(folder: str, only_in: str) -> str needs { Win } {
     if only_in.is_empty() { return "" }
     let real = real_path(folder)
+    if !is_test(only_in) {
+        let ok = !real.is_empty() && Win.guarded(std.sys.utf8_to_utf16_nul(real), std.sys.utf8_to_utf16_nul(only_in)) == 0
+        return if ok { move real } else { "" }
+    }
     // Both come from Windows in the same spelling, so capitals must match too.
     if real != only_in && !real.starts_with("$only_in\\") { return "" }
     move real
@@ -136,13 +148,24 @@ pub fn free_name(folder: str) -> str needs { Win } {
 }
 
 priv const MARK_STAYS: str = "$TEST_MARK marks this as the test folder, so it stays as it is."
-priv const REFUSED: str = "This isn't in the test folder, so nothing was changed."
+
+/// Why nothing changes in a folder that `fenced` refused.
+pub fn refused(only_in: str) -> str {
+    if is_test(only_in) { "This isn't in the test folder, so nothing was changed." } else { "Grew changes nothing here: it belongs to Windows or to programs, or it is on a network." }
+}
+
+/// Why this can't be moved, renamed or deleted although its folder may change, or empty.
+pub fn stays(real: str, only_in: str) -> str needs { Win } {
+    if is_test(only_in) { return if is_mark(real, only_in) { MARK_STAYS } else { "" } }
+    if Win.kept(wide_path(real), std.sys.utf8_to_utf16_nul(only_in)) == 0 { return "" }
+    "${shorten(name_of(real), 40)} is or holds one of Windows' own folders, so Grew leaves it alone."
+}
 
 /// Makes a folder. Returns why it couldn't, or empty.
 pub fn make_folder(folder: str, name: str, only_in: str) -> str needs { Win, Writer } {
     let problem = name_problem(name)
     if !problem.is_empty() { return move problem }
-    let .Some(path) = inside(folder, name, only_in) else { return REFUSED }
+    let .Some(path) = inside(folder, name, only_in) else { return refused(only_in) }
     if is_there(path) { return "There is already something called $name here." }
     let done = Writer.make_folder(wide_path(path), .None) != 0
     if done { "" } else { "Windows couldn't make this folder." }
@@ -154,9 +177,10 @@ pub fn rename(path: str, name: str, only_in: str) -> str needs { Win, Writer } {
     let old = path[folder.len() + 1..].clone()
     let problem = name_problem(name)
     if !problem.is_empty() { return move problem }
-    let .Some(from) = inside(folder, old, only_in) else { return REFUSED }
-    let .Some(to) = inside(folder, name, only_in) else { return REFUSED }
-    if is_mark(from, only_in) { return MARK_STAYS }
+    let .Some(from) = inside(folder, old, only_in) else { return refused(only_in) }
+    let .Some(to) = inside(folder, name, only_in) else { return refused(only_in) }
+    let problem = stays(from, only_in)
+    if !problem.is_empty() { return move problem }
     if !is_there(from) { return "$old isn't there any more." }
     let done = Writer.move_file(wide_path(from), wide_path(to), 0) != 0
     if done { return "" }
@@ -179,9 +203,10 @@ priv fn all_inside(paths: Vec<str>, only_in: str) -> (Vec<str>, str) needs { Win
             folder = folder_of(path)
             in_real = fenced(folder, only_in)
         }
-        if in_real.is_empty() || !name_problem(name).is_empty() { return ([], REFUSED) }
+        if in_real.is_empty() || !name_problem(name).is_empty() { return ([], refused(only_in)) }
         let real = join_path(in_real, name)
-        if is_mark(real, only_in) { return ([], MARK_STAYS) }
+        let problem = stays(real, only_in)
+        if !problem.is_empty() { return ([], move problem) }
         if !is_there(real) { return ([], "$name isn't there any more.") }
         if units(real) > LONGEST_PATH { return ([], "The path of $name is too long for this.") }
         out.push(move real)
@@ -218,10 +243,10 @@ pub fn start_delete(paths: Vec<str>, only_in: str) -> str needs { Win, Writer } 
 }
 
 /// Starts pasting into `folder`. Returns why it couldn't, or empty. What is copied may come from
-/// anywhere, because that only reads it; what is moved must be in the test folder too.
+/// anywhere, because that only reads it; what is moved must be allowed to change too.
 pub fn start_paste(clip: Clip, folder: str, only_in: str) -> str needs { Win, Writer } {
     let to = fenced(folder, only_in)
-    if to.is_empty() { return REFUSED }
+    if to.is_empty() { return refused(only_in) }
     let from: Vec<str> = []
     // Windows gives a copy next to its original another name.
     let beside = false
@@ -341,12 +366,14 @@ priv fn make_missing(folder: str, only_in: str) -> bool needs { Win, Writer } {
 
 /// How undoing went: where things are now, how many had to take another name, and what there is to say
 /// when not everything is back.
-pub struct Undone { placed: Vec<str> = [], renamed: u64 = 0, problem: str = "" }
+/// `far` is still to be moved from another drive, with `start_far`.
+pub struct Undone { placed: Vec<str> = [], renamed: u64 = 0, problem: str = "", far: Vec<Trip> = [] }
 
 /// Puts moved or deleted things back where they were. It never replaces anything: when something else has
 /// the name by now, what comes back gets a number.
 pub fn put_back(trips: Vec<Trip>, only_in: str) -> Undone needs { Win, Writer } {
     let placed: Vec<str> = []
+    let far: Vec<Trip> = []
     let (missing, renamed): (u64, u64) = (0, 0)
     // Looking up where a folder really is takes longer than moving a file.
     let real: Map<str, str> = Map.new()
@@ -357,9 +384,9 @@ pub fn put_back(trips: Vec<Trip>, only_in: str) -> Undone needs { Win, Writer } 
             missing += 1
             continue
         }
-        // It has to come from the Recycle Bin or the test folder.
+        // It has to come from the Recycle Bin or from where things may change.
         let from = if in_bin(t.to) { t.to.clone() } else { inside(folder_of(t.to), name_of(t.to), only_in) ?? "" }
-        if from.is_empty() || is_mark(from, only_in) || !name_problem(name_of(t.from)).is_empty() { continue }
+        if from.is_empty() || (!in_bin(from) && !stays(from, only_in).is_empty()) || !name_problem(name_of(t.from)).is_empty() { continue }
         let home = folder_of(t.from)
         if real.lookup(home).is_none() { real.insert(home.clone(), if make_missing(home, only_in) { fenced(home, only_in) } else { "" }) }
         let folder = (real.lookup(home) ?? "").clone()
@@ -369,19 +396,33 @@ pub fn put_back(trips: Vec<Trip>, only_in: str) -> Undone needs { Win, Writer } 
             name = numbered(folder, name, is_folder(from))
             renamed += 1
         }
-        if Writer.move_file(wide_path(from), wide_path(join_path(folder, name)), 0) == 0 { continue }
+        if Writer.move_file(wide_path(from), wide_path(join_path(folder, name)), 0) == 0 {
+            if Win.last_error() == OTHER_DRIVE { far.push(Trip { from: move from, to: join_path(folder, name) }) }
+            continue
+        }
         placed.push(join_path(home, name))
         forget_in_bin(from)
     }
     let all = trips.len()
-    let problem = if placed.len() == all {
+    let problem = if placed.len() + far.len() == all {
         ""
     } else if missing == all {
         if all == 1 { "${name_of(trips[0].from)} isn't where it went any more, so it can't be put back." } else { "Those things aren't where they went any more, so they can't be put back." }
     } else {
         "Only ${placed.len()} of $all could be put back."
     }
-    Undone { placed: move placed, renamed, problem: move problem }
+    Undone { placed: move placed, renamed, problem: move problem, far: move far }
+}
+
+/// Starts moving things back to another drive, which takes as long as copying them. Each goes from `from`
+/// to `to`, which `put_back` worked out. False when it couldn't start.
+pub fn start_far(trips: Vec<Trip>, only_in: str) -> bool needs { Writer } {
+    let list: Vec<str> = []
+    for t in trips {
+        list.push(t.from.clone())
+        list.push(t.to.clone())
+    }
+    !list.is_empty() && begin(4, list, "", only_in, KEEP_BOTH)
 }
 
 /// The name with the first number that is free: `photo (2).jpg`.
@@ -403,7 +444,7 @@ priv fn is_folder(path: str) -> bool needs { Win } {
 /// Takes away a folder that was just made, as long as nothing is in it.
 pub fn unmake_folder(path: str, only_in: str) -> str needs { Win, Writer } {
     let name = name_of(path)
-    let .Some(real) = inside(folder_of(path), name, only_in) else { return REFUSED }
+    let .Some(real) = inside(folder_of(path), name, only_in) else { return refused(only_in) }
     if !is_there(real) { return "$name isn't there any more." }
     if Writer.remove_folder(wide_path(real)) != 0 { "" } else { "$name isn't empty any more, so it stays." }
 }

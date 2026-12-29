@@ -1,0 +1,144 @@
+/// What Grew leaves alone when it may change files everywhere. About Windows' own folders these tests only
+/// ask; nothing here may ever try to change one. What changes is in folders made for the test.
+namespace grew
+
+test "what belongs to Windows and to programs can't change" {
+    provide { std.sys.Host, Win } {
+        for folder in [
+            "C:\\Windows", "c:\\windows\\", "C:\\WINDOWS\\System32", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData"
+            "C:\\Program Files\\Common Files", "C:\\Users\\..\\Windows", "C:\\$$Recycle.Bin", "\\\\localhost\\C$$\\Users", "C:\\not there", ""
+        ] {
+            assert fenced(folder, EVERYWHERE).is_empty()
+            assert inside(folder, "new.txt", EVERYWHERE).is_none()
+        }
+        for path in ["C:", "C:\\Windows", "C:\\windows", "C:\\Users", "C:\\Program Files", "C:\\ProgramData", "C:\\$$Recycle.Bin", "C:\\Recovery", "C:\\System Volume Information"] {
+            assert !stays(path, EVERYWHERE).is_empty()
+        }
+        // The same folder by its short name, where Windows gives it one.
+        if is_there("C:\\PROGRA~1") { assert !stays("C:\\PROGRA~1", EVERYWHERE).is_empty() && fenced("C:\\PROGRA~1", EVERYWHERE).is_empty() }
+        for path in ["C:\\pagefile.sys", "C:\\hiberfil.sys", "C:\\swapfile.sys"] { if is_there(path) { assert !stays(path, EVERYWHERE).is_empty() } }
+    }
+}
+
+test "the user's main folders stay, and what is in them can change" {
+    provide { std.sys.Host, Win } {
+        let places = find_places()
+        assert places.len() > 3
+        for p in places {
+            assert !stays(p.path, EVERYWHERE).is_empty()
+            assert !stays(p.path.upper(), EVERYWHERE).is_empty()
+            assert !fenced(p.path, EVERYWHERE).is_empty()
+        }
+        let home = places[0].path.clone()
+        for name in ["AppData", "AppData\\Local", "AppData\\Roaming", "AppData\\Local\\Temp"] {
+            assert !stays("$home\\$name", EVERYWHERE).is_empty() && !fenced("$home\\$name", EVERYWHERE).is_empty()
+        }
+        assert stays("$home\\Downloads\\some file.txt", EVERYWHERE).is_empty()
+        assert stays("$home\\Downloads 2", EVERYWHERE).is_empty()
+        assert stays("C:\\Windows.old thing", EVERYWHERE).is_empty()
+        // Without a fence nothing can change at all.
+        assert fenced(home, "").is_empty() && inside(home, "a.txt", "").is_none()
+        // A test folder is still the only place, even when it would be fine elsewhere.
+        assert fenced(home, "$home\\Downloads").is_empty()
+    }
+}
+
+/// `play` may change; `real` stands for a folder of Windows. `play\link` leads to it.
+priv fn build_guard(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for f in ["play\\inner", "holder\\real\\deep"] { std.sys.Fs.make_dir_all("$dir\\$f")? }
+    for f in ["play\\a.txt", "play\\b.txt", "holder\\beside.txt", "holder\\real\\keep.txt", "holder\\real\\deep\\keep.txt"] { std.sys.write_text("$dir\\$f", f)? }
+    let _ = std.sys.Process.run(std.sys.Command.win_shell("C:\\Windows\\System32\\cmd.exe", "mklink /J \"$dir\\play\\link\" \"$dir\\holder\\real\""))?
+}
+
+priv fn guard_end() -> Outcome needs { Writer, std.sys.Clock } {
+    for _ in 0..500 {
+        if work_end() is .Some(end) { return end }
+        std.time.sleep(std.time.millis(20))
+    }
+    Outcome { erased: 0, no_bin: 0, refused: 0, stopped: true, failed: true, skipped: 0, replaced: 0 }
+}
+
+test "a folder that is left alone can't be changed in any way" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = real_path(t.path().replace("/", "\\"))
+        build_guard(dir)?
+        let (play, real) = ("$dir\\play", "$dir\\holder\\real")
+        let all = "$EVERYWHERE$real"
+        let shut: Vec<str> = [real.clone(), real.upper(), "$real\\deep", "$play\\link", "$play\\link\\deep", "$play\\..\\holder\\real"]
+        for folder in shut {
+            assert fenced(folder, all).is_empty()
+            assert !start_delete(["$folder\\keep.txt"], all).is_empty()
+            assert !start_delete(["$play\\a.txt", "$folder\\keep.txt"], all).is_empty()
+            assert !put_on_clipboard(["$folder\\keep.txt"], true, all).is_empty()
+            assert !start_paste(Clip { paths: ["$folder\\keep.txt"], cut: true }, "$play\\inner", all).is_empty()
+            for cut in [false, true] { assert !start_paste(Clip { paths: ["$play\\a.txt"], cut, dropped: true }, folder, all).is_empty() }
+            assert !rename("$folder\\keep.txt", "gone.txt", all).is_empty()
+            assert !make_folder(folder, "new", all).is_empty()
+            assert !unmake_folder("$folder\\deep", all).is_empty()
+            assert put_back([Trip { from: "$play\\x.txt", to: "$folder\\keep.txt" }], all).placed.is_empty()
+            assert put_back([Trip { from: "$folder\\x.txt", to: "$play\\a.txt" }], all).placed.is_empty()
+        }
+        // Neither it nor the folder it is in can be taken away or renamed, whatever the capitals.
+        for path in [real.clone(), "$dir\\holder", "$dir\\HOLDER"] {
+            assert !start_delete([path.clone()], all).is_empty()
+            assert !start_paste(Clip { paths: [path.clone()], cut: true }, play, all).is_empty()
+            assert !rename(path, "other", all).is_empty()
+        }
+        // The folder `link` would be merged into the link of that name, which leads there.
+        std.sys.Fs.make_dir_all("$play\\inner\\link")?
+        std.sys.write_text("$play\\inner\\link\\new.txt", "new")?
+        for cut in [false, true] {
+            assert start_paste(Clip { paths: ["$play\\inner\\link"], cut }, play, all).is_empty()
+            assert guard_end().refused > 0
+            assert is_there("$play\\inner\\link\\new.txt") && !is_there("$real\\new.txt")
+        }
+        for f in ["holder\\real\\keep.txt", "holder\\real\\deep\\keep.txt", "play\\a.txt"] { assert std.sys.Fs.read_text("$dir\\$f")? == f }
+        assert (read_folder(real, true) ?? []).len() == 2
+
+        // Beside it everything works, and copying out of it only reads.
+        assert rename("$dir\\holder\\beside.txt", "next.txt", all).is_empty() && is_there("$dir\\holder\\next.txt")
+        assert start_paste(Clip { paths: ["$real\\deep"] }, "$play\\inner", all).is_empty() && !guard_end().failed
+        assert is_there("$play\\inner\\deep\\keep.txt") && is_there("$real\\deep\\keep.txt")
+        assert start_paste(Clip { paths: ["$play\\a.txt"], cut: true, dropped: true }, "$dir\\holder", all).is_empty() && !guard_end().failed
+        assert is_there("$dir\\holder\\a.txt") && put_back(work_story(), all).problem.is_empty() && is_there("$play\\a.txt")
+        // The link itself isn't what it leads to.
+        assert rename("$play\\link", "link 2", all).is_empty() && is_there("$real\\keep.txt")
+
+        let none: Vec<Place> = []
+        assert drop_work(weigh(["$play\\a.txt"], none, all), "$play\\inner", 0, true, all).0 == .Move
+        assert drop_work(weigh(["$play\\a.txt"], none, all), real, CTRL_HELD, true, all).0 == .Nothing
+        assert drop_work(weigh(["$real\\keep.txt"], none, all), "$play\\inner", 0, true, all).0 == .Copy
+        assert drop_work(weigh(["$real\\keep.txt"], none, all), "$play\\inner", SHIFT_HELD, true, all).0 == .Nothing
+        // On another drive a drop copies unless Shift asks for a move.
+        let far = Load { paths: ["D:\\a.txt"], folders: ["D:"] }
+        assert drop_work(far, play, 0, true, all).0 == .Copy && drop_work(far, play, SHIFT_HELD, true, all).0 == .Move
+    }
+}
+
+/// This is how things go back to another drive. The same moves within one drive show that each gets its own place and name.
+test "things can be moved back each to its own place" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = real_path(t.path().replace("/", "\\"))
+        build_guard(dir)?
+        let (play, real) = ("$dir\\play", "$dir\\holder\\real")
+        let all = "$EVERYWHERE$real"
+        std.sys.Fs.make_dir_all("$play\\box\\sub")?
+        std.sys.write_text("$play\\box\\sub\\deep.txt", "deep")?
+        assert start_far([Trip { from: "$play\\a.txt", to: "$play\\inner\\one.txt" }, Trip { from: "$play\\box", to: "$dir\\holder\\two" }], all)
+        let end = guard_end()
+        assert !end.failed && end.refused == 0
+        assert std.sys.Fs.read_text("$play\\inner\\one.txt")? == "play\\a.txt" && !is_there("$play\\a.txt")
+        assert std.sys.Fs.read_text("$dir\\holder\\two\\sub\\deep.txt")? == "deep" && !is_there("$play\\box")
+        // It never replaces: what is there keeps its name and contents.
+        assert start_far([Trip { from: "$play\\inner\\one.txt", to: "$play\\b.txt" }], all) && !guard_end().failed
+        assert std.sys.Fs.read_text("$play\\b.txt")? == "play\\b.txt" && !is_there("$play\\inner\\one.txt")
+        // And the same places stay shut.
+        assert start_far([Trip { from: "$play\\b.txt", to: "$real\\b.txt" }], all) && guard_end().refused > 0
+        assert start_far([Trip { from: "$real\\keep.txt", to: "$play\\keep.txt" }], all) && guard_end().refused > 0
+        assert is_there("$play\\b.txt") && is_there("$real\\keep.txt") && !is_there("$real\\b.txt") && !is_there("$play\\keep.txt")
+    }
+}

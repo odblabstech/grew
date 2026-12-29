@@ -1044,7 +1044,15 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
             let r = put_back(step.trips, s.only_in)
             s.problem = r.problem.clone()
             for p in r.placed { back.push(p.clone()) }
-            if s.problem.is_empty() {
+            if !r.far.is_empty() {
+                if start_far(r.far, s.only_in) {
+                    s.work = .PutBack
+                    s.working_on = []
+                    for t in r.far { s.working_on.push(t.to.clone()) }
+                } else {
+                    s.problem = "Windows couldn't start moving things back to the other drive."
+                }
+            } else if s.problem.is_empty() {
                 let folder = folder_of(back[0])
                 let where = if folder == s.place { "" } else { " in ${shorten(name_of(folder), 30)}" }
                 let one = back.len() == 1
@@ -1092,6 +1100,11 @@ priv fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.
     if did is .Some(d) { s.remember(d, work_story()) }
     s.tell(work, end, paths)
     s.known = Map.new()
+    if work == .PutBack {
+        s.refresh_kept()
+        s.pick_paths(paths)
+        return
+    }
     if work == .Delete || work == .Uncopy || s.place != s.pasting_in || s.tab != .Browse || s.searching {
         s.refresh_kept()
         return
@@ -1117,7 +1130,9 @@ priv fn State.tell(mut s: State, work: Work, end: Outcome, paths: Vec<str>) need
     let all = what(paths)
     let is = if paths.len() == 1 { "is" } else { "are" }
     if end.refused > 0 {
-        s.problem = "Stopped: something would have changed outside the test folder."
+        s.problem = if is_test(s.only_in) { "Stopped: something would have changed outside the test folder." } else { "Stopped: something would have changed in a folder that Grew leaves alone." }
+    } else if work == .PutBack {
+        if left == paths.len() { s.done = "Undone: $all $is back." } else { s.problem = "Only $left of ${paths.len()} could be moved back to the other drive." }
     } else if work == .Uncopy {
         if left == 0 {
             s.done = "Undone: ${if paths.len() == 1 { "the copy is" } else { "the copies are" }} in the Recycle Bin."
@@ -1545,7 +1560,7 @@ priv fn account() -> str needs { std.sys.Env } {
 }
 
 /// Opens the window, in the user's own folder unless another is given, and stays until it is closed.
-/// `only_in` is the real path of a test folder, the only place where files can be changed.
+/// `only_in` says where files can be changed; see `change.blood`.
 pub fn run_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let code = show_window(folder, only_in)
     // Leaving now would break off a copy halfway. Windows shows how far it is in a window of its own.

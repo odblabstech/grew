@@ -10,6 +10,8 @@ Early work: expect rough edges. Blood's Windows support is experimental too.
 ## What it does
 
 - Browses folders with their sizes. Double-click opens a file.
+- Copies, moves, renames and deletes to the Recycle Bin, also by dragging, with undo. It leaves Windows'
+  and programs' folders alone.
 - Keeps up by itself: new, renamed, moved and deleted files show up within about a second, in folders,
   sizes and search, also those that changed while Grew was closed.
 - Searches every file and folder on C: by name. It leaves out what your account can't open, and
@@ -57,15 +59,9 @@ Run `grew` with no arguments to open the window, or `grew --open FOLDER` to open
 The menu can also open a file with another program, copy its path, and show it in Windows Explorer or in
 Windows' Properties window.
 
-Opened like this, Grew never changes your files: it can't copy, move, rename or delete. What you do in those
-windows of Windows is up to you.
+### Changing files
 
-### Trying out changes
-
-New folder, rename, copy, move, drag and drop, and delete to the Recycle Bin are being tested, and work only inside one
-folder you set aside for it. Put an empty file called `grew-test-folder.txt` in that folder, then run
-`grew --test-changes FOLDER`. Changes outside it are refused, also through links that lead out of it. Files
-from elsewhere can be copied in, which only reads them.
+This part is new, so keep a backup of what matters to you.
 
 | Keys | |
 |---|---|
@@ -77,10 +73,9 @@ from elsewhere can be copied in, which only reads them.
 | Ctrl+Z | undo the last of these, one step at a time |
 | Escape | stop dragging |
 
-Files can be dragged onto a folder in the list, a part of the path at the top, or the open folder. Within the
-test folder that moves them, or copies them while you hold Ctrl; what comes from elsewhere is copied. Dragging
-to and from Windows Explorer works too. What you drag out of Grew is copied, unless you hold Shift: then the
-other app moves it, out of the test folder. Dragging with the right button, and things that aren't files on
+Files can be dragged onto a folder in the list, a part of the path at the top, or the open folder. That moves them,
+or copies them while you hold Ctrl. To another drive it copies, and moves while you hold Shift. Dragging to and
+from Windows Explorer works too. What you drag out of Grew is copied, unless you hold Shift. Dragging with the right button, and things that aren't files on
 your PC yet, such as mail attachments, aren't supported.
 
 Undo never replaces or erases anything: what comes back gets a number when its name is taken, and undoing a
@@ -88,11 +83,28 @@ copy moves the copy to the Recycle Bin. It can't bring back a file that you told
 steps are forgotten when you close Grew; what you deleted is still in the Recycle Bin then.
 
 Windows itself does the copying and moving: it asks about files with the same name and shows how far a long
-copy is. A copy goes on when you close Grew. What you cut in Grew and paste in
-Windows Explorer is moved by Explorer, so it can then leave the test folder.
+copy is. A copy goes on when you close Grew. Undo in Grew doesn't cover what Windows Explorer did, such as pasting
+there what you cut in Grew.
 
 Renaming never replaces another file. When something is too large for the Recycle Bin, Windows asks before it
 erases it for good. That was tried on Windows 11 with the Recycle Bin's normal settings only.
+Where there is no Recycle Bin, such as on many USB sticks, Grew doesn't delete at all.
+
+What Grew leaves alone:
+
+- Everything in `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)` and `C:\ProgramData`, and what Windows
+  keeps at the top of a drive. You can copy from there.
+- Your main folders themselves, such as Desktop, Documents, Downloads and AppData, and the folders they are in.
+  What is in them can change.
+- Network folders. They aren't supported yet.
+
+It follows links to where they really lead before it decides. Everything else your account may change, Grew can
+change too, including the files that apps keep in AppData.
+
+Moving between drives, and undoing that, hasn't been tried on a PC with two drives yet.
+
+To try things out safely, put an empty file called `grew-test-folder.txt` in a folder and run
+`grew --test-changes FOLDER`. Grew then changes things only in that folder.
 
 ## How it keeps up
 

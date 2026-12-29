@@ -3,6 +3,7 @@
 //
 // Windows asks the user about files with the same name, and shows how far a long copy is.
 #define COBJMACROS
+#include "guard.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -13,7 +14,8 @@
 #include <wchar.h>
 
 enum { IDLE = 0, WORKING = 1, ENDED = 2 };
-enum { RECYCLE = 1, COPY = 2, MOVE = 3 };
+// PUT_BACK moves each thing to a place and name of its own: `paths` has where it is and where it goes in turn.
+enum { RECYCLE = 1, COPY = 2, MOVE = 3, PUT_BACK = 4 };
 // Where `counts` keeps what happened.
 enum { ERASED = 0, NO_BIN = 1, REFUSED = 2, STOPPED = 3, FAILED = 4, SKIPPED = 5, REPLACED = 6, COUNTS = 7 };
 enum { LONGEST = 32768 };
@@ -31,7 +33,7 @@ static BOOL keep_both;
 static BOOL from_clip;  // What is moved was cut, and not dragged.
 static WCHAR *paths;  // Each ends with a NUL, and the last with two.
 static WCHAR *dest;
-static WCHAR *fence;  // Nothing outside this folder may change. It is a real path, without links.
+static WCHAR *fence;  // What may change; see guard.c.
 static DWORD clip;    // Which clipboard the files came from.
 
 // What really happened, so it can be undone: where each thing was and where it is now, both with a
@@ -85,26 +87,19 @@ static void note(IShellItem *old, IShellItem *made) {
     free(from); free(to);
 }
 
-// Whether a folder really is the fence or in it, after following every link on the way.
-static BOOL folder_inside(const WCHAR *folder) {
-    static WCHAR real[LONGEST];
-    HANDLE h = CreateFileW(folder, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    DWORD n = GetFinalPathNameByHandleW(h, real, LONGEST, 0);
-    CloseHandle(h);
-    size_t f = wcslen(fence);
-    if (n == 0 || n >= LONGEST || f == 0 || n < f + 4 || wcsncmp(real, L"\\\\?\\", 4) != 0) return FALSE;
-    return wcsncmp(real + 4, fence, f) == 0 && (real[4 + f] == 0 || real[4 + f] == L'\\');
+// Whether this may be moved, renamed or deleted.
+static BOOL may_take(IShellItem *item) {
+    WCHAR *path = path_of(item);
+    BOOL ok = path && grew_item_ok(path, fence);
+    free(path);
+    return ok;
 }
 
-// The same for a shell item, or for the folder it is in.
-static BOOL item_inside(IShellItem *item, BOOL parent) {
-    WCHAR *path = NULL;
-    if (!item || FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)) || !path) return FALSE;
-    WCHAR *end = parent ? wcsrchr(path, L'\\') : NULL;
-    if (end) *end = 0;
-    BOOL ok = (!parent || end) && folder_inside(path);
-    CoTaskMemFree(path);
+// Whether things may be put in this folder.
+static BOOL may_fill(IShellItem *folder) {
+    WCHAR *path = path_of(folder);
+    BOOL ok = path && grew_place_ok(path, fence);
+    free(path);
     return ok;
 }
 
@@ -148,7 +143,7 @@ static void tell(const char *what, DWORD f, IShellItem *item, IShellItem *to, HR
 static HRESULT STDMETHODCALLTYPE pre_rename(Sink *me, DWORD f, IShellItem *i, LPCWSTR n) {
     (void)me; (void)f; (void)n;
     tell("pre-rename", f, i, NULL, 0);
-    return allow(item_inside(i, TRUE));
+    return allow(may_take(i));
 }
 static HRESULT STDMETHODCALLTYPE post_rename(Sink *me, DWORD f, IShellItem *i, LPCWSTR n, HRESULT hr, IShellItem *c) {
     (void)me; (void)f; (void)i; (void)n; (void)hr; (void)c; return S_OK;
@@ -176,13 +171,13 @@ static HRESULT STDMETHODCALLTYPE pre_move(Sink *me, DWORD f, IShellItem *i, IShe
     (void)me; (void)f;
     tell("pre-move", f, i, to, 0);
     look_ahead(i, to, n);
-    return allow(kind == MOVE && item_inside(i, TRUE) && item_inside(to, FALSE));
+    return allow((kind == MOVE || kind == PUT_BACK) && may_take(i) && may_fill(to));
 }
 static HRESULT STDMETHODCALLTYPE pre_copy(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n) {
     (void)me; (void)f;
     tell("pre-copy", f, i, to, 0);
     look_ahead(i, to, n);
-    return allow(kind != RECYCLE && item_inside(to, FALSE));
+    return allow(kind != RECYCLE && may_fill(to));
 }
 static HRESULT STDMETHODCALLTYPE post_put(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n, HRESULT hr, IShellItem *c) {
     (void)me; (void)f; (void)to; (void)n;
@@ -194,13 +189,13 @@ static HRESULT STDMETHODCALLTYPE post_put(Sink *me, DWORD f, IShellItem *i, IShe
     free(made);
     if (replaced) counts[REPLACED]++;
     // Taking away a copy that replaced something wouldn't bring that back, so it isn't noted.
-    if (kind == MOVE || !replaced) note(i, c);
+    if (kind != COPY || !replaced) note(i, c);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE pre_new(Sink *me, DWORD f, IShellItem *to, LPCWSTR n) {
     (void)me; (void)f; (void)n;
     tell("pre-new", f, NULL, to, 0);
-    return allow(item_inside(to, FALSE));
+    return allow(may_fill(to));
 }
 static HRESULT STDMETHODCALLTYPE post_new(Sink *me, DWORD f, IShellItem *to, LPCWSTR n, LPCWSTR t, DWORD a, HRESULT hr, IShellItem *c) {
     (void)me; (void)f; (void)to; (void)n; (void)t; (void)a; (void)hr; (void)c; return S_OK;
@@ -217,7 +212,7 @@ static HRESULT STDMETHODCALLTYPE pre_delete(Sink *me, DWORD flags, IShellItem *i
         counts[NO_BIN]++;
         return E_ABORT;
     }
-    return allow(item_inside(item, TRUE));
+    return allow(may_take(item));
 }
 static HRESULT STDMETHODCALLTYPE post_delete(Sink *me, DWORD flags, IShellItem *item, HRESULT hr, IShellItem *in_bin) {
     (void)me; (void)flags; (void)item;
@@ -245,6 +240,24 @@ static HRESULT add(IFileOperation *op, const WCHAR *path, IShellItem *to) {
     return hr;
 }
 
+// Splits where something goes into the folder and the name.
+static HRESULT add_back(IFileOperation *op, const WCHAR *path, const WCHAR *goal) {
+    IShellItem *item = NULL, *to = NULL;
+    const WCHAR *name = wcsrchr(goal, L'\\');
+    WCHAR *folder = _wcsdup(goal);
+    HRESULT hr = name && folder ? S_OK : E_FAIL;
+    if (SUCCEEDED(hr)) {
+        folder[name - goal + (name > goal && name[-1] == L':')] = 0;  // `C:\` keeps its backslash.
+        hr = SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item);
+    }
+    if (SUCCEEDED(hr)) hr = SHCreateItemFromParsingName(folder, NULL, &IID_IShellItem, (void **)&to);
+    if (SUCCEEDED(hr)) hr = IFileOperation_MoveItem(op, item, to, name + 1, NULL);
+    if (item) IShellItem_Release(item);
+    if (to) IShellItem_Release(to);
+    free(folder);
+    return hr;
+}
+
 static void change(void) {
     IFileOperation *op = NULL;
     IShellItem *to = NULL;
@@ -257,8 +270,14 @@ static void change(void) {
     // Without the flags or the checks nothing may change at all, so a failure anywhere ends it.
     if (SUCCEEDED(hr)) hr = IFileOperation_SetOperationFlags(op, flags);
     if (SUCCEEDED(hr)) hr = IFileOperation_Advise(op, &sink, &cookie);
-    if (SUCCEEDED(hr) && kind != RECYCLE) hr = SHCreateItemFromParsingName(dest, NULL, &IID_IShellItem, (void **)&to);
-    for (const WCHAR *p = paths; SUCCEEDED(hr) && *p; p += wcslen(p) + 1) hr = add(op, p, to);
+    if (SUCCEEDED(hr) && (kind == COPY || kind == MOVE)) hr = SHCreateItemFromParsingName(dest, NULL, &IID_IShellItem, (void **)&to);
+    for (const WCHAR *p = paths; SUCCEEDED(hr) && *p; p += wcslen(p) + 1) {
+        const WCHAR *item = p;
+        if (kind == PUT_BACK) {
+            p += wcslen(p) + 1;
+            hr = *p ? add_back(op, item, p) : E_FAIL;
+        } else hr = add(op, item, to);
+    }
     if (SUCCEEDED(hr)) hr = IFileOperation_PerformOperations(op);
     if (op) IFileOperation_GetAnyOperationsAborted(op, &stopped);
     if (stopped) counts[STOPPED]++;

@@ -91,9 +91,11 @@ priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
                     .Delete => "Moving to the Recycle Bin…"
                     .Copy => "Copying…"
                     .Move => "Moving…"
-                    .Uncopy => "Undoing…"
+                    .Uncopy | .PutBack => "Undoing…"
                     .Nothing => if !s.done.is_empty() {
                         s.done.clone()
+                    } else if !is_test(s.only_in) {
+                        ""
                     } else {
                         "Test: only ${shorten(s.only_in, if n > 0 { 28 } else { 55 })} can change."
                     }

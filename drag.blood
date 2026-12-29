@@ -61,7 +61,7 @@ pub fn crumb_path(place: str, i: u64) -> str {
     move path
 }
 
-/// Looks at files that come over the window. They can be moved only when all are in the test folder.
+/// Looks at files that come over the window. They can be moved only when all of them may change.
 pub fn weigh(move paths: Vec<str>, places: Vec<Place>, only_in: str) -> Load needs { Win } {
     let folders: Vec<str> = []
     let stuck = ""
@@ -76,9 +76,9 @@ pub fn weigh(move paths: Vec<str>, places: Vec<Place>, only_in: str) -> Load nee
         if !stuck.is_empty() { continue }
         let real = (seen.lookup(folder) ?? "").clone()
         if real.is_empty() {
-            stuck = "This isn't in the test folder, so it can only be copied."
-        } else if is_mark(join_path(real, name_of(p)), only_in) {
-            stuck = MARK_STAYS.clone()
+            stuck = if is_test(only_in) { "This isn't in the test folder, so it can only be copied." } else { "This belongs to Windows or to programs, or is on a network, so it can only be copied." }
+        } else {
+            stuck = stays(join_path(real, name_of(p)), only_in)
         }
         for place in places {
             if place.path.lower() == p.lower() { stuck = "${place.name} is one of Windows' own folders, so Grew leaves it alone." }
@@ -87,15 +87,15 @@ pub fn weigh(move paths: Vec<str>, places: Vec<Place>, only_in: str) -> Load nee
     Load { paths: move paths, folders: move folders, stuck: move stuck }
 }
 
-/// What dropping the files in `folder` does with these keys held: move within the test folder and copy
-/// from elsewhere, unless Ctrl asks for a copy or Shift for a move. The text says why it does nothing.
+/// What dropping the files in `folder` does with these keys held: like Windows it moves on one drive and
+/// copies to another, unless Ctrl asks for a copy or Shift for a move. What can't be moved is copied. The text says why it does nothing.
 pub fn drop_work(load: Load, folder: str, keys: u32, can_move: bool, only_in: str) -> (Work, str) needs { Win } {
     if load.paths.is_empty() || folder.is_empty() || keys & RIGHT_BUTTON != 0 { return (.Nothing, "") }
     let (shift, ctrl) = (keys & SHIFT_HELD != 0, keys & CTRL_HELD != 0)
     // Elsewhere these make a shortcut, which Grew can't.
     if keys & ALT_HELD != 0 || (shift && ctrl) { return (.Nothing, "") }
     let to = fenced(folder, only_in)
-    if to.is_empty() { return (.Nothing, "This isn't in the test folder, so nothing can be dropped here.") }
+    if to.is_empty() { return (.Nothing, if is_test(only_in) { "This isn't in the test folder, so nothing can be dropped here." } else { refused(only_in) }) }
     for p in load.paths {
         // Links are followed only when it could be one of these: that takes a moment for each.
         if to == p || to.starts_with("$p\\") || folder == p { return (.Nothing, "${shorten(name_of(p), 40)} can't go into itself.") }
@@ -103,7 +103,9 @@ pub fn drop_work(load: Load, folder: str, keys: u32, can_move: bool, only_in: st
     if ctrl { return (.Copy, "") }
     // A copy instead of the move that was meant would only be confusing.
     if load.stuck == MARK_STAYS { return (.Nothing, load.stuck.clone()) }
-    if !shift && (!load.stuck.is_empty() || !can_move) { return (.Copy, "") }
+    let far = false
+    for f in load.folders { far = far || f[0..2].lower() != to[0..2].lower() }
+    if !shift && (far || !load.stuck.is_empty() || !can_move) { return (.Copy, "") }
     if !load.stuck.is_empty() { return (.Nothing, load.stuck.clone()) }
     if !can_move { return (.Nothing, "") }
     // Dropped where it was: nothing to do, and nothing to explain.

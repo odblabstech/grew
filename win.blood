@@ -42,6 +42,10 @@ pub shareable extern service Win {
     fn clip_has(format: u32) -> i32 = "IsClipboardFormatAvailable"
     /// Negative while the key was down at the click or key press being handled.
     fn key_state(key: i32) -> i16 = "GetKeyState"
+    /// Whether nothing in this folder may change, by its real path. See `guard.c` for `fence`.
+    fn guarded(@ptr real: [u16], @ptr fence: [u16]) -> i32 = "grew_guarded"
+    /// Whether this has to stay where it is, under its name.
+    fn kept(@ptr path: [u16], @ptr fence: [u16]) -> i32 = "grew_kept"
     /// Lets files be dropped on the window. 0 while there is no window yet.
     fn drop_open() -> i32 = "grew_drop_open"
     /// Fills in what is being dragged over the window. Not 0 while a drag that began here goes on.
