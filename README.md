@@ -47,6 +47,7 @@ blood test
 ## Use
 
 Run `grew` with no arguments to open the window, or `grew --open FOLDER` to open it there.
+Rest the mouse on an icon at the top to see its name and its key.
 
 | Keys | |
 |---|---|

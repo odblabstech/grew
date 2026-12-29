@@ -66,7 +66,10 @@ test "names get the room that is left" {
     let wide = name_room(s)
     s.preview = true
     assert name_room(s) < wide && name_room(s) > 40
+    // The dates give way to the names in a narrow list.
     s.area = ui.Rect.new(0.0, 0.0, 300.0, 400.0)
+    assert name_room(s) == 21
+    s.area = ui.Rect.new(0.0, 0.0, 200.0, 400.0)
     assert name_room(s) == 12
     s.area = ui.Rect.new(0.0, 0.0, 3000.0, 400.0)
     assert name_room(s) == 120

@@ -29,6 +29,11 @@ pub struct Look {
     column_right: ui.StyleId
     crumb: ui.StyleId
     crumb_here: ui.StyleId
+    /// The box around the path.
+    address: ui.StyleId
+    ask: ui.StyleId
+    status: ui.StyleId
+    news: ui.StyleId
 }
 
 pub fn look(mut v: ui.View<Msg>) -> Look {
@@ -60,8 +65,12 @@ pub fn look(mut v: ui.View<Msg>) -> Look {
         columns: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
         column: v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
         column_right: v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.muted), font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Right) })
-        crumb: v.style(ui.Style { color: .Some(t.muted), hover_bg: .Some(t.surface), font: ui.Font.sized(13.0, 0), ..crumb })
-        crumb_here: v.style(ui.Style { hover_bg: .Some(t.surface), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), ..crumb })
+        crumb: v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(t.muted), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)), font: ui.Font.sized(13.0, 0), ..crumb })
+        crumb_here: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), ..crumb })
+        address: v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(5.0, 0.0) })
+        ask: v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Right), pad: ui.Insets.xy(6.0, 0.0) })
+        status: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, 0) })
+        news: v.style(ui.Style { font: ui.Font.aligned(12.0, 0, .Right) })
         track: v.style(ui.Style { corners: .Capsule, bg: .Some(t.border), clip_children: true })
         t
     }
@@ -99,7 +108,7 @@ pub fn file_icon(name: str) -> str {
 }
 
 pub fn mark(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: ui.Color) {
-    v.icon(key, symbol, ui.Size { w: side, h: side }, ui.IconSpec { pt_size: side, tint: .Color { color } })
+    if !draw_own(mut v, key, symbol, color) { v.icon(key, symbol, ui.Size { w: side, h: side }, ui.IconSpec { pt_size: side, tint: .Color { color } }) }
     v.decorative()
 }
 
@@ -110,8 +119,8 @@ pub fn choices(mut v: ui.View<Msg>, l: Look, key: str, names: [str], chosen: u64
     let font = ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
     let base = ui.Style { radius: 7.0, pad: ui.Insets.xy(0.0, 5.0), font }
     let on = v.style(ui.Style { bg: .Some(l.t.border), color: .Some(l.t.text), ..base })
-    let off = v.style(ui.Style { color: .Some(l.t.muted), hover_bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.06)), ..base })
-    v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(30.0), style: shell }) { mut v =>
+    let off = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(l.t.muted), hover_bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.06)), ..base })
+    v.row(key, ui.Box { w: .Fixed(width), h: .Fixed(TOOL), style: shell }) { mut v =>
         for i in 0..names.len() {
             v.button_box(names[i], names[i], .Fill, .Fill, if i == chosen { on } else { off }, pick(i))
             v.describe(if i == chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")

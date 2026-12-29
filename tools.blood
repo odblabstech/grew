@@ -1,0 +1,228 @@
+/// The bar with the views and the tools, the hints that name its icons, and the line below the list.
+namespace grew
+
+pub const TOOL: f32 = 32.0
+/// How long the mouse rests on a tool before its hint shows.
+pub const HINT_WAIT_MS: i64 = 450
+priv const HINT_WIDTH: f32 = 240.0
+/// In a window narrower than this, "New folder" is only an icon too.
+priv const ROOM_FOR_WORDS: f32 = 1000.0
+/// In one narrower than this, the views and the gaps shrink too.
+priv const NARROW: f32 = 920.0
+
+/// The name of the tool under the mouse, and the key that does the same.
+pub struct Hint {
+    text: str = ""
+    key: str = ""
+    /// Where the tool is.
+    at: ui.Rect = ui.Rect.zero()
+    shown: bool = false
+    /// Tells a wait that is over from one that was given up.
+    number: u64 = 0
+}
+
+/// The mouse came to a tool. While hints are showing, the next one shows at once.
+pub fn Hint.point(mut h: Hint, move text: str, move key: str, at: ui.Rect) {
+    h.text = move text
+    h.key = move key
+    h.at = at
+    h.number += 1
+}
+
+/// The mouse has rested long enough, unless something happened meanwhile.
+pub fn Hint.due(mut h: Hint, number: u64) {
+    if number == h.number && !h.text.is_empty() { h.shown = true }
+}
+
+/// Takes the hint away until the mouse comes back to a tool.
+pub fn Hint.hush(mut h: Hint) {
+    h.shown = false
+    h.number += 1
+}
+
+/// What a tool looks like and says.
+pub struct Tool {
+    label: str
+    key: str = ""
+    icon: str
+    /// It can't do anything now. It stays where it is, so the others don't move.
+    off: bool = false
+    /// For tools that stay on: whether this one is.
+    lit: Option<bool> = .None
+}
+
+/// A button with only an icon.
+pub fn tool(s: State, l: Look, mut v: ui.View<Msg>, key: str, t: Tool, move msg: Msg) {
+    draw_tool(s, l, mut v, key, t, TOOL, "", move msg)
+}
+
+/// A tool of this width, with words next to its icon unless there are none.
+priv fn draw_tool(s: State, l: Look, mut v: ui.View<Msg>, key: str, t: Tool, width: f32, words: str, move msg: Msg) {
+    let ground = l.t.bg
+    let lit = t.lit == .Some(true)
+    let ink = if t.off { ui.Color.over_srgb(ground, l.t.text, 0.28) } else if t.lit == .Some(false) { l.t.muted } else { l.t.text }
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(TOOL) }) { mut v =>
+        if t.off {
+            let _ = move msg
+            v.spacer("action", .Fill, .Fill)
+            v.describe(ui.DISABLED, t.label)
+        } else {
+            let look = v.style(ui.Style {
+                radius: 6.0, font: ui.Font.sized(0.0, 0), focus_for: v.scope_id().child("action")
+                bg: .Some(if lit { ui.Color.over_srgb(ground, l.t.text, 0.13) } else { ui.Color.clear() })
+                hover_bg: .Some(ui.Color.over_srgb(ground, l.t.text, if lit { 0.18 } else { 0.09 }))
+                pressed_bg: .Some(ui.Color.over_srgb(ground, l.t.text, 0.05))
+            })
+            v.button_box("action", t.label, .Fill, .Fill, look, move msg)
+            if t.lit is .Some(on) { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
+        }
+        // With words the icon starts on a whole point, or its thin lines would blur.
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: if words.is_empty() { .Center } else { .Start }, gap: 8.0, pad: ui.Insets.xy(if words.is_empty() { 0.0 } else { 10.0 }, 0.0) }) { mut v =>
+            v.decorative()
+            mark(mut v, "icon", t.icon, 16.0, ink)
+            if !words.is_empty() {
+                v.text("words", words, v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(13.0, 0) }))
+                v.decorative()
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Move => if s.hint.text == t.label { .Pass } else { .Send(.Point(t.label.clone(), t.key.clone(), e.rect)) }
+        .Leave => .Send(.PointAway)
+        _ => .Pass
+    } }
+}
+
+/// A thin line between two groups of tools.
+priv fn split(mut v: ui.View<Msg>, l: Look, key: str) {
+    v.row(key, ui.Box { w: .Fixed(if v.width() < NARROW { 7.0 } else { 13.0 }), h: .Fixed(18.0), justify: .Center }) { mut v =>
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.t.bg, l.t.text, 0.16)) }) })
+    }
+}
+
+/// A button with words, for answering a question.
+pub fn push(mut v: ui.View<Msg>, l: Look, key: str, label: str, main: bool, move msg: Msg) {
+    let ground = if main { l.t.accent } else { ui.Color.over_srgb(l.t.bg, l.t.text, 0.09) }
+    let look = v.style(ui.Style {
+        radius: 6.0, pad: ui.Insets.xy(14.0, 6.0), font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), focus_for: v.scope_id().child(key)
+        bg: .Some(ground), hover_bg: .Some(ui.Color.over_srgb(ground, l.t.text, 0.08)), pressed_bg: .Some(ui.Color.over_srgb(ground, l.t.bg, 0.18))
+        color: .Some(l.t.text)
+    })
+    v.button_box(key, label, .Hug, .Fixed(TOOL), look, move msg)
+}
+
+/// The views on the left; on the right the tools, or the question about the change that was asked for.
+pub fn draw_top(s: State, l: Look, mut v: ui.View<Msg>) {
+    // No view is lit during a search or in the settings.
+    let chosen: u64 = if s.searching { 9 } else { match s.tab { .Browse => 0, .Growth => 1, .Files => 2, .Settings => 9 } }
+    v.row("bar", ui.Box { h: .Fixed(TOOL), align: .Center, gap: 8.0 }) { mut v =>
+        choices(mut v, l, "views", ["Browse", "What grew", "Largest files"], chosen, if v.width() < NARROW { 231.0 } else { 312.0 }) { i =>
+            .Show(if i == 0 { .Browse } else if i == 1 { .Growth } else { .Files })
+        }
+        match s.question {
+            .Nothing => {
+                v.spacer("space", .Fill, .Fixed(1.0))
+                if s.anywhere() || s.tab == .Browse { draw_tools(s, l, mut v) }
+            }
+            .Delete(paths) => {
+                v.text_box("ask", "Move ${what(paths)} to the Recycle Bin?", .Fill, .Hug, l.ask)
+                push(mut v, l, "no", "Cancel", false, .No)
+                push(mut v, l, "yes", "Move to Recycle Bin", true, .Yes)
+            }
+            .Rename => draw_name(s, l, "Rename", mut v)
+            .NewFolder => draw_name(s, l, "Make folder", mut v)
+        }
+    }
+}
+
+priv fn draw_name(s: State, l: Look, label: str, mut v: ui.View<Msg>) {
+    let id = v.scope_id().child("name")
+    let field = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id, font: ui.Font.sized(13.0, 0)
+        bg: .Some(l.t.surface), color: .Some(l.t.text), border_w: 1.0, border: .Some(l.t.accent)
+    })
+    v.text_field("name", "Name", s.typed, ui.FieldSpec { w: .Fill, h: .Fixed(TOOL), style: field }) { move change => .Typed(move change) }
+    v.on_key(.Enter, ui.Mods {}, .Yes)
+    v.on_key(.Escape, ui.Mods {}, .No)
+    push(mut v, l, "no", "Cancel", false, .No)
+    push(mut v, l, "yes", label, true, .Yes)
+}
+
+priv fn draw_tools(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.row("tools", ui.Box { w: .Hug, h: .Fixed(TOOL), align: .Center, gap: 2.0 }) { mut v =>
+        if !s.only_in.is_empty() {
+            let free = s.can_change() && !s.drag.over
+            // Results and large files are from all over the drive, so there is no folder to put things in.
+            let here = free && s.tab == .Browse && !s.searching && !s.closed
+            let (n, _) = s.count_picked()
+            let some = free && n > 0
+            let words = v.width() >= ROOM_FOR_WORDS
+            let make = Tool { label: "New folder", key: "Ctrl+Shift+N", icon: NEW_FOLDER_ICON, off: !here }
+            draw_tool(s, l, mut v, "folder", make, if words { 108.0 } else { TOOL }, if words { "New folder" } else { "" }, .AskFolder)
+            split(mut v, l, "a")
+            tool(s, l, mut v, "cut", Tool { label: "Cut", key: "Ctrl+X", icon: CUT_ICON, off: !some }, .Cut)
+            tool(s, l, mut v, "copy", Tool { label: "Copy", key: "Ctrl+C", icon: "doc.on.doc", off: !some }, .Copy)
+            tool(s, l, mut v, "paste", Tool { label: "Paste", key: "Ctrl+V", icon: "doc.on.clipboard", off: !here || !s.clip_files }, .Paste)
+            tool(s, l, mut v, "rename", Tool { label: "Rename", key: "F2", icon: RENAME_ICON, off: !some || n != 1 }, .AskRename)
+            tool(s, l, mut v, "delete", Tool { label: "Delete", key: "Del", icon: "trash", off: !some }, .AskDelete)
+            split(mut v, l, "b")
+            let last = if s.steps.is_empty() { "Undo" } else { undo_label(s.steps[s.steps.len() - 1].did) }
+            tool(s, l, mut v, "undo", Tool { label: last, key: "Ctrl+Z", icon: "arrow.uturn.backward", off: !free || s.steps.is_empty() }, .Undo)
+            split(mut v, l, "c")
+        }
+        tool(s, l, mut v, "hidden", Tool { label: if s.show_hidden { "Hide hidden files" } else { "Show hidden files" }, key: "Ctrl+H", icon: "eye", lit: .Some(s.show_hidden) }, .Hidden)
+        tool(s, l, mut v, "preview", Tool { label: if s.preview { "Hide preview" } else { "Show preview" }, key: "Alt+P", icon: PANE_ICON, lit: .Some(s.preview) }, .Preview)
+    }
+}
+
+/// What Grew is doing or just did, for people.
+pub fn message(s: State) -> str {
+    if s.drag.over { return drag_text(s) }
+    match s.work {
+        .Delete => "Moving to the Recycle Bin…"
+        .Copy => "Copying…"
+        .Move => "Moving…"
+        .Uncopy | .PutBack => "Undoing…"
+        .Nothing => if !s.done.is_empty() {
+            s.done.clone()
+        } else if !s.only_in.is_empty() && is_test(s.only_in) {
+            "Test: only ${shorten(s.only_in, 55)} can change."
+        } else {
+            ""
+        }
+    }
+}
+
+/// The line below the list: what it shows on the left, what happened on the right.
+pub fn draw_status(s: State, l: Look, mut v: ui.View<Msg>) {
+    let news = message(s)
+    if !s.anywhere() && s.tab != .Browse && news.is_empty() { return }
+    v.row("status", ui.Box { h: .Fixed(18.0), align: .Center, gap: 24.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.text("about", about(s), l.status)
+        v.text_box("news", news, .Fill, .Hug, l.news)
+    }
+}
+
+/// The hint of the tool under the mouse, over all the rest.
+pub fn draw_hint(s: State, l: Look, mut v: ui.View<Msg>) {
+    if !s.hint.shown || s.menu.is_open() || s.question != .Nothing { return }
+    let at = s.hint.at
+    let middle = at.x + at.w / 2.0 - HINT_WIDTH / 2.0
+    // Near the window's right edge it ends where the tool ends.
+    let last = v.width() - HINT_WIDTH - 8.0
+    let (x, side): (f32, ui.Align) = if middle > last { (at.right() - HINT_WIDTH, .End) } else if middle < 8.0 { (at.x, .Start) } else { (middle, .Center) }
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x, top: at.bottom() + 6.0, right: 0.0, bottom: 0.0 } })
+    v.col("hint", ui.Box { h: .Fill, style: place }) { mut v =>
+        v.col("room", ui.Box { w: .Fixed(HINT_WIDTH), align: side }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true, blocks_input: false, bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.08)), radius: 6.0, border_w: 1.0
+                border: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.18)), pad: ui.Insets.xy(10.0, 5.0), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.3
+            })
+            v.row("panel", ui.Box { w: .Hug, align: .Center, gap: 10.0, style: panel }) { mut v =>
+                v.text("text", s.hint.text, v.style(ui.Style { font: ui.Font.sized(12.0, 0) }))
+                if !s.hint.key.is_empty() { v.text("key", s.hint.key, l.small) }
+            }
+            v.decorative()
+        }
+    }
+}

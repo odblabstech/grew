@@ -1,0 +1,58 @@
+/// The icons that the UI library doesn't have, made of thin boxes on a grid of 16 by 16 points.
+/// Drawing them as lines on a canvas looks the same, but that part of the library takes 4.5 MB more.
+namespace grew
+
+pub const CUT_ICON: str = "grew.cut"
+pub const RENAME_ICON: str = "grew.rename"
+pub const NEW_FOLDER_ICON: str = "grew.new-folder"
+pub const PANE_ICON: str = "grew.pane"
+
+/// Boxes by their left, top, width and height.
+priv const RENAME_BOXES: [(f32, f32, f32, f32); 9] = [
+    // The name's frame, open on the right, and the rest of it behind the cursor.
+    (2.0, 4.0, 7.0, 1.0), (1.0, 5.0, 1.0, 6.0), (2.0, 11.0, 7.0, 1.0)
+    (12.0, 4.0, 2.0, 1.0), (14.0, 5.0, 1.0, 6.0), (12.0, 11.0, 2.0, 1.0)
+    (10.0, 3.0, 1.0, 10.0), (9.0, 2.0, 3.0, 1.0), (9.0, 13.0, 3.0, 1.0)
+]
+priv const FOLDER_BOXES: [(f32, f32, f32, f32); 8] = [
+    (2.0, 2.0, 4.0, 1.0), (6.0, 3.0, 1.0, 1.0), (7.0, 4.0, 7.0, 1.0), (14.0, 5.0, 1.0, 3.0)
+    (1.0, 3.0, 1.0, 10.0), (2.0, 13.0, 6.0, 1.0)
+    // The plus.
+    (11.0, 9.0, 1.0, 5.0), (9.0, 11.0, 5.0, 1.0)
+]
+
+priv const BLADE_STEPS: u64 = 10
+
+priv fn box(mut v: ui.View<Msg>, i: u64, at: (f32, f32, f32, f32), style: ui.StyleId) {
+    let (x, y, w, h) = at
+    v.col_ix(i, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style })
+    }
+}
+
+/// Draws the icon if it is one of ours.
+pub fn draw_own(mut v: ui.View<Msg>, key: str, symbol: str, ink: ui.Color) -> bool {
+    if !symbol.starts_with("grew.") { return false }
+    let full = v.style(ui.Style { bg: .Some(ink) })
+    v.stack(key, ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v =>
+        if symbol == CUT_ICON {
+            let ring = v.style(ui.Style { corners: .Capsule, border_w: 1.1, border: .Some(ink) })
+            box(mut v, 0, (2.0, 9.8, 5.0, 5.0), ring)
+            box(mut v, 1, (9.0, 9.8, 5.0, 5.0), ring)
+            // The blades: a step to the side for each point down. Turning a box works only on Android.
+            for i in 0..BLADE_STEPS {
+                let (x, y) = (i.to_f32() * 0.65, i.to_f32() + 1.0)
+                box(mut v, 2 + 2 * i, (4.3 + x, y, 1.2, 1.0), full)
+                box(mut v, 3 + 2 * i, (10.5 - x, y, 1.2, 1.0), full)
+            }
+        } else if symbol == RENAME_ICON {
+            for i in 0..RENAME_BOXES.len() { box(mut v, i, RENAME_BOXES[i], full) }
+        } else if symbol == NEW_FOLDER_ICON {
+            for i in 0..FOLDER_BOXES.len() { box(mut v, i, FOLDER_BOXES[i], full) }
+        } else {
+            box(mut v, 0, (1.0, 2.0, 14.0, 12.0), v.style(ui.Style { radius: 2.5, border_w: 1.0, border: .Some(ink) }))
+            box(mut v, 1, (9.0, 3.0, 1.0, 10.0), full)
+        }
+    }
+    true
+}

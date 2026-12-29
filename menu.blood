@@ -79,9 +79,9 @@ pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
         out.push(MenuItem { choice: .Explorer, label: "Show in Windows Explorer", icon: "arrow.up.right.square" })
     }
     if change {
-        out.push(MenuItem { choice: .Cut, label: "Cut", key: "Ctrl+X", group: true })
+        out.push(MenuItem { choice: .Cut, label: "Cut", key: "Ctrl+X", icon: CUT_ICON, group: true })
         out.push(MenuItem { choice: .Copy, label: "Copy", key: "Ctrl+C", icon: "doc.on.doc" })
-        if n == 1 { out.push(MenuItem { choice: .Rename, label: "Rename", key: "F2", icon: "pencil" }) }
+        if n == 1 { out.push(MenuItem { choice: .Rename, label: "Rename", key: "F2", icon: RENAME_ICON }) }
         out.push(MenuItem { choice: .Delete, label: "Delete", key: "Del", icon: "trash" })
     }
     out.push(MenuItem { choice: .CopyPath, label: if n == 1 { "Copy path" } else { "Copy ${grouped(n)} paths" }, icon: "link", group: true })
@@ -143,8 +143,7 @@ pub fn draw_menu(s: State, l: Look, mut v: ui.View<Msg>) {
                     v.row_ix(i, ui.Box { h: .Fixed(MENU_LINE), align: .Center, gap: 10.0, style: if s.menu.at == .Some(i) { lit } else { plain } }) { mut v =>
                         v.on_click(.Choose(i))
                         v.describe_click_label(m.label)
-                        // The library has no scissors, so cutting has no icon.
-                        if m.icon.is_empty() { v.spacer("icon", .Fixed(14.0), .Fixed(14.0)) } else { mark(mut v, "icon", m.icon, 14.0, l.t.muted) }
+                        mark(mut v, "icon", m.icon, 16.0, l.t.muted)
                         v.text_box("label", m.label, .Fill, .Hug, label)
                         if !m.key.is_empty() { v.text("key", m.key, l.small) }
                     }

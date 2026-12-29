@@ -1,0 +1,118 @@
+/// The bar with the tools: what can be used when, and the hints.
+namespace grew
+
+/// Draws the whole window without showing it, and notes what the mouse makes it send.
+priv struct Seen { s: State, clicks: Vec<str> = [] }
+
+priv fn on_bar(picked: u64) -> State {
+    let things: Vec<Thing> = []
+    for i in 0..3 { things.push(Thing { name: "$i.txt", picked: i < picked }) }
+    State { only_in: "C:\\play", place: "C:\\play", things: move things, picked: .Some(0) }
+}
+
+priv fn note(mut a: Seen, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Point(text, key, at) => a.s.hint.point(move text, move key, at)
+        .PointAway => a.s.hint = Hint { number: a.s.hint.number + 1 }
+        .Cut => a.clicks.push("cut")
+        .Undo => a.clicks.push("undo")
+        .Paste => a.clicks.push("paste")
+        .AskRename => a.clicks.push("rename")
+        .AskDelete => a.clicks.push("delete")
+        .Hidden => a.clicks.push("hidden")
+        _ => {}
+    }
+    cmds
+}
+
+priv fn show(mut w: ui.Scene<Msg>, a: Seen) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a.s, mut v) })
+}
+
+priv fn point(mut w: ui.Scene<Msg>, mut a: Seen, tool: str, click: bool) {
+    let id = ui.key("window").child("root").child("main").child("bar").child("tools").child(tool)
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    w.input_with(mut a, .Move { x, y }, { a, mut v => draw(a.s, mut v) }, note)
+    if !click { return }
+    w.input_with(mut a, .Down { x, y }, { a, mut v => draw(a.s, mut v) }, note)
+    w.input_with(mut a, .Up { x, y }, { a, mut v => draw(a.s, mut v) }, note)
+}
+
+test "tools work only when there is something for them, and never move" {
+    let a = Seen { s: on_bar(0) }
+    let w = ui.Scene.open<Msg>(512, 1200.0, 700.0)
+    defer w.close()
+    show(mut w, a)
+    let tools = ui.key("window").child("root").child("main").child("bar").child("tools")
+    let before = w.rect_of(tools.child("delete"))
+    for t in ["cut", "paste", "rename", "delete", "undo"] { point(mut w, mut a, t, true) }
+    assert a.clicks.is_empty()
+
+    a.s = on_bar(1)
+    a.s.clip_files = true
+    a.s.steps.push(Step { did: .Delete, trips: [] })
+    show(mut w, a)
+    assert w.rect_of(tools.child("delete")) == before
+    for t in ["cut", "paste", "rename", "delete", "undo", "hidden"] { point(mut w, mut a, t, true) }
+    assert a.clicks == ["cut", "paste", "rename", "delete", "undo", "hidden"]
+
+    // Two things can't be renamed at once, and there is no folder to paste in among results.
+    a.clicks = []
+    a.s = on_bar(2)
+    a.s.clip_files = true
+    a.s.searching = true
+    show(mut w, a)
+    for t in ["rename", "paste", "delete"] { point(mut w, mut a, t, true) }
+    assert a.clicks == ["delete"]
+}
+
+test "the hint names the tool under the mouse, also one that can't be used now" {
+    let a = Seen { s: on_bar(0) }
+    let w = ui.Scene.open<Msg>(512, 1200.0, 700.0)
+    defer w.close()
+    show(mut w, a)
+    point(mut w, mut a, "cut", false)
+    assert a.s.hint.text == "Cut" && a.s.hint.key == "Ctrl+X" && a.s.hint.at.w == TOOL && !a.s.hint.shown
+    point(mut w, mut a, "preview", false)
+    assert a.s.hint.text == "Show preview"
+    w.input_with(mut a, .Move { x: 600.0, y: 500.0 }, { a, mut v => draw(a.s, mut v) }, note)
+    assert a.s.hint.text.is_empty()
+}
+
+test "a hint shows after a rest, and not after a click" {
+    let h = Hint {}
+    h.point("Cut", "Ctrl+X", ui.Rect.zero())
+    let first = h.number
+    h.point("Copy", "Ctrl+C", ui.Rect.zero())
+    h.due(first)
+    assert !h.shown
+    h.due(h.number)
+    assert h.shown
+    let waiting = h.number
+    h.hush()
+    h.due(waiting)
+    assert !h.shown
+}
+
+test "hints stay in the window" {
+    let a = Seen { s: on_bar(1) }
+    let w = ui.Scene.open<Msg>(512, 1200.0, 700.0)
+    defer w.close()
+    let root = ui.key("window")
+    for (path, tool) in [("bar", "preview"), ("bar", "cut"), ("head", "back")] {
+        a.s.hint = Hint {}
+        show(mut w, a)
+        let group = root.child("root").child("main").child(path).child(if path == "bar" { "tools" } else { "ways" })
+        let at = w.rect_of(group.child(tool)) ?? ui.Rect.zero()
+        a.s.hint = Hint { text: "Show hidden files", key: "Ctrl+H", at, shown: true }
+        show(mut w, a)
+        let r = w.rect_of(root.child("hint").child("room").child("panel")) ?? ui.Rect.zero()
+        assert r.w > 0.0 && r.x >= 0.0 && r.right() <= 1200.0 && r.y >= at.bottom()
+        // Near its tool.
+        assert r.x <= at.right() && r.right() >= at.x
+    }
+}
