@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" font-family="'Segoe UI Variable Text','Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="Finding a file on a drive with 2.1 million files. Grew: 0.04 seconds. File Explorer: still searching after 7 minutes.">
+  <defs>
+    <linearGradient id="on" x1="0" x2="1"><stop offset="0" stop-color="#52525b"/><stop offset=".82" stop-color="#52525b"/><stop offset="1" stop-color="#52525b" stop-opacity="0"/></linearGradient>
+  </defs>
+  <rect x="1" y="1" width="1198" height="398" rx="20" fill="#111113" stroke="#27272a" stroke-width="2"/>
+  <text x="48" y="66" fill="#f4f4f5" font-size="30" font-weight="600">Finding a file by name</text>
+  <text x="48" y="98" fill="#a1a1aa" font-size="19">Drive C: with 2.1 million files</text>
+
+  <text x="48" y="166" fill="#f4f4f5" font-size="22" font-weight="600">Grew</text>
+  <rect x="240" y="142" width="8" height="36" rx="4" fill="#dc1f3a"/>
+  <text x="264" y="170" fill="#ff5468" font-size="32" font-weight="700">0.04 s</text>
+  <text x="376" y="168" fill="#a1a1aa" font-size="19">after each letter you type</text>
+
+  <text x="48" y="246" fill="#a1a1aa" font-size="22" font-weight="600">File Explorer</text>
+  <rect x="240" y="222" width="912" height="36" rx="6" fill="url(#on)"/>
+  <text x="264" y="248" fill="#f4f4f5" font-size="21" font-weight="600">still searching after 7 minutes, when we stopped</text>
+
+  <line x1="48" y1="296" x2="1152" y2="296" stroke="#27272a" stroke-width="2"/>
+  <text x="48" y="330" fill="#a1a1aa" font-size="17">Grew looks in a list of all names, made by a scan of 3 to 4 seconds. Explorer has no such list for all of C:.</text>
+  <text x="48" y="358" fill="#a1a1aa" font-size="17">Measured in December 2026 on one Windows 11 PC. Grew: middle of 39 letters typed, from 0.03 to 0.12 s.</text>
+</svg>

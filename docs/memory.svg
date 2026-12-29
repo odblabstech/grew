@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" font-family="'Segoe UI Variable Text','Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" role="img" aria-label="Memory with drive C: open. Grew: 43 MB. TreeSize Free: 376 MB. WizTree: 1,081 MB.">
+  <rect x="1" y="1" width="1198" height="458" rx="20" fill="#111113" stroke="#27272a" stroke-width="2"/>
+  <text x="48" y="66" fill="#f4f4f5" font-size="30" font-weight="600">Memory with drive C: open</text>
+  <text x="48" y="98" fill="#a1a1aa" font-size="19">What Task Manager shows, same PC and drive</text>
+
+  <!-- 0.74 of a unit for each megabyte -->
+  <text x="48" y="166" fill="#f4f4f5" font-size="22" font-weight="600">Grew</text>
+  <rect x="240" y="142" width="32" height="36" rx="6" fill="#dc1f3a"/>
+  <text x="288" y="170" fill="#ff5468" font-size="32" font-weight="700">43 MB</text>
+
+  <text x="48" y="236" fill="#a1a1aa" font-size="22" font-weight="600">TreeSize Free</text>
+  <rect x="240" y="212" width="278" height="36" rx="6" fill="#52525b"/>
+  <text x="534" y="238" fill="#f4f4f5" font-size="24" font-weight="600">376 MB</text>
+
+  <text x="48" y="306" fill="#a1a1aa" font-size="22" font-weight="600">WizTree</text>
+  <rect x="240" y="282" width="800" height="36" rx="6" fill="#52525b"/>
+  <text x="1056" y="308" fill="#f4f4f5" font-size="24" font-weight="600">1,081 MB</text>
+
+  <line x1="48" y1="356" x2="1152" y2="356" stroke="#27272a" stroke-width="2"/>
+  <text x="48" y="390" fill="#a1a1aa" font-size="17">Grew's window. Its scanner is a separate program: about 430 MB for 3 to 4 seconds, then it closes.</text>
+  <text x="48" y="418" fill="#a1a1aa" font-size="17">Measured in December 2026 without administrator rights. TreeSize Free 4.8.1, WizTree 4.35.</text>
+</svg>
