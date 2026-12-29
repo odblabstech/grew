@@ -115,6 +115,7 @@ pub fn free_name(folder: str) -> str needs { Win } {
     move name
 }
 
+priv const MARK_STAYS: str = "$TEST_MARK marks this as the test folder, so it stays as it is."
 priv const REFUSED: str = "This isn't in the test folder, so nothing was changed."
 
 /// Makes a folder. Returns why it couldn't, or empty.
@@ -135,6 +136,7 @@ pub fn rename(path: str, name: str, only_in: str) -> str needs { Win, Writer } {
     if !problem.is_empty() { return move problem }
     let .Some(from) = inside(folder, old, only_in) else { return REFUSED }
     let .Some(to) = inside(folder, name, only_in) else { return REFUSED }
+    if is_mark(from, only_in) { return MARK_STAYS }
     if !is_there(from) { return "$old isn't there any more." }
     let done = Writer.move_file(wide_path(from), wide_path(to), 0) != 0
     if done { return "" }
@@ -152,12 +154,16 @@ priv fn all_inside(paths: Vec<str>, only_in: str) -> (Vec<str>, str) needs { Win
     for path in paths {
         let name = name_of(path)
         let .Some(real) = inside(folder_of(path), name, only_in) else { return ([], REFUSED) }
+        if is_mark(real, only_in) { return ([], MARK_STAYS) }
         if !is_there(real) { return ([], "$name isn't there any more.") }
         if units(real) > LONGEST_PATH { return ([], "The path of $name is too long for this.") }
         out.push(move real)
     }
     (move out, "")
 }
+
+/// Whether this is the file that marks the test folder. Without it the folder couldn't be opened again.
+priv fn is_mark(real: str, only_in: str) -> bool { real.lower() == join_path(only_in, TEST_MARK).lower() }
 
 /// How long Windows finds a text.
 priv fn units(text: str) -> u64 { std.sys.utf8_to_utf16_nul(text).len() - 1 }

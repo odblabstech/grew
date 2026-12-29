@@ -83,6 +83,14 @@ test "nothing outside the test folder can be reached" {
         for name in ["..\\a.txt", "$dir\\real\\a.txt", "link\\a.txt", "..", "a.txt:x"] {
             assert !rename("$dir\\play\\a.txt", name, play).is_empty()
         }
+        // The file that marks the test folder stays too, or it couldn't be opened again.
+        for name in [TEST_MARK, TEST_MARK.upper()] {
+            let mark = "$dir\\play\\$name"
+            assert start_delete([mark.clone()], play).contains("marks")
+            assert put_on_clipboard([mark.clone()], true, play).contains("marks")
+            assert start_paste(Clip { paths: [mark.clone()], cut: true }, "$dir\\play\\inner", play).contains("marks")
+            assert rename(mark, "x.txt", play).contains("marks")
+        }
         assert work_end().is_some()
         for f in ["real\\keep.txt", "real\\deep\\keep.txt", "play-other\\keep.txt", "play\\a.txt"] {
             assert std.sys.Fs.read_text("$dir\\$f")? == f

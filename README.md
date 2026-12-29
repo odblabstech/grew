@@ -71,8 +71,8 @@ from elsewhere can be copied in, which only reads them.
 | Ctrl+Shift+N | new folder |
 
 Windows itself does the copying and moving: it asks about files with the same name and shows how far a long
-copy is. A copy goes on when you close Grew. What was cut and pasted in Windows Explorer is moved by
-Explorer, wherever you paste it.
+copy is. A copy goes on when you close Grew. What you cut in Grew and paste in
+Windows Explorer is moved by Explorer, so it can then leave the test folder.
 
 Renaming never replaces another file. When something is too large for the Recycle Bin, Windows asks before it
 erases it for good. That was tried on Windows 11 with the Recycle Bin's normal settings only.
