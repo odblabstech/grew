@@ -46,7 +46,7 @@ pub enum Msg {
     Go(str), Back, Ahead, Up, Reload
     /// A click on a line of the list; two open it.
     Pick(u32), OpenPicked, Reveal(u32), Step(i32), Edge(bool)
-    Wheel(f32, f32), Thumb(f32, f32), Drop, Fit(f32)
+    Wheel(f32, f32), Thumb(f32, f32), Drop, Fit(ui.Rect)
     SortBy(Sort), Hidden, Show(Tab), Search(str), Clear, Focus
     Scan(bool), Ask, Tick, Forget, Recheck
     Range(Period), Bar(u64), WholeRange, Small
@@ -55,6 +55,9 @@ pub enum Msg {
     AskDelete, AskRename, AskFolder, Typed(ui.FieldChange), Yes, No
     /// Like `Step` and `Edge`, picking all lines on the way.
     StretchBy(i32), StretchTo(bool), All, Copy, Cut, Paste, Undo
+    /// Where in the window, and where the list is.
+    RightClick(f32, f32, ui.Rect), MenuKey, MenuStep(bool), MenuEnter, Choose(u64), CloseMenu
+    OpenWith, Explorer, CopyPath, Properties
 }
 
 @derive(Copy)
@@ -92,6 +95,9 @@ pub struct State {
     /// How far down the list is, and how much of it shows, in points.
     y: f32 = 0.0
     view: f32 = FIRST_VIEW
+    /// Where in the window the list is, once the mouse was over it.
+    area: ui.Rect = ui.Rect.zero()
+    menu: Menu = Menu {}
     /// The scroll bar is being dragged.
     dragging: bool = false
     /// While this isn't blank, its results replace the open tab.
@@ -861,7 +867,7 @@ pub fn stem(name: str) -> u64 {
     b.len()
 }
 
-priv fn name_field() -> ui.Id { ui.key("root").child("main").child("change").child("name") }
+priv fn name_field() -> ui.Id { ui.key("window").child("root").child("main").child("change").child("name") }
 
 /// Does what was asked. A name that doesn't work keeps the question open.
 priv fn State.answer(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -999,6 +1005,8 @@ priv fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.
     let paths = std.mem.take(mut s.working_on)
     s.work = .Nothing
     s.news = true
+    // It was about what was picked before.
+    s.menu = Menu {}
     let did: Option<Did> = match work { .Delete => .Some(.Delete), .Copy => .Some(.Copy), .Move => .Some(.Move), _ => .None }
     if did is .Some(d) { s.remember(d, work_story()) }
     s.tell(work, end, paths)
@@ -1065,6 +1073,87 @@ priv fn State.tell(mut s: State, work: Work, end: Outcome, paths: Vec<str>) need
     }
 }
 
+/// Opens the menu for the line at a point of the window, or for the open folder when there is none.
+priv fn State.open_menu(mut s: State, x: f32, y: f32, area: ui.Rect) needs { Win } {
+    if !(s.anywhere() || s.tab == .Browse) || !area.contains(x, y) { return }
+    s.area = area
+    s.picked_ns = 0
+    let i = ((y - area.y + s.y) / s.line()).to_u64()
+    let on_line = i < s.things.len()
+    if !on_line {
+        for t in mut s.things { t.picked = false }
+        s.picked = .None
+    } else if !s.things[i].picked { s.pick_only(i.to_u32()) }
+    s.look_at_clipboard()
+    s.menu = place_menu(menu_items(s, on_line), x, y, area)
+}
+
+/// The same from the keyboard, for what is picked.
+priv fn State.open_menu_here(mut s: State) needs { Win } {
+    if !(s.anywhere() || s.tab == .Browse) { return }
+    let (n, _) = s.count_picked()
+    // Without the mouse the list's place isn't known yet; this is where it is in a new window.
+    let area = if s.area.w > 0.0 { s.area } else { ui.Rect.new(228.0, 200.0, 780.0, 480.0) }
+    let line = if n > 0 { (s.picked ?? 0).to_f32() + 1.0 } else { 0.0 }
+    let y = std.num.clamp(line * s.line() - s.y, 0.0, area.h)
+    s.look_at_clipboard()
+    s.menu = place_menu(menu_items(s, n > 0), area.x + 40.0, area.y + y, area)
+}
+
+/// The picked things, or the open folder.
+priv fn State.targets(s: State) -> Vec<str> {
+    let paths = s.picked_paths()
+    // `C:` alone means another folder to Windows.
+    if paths.is_empty() { [if folder_of(s.place).is_empty() { "${s.place}\\" } else { s.place.clone() }] } else { move paths }
+}
+
+/// Copies the paths as text, one on each line.
+priv fn State.copy_paths(mut s: State) needs { Win } {
+    let paths = s.targets()
+    let text = ""
+    for i in 0..paths.len() {
+        if i > 0 { text.push("\r\n") }
+        text.push(paths[i])
+    }
+    let list = std.sys.utf8_to_utf16_nul(text)
+    if Win.clip_text(list, list.len().to_u32()) == 0 {
+        s.problem = "Windows' clipboard is busy. Try again."
+    } else {
+        s.problem = ""
+        s.done = if paths.len() == 1 { "Copied the path." } else { "Copied ${grouped(paths.len())} paths." }
+    }
+    s.look_at_clipboard()
+}
+
+/// The message that does what was chosen.
+priv fn State.chosen(s: State, choice: Choice) -> Msg {
+    match choice {
+        .Open => .OpenPicked
+        .OpenWith => .OpenWith
+        .Reveal => .Reveal(s.picked ?? 0)
+        .Explorer => .Explorer
+        .Cut => .Cut
+        .Copy => .Copy
+        .Paste => .Paste
+        .Rename => .AskRename
+        .Delete => .AskDelete
+        .NewFolder => .AskFolder
+        .Undo => .Undo
+        .Hidden => .Hidden
+        .Reload => .Reload
+        .CopyPath => .CopyPath
+        .Properties => .Properties
+    }
+}
+
+/// Whether a message leaves an open menu as it is.
+priv fn keeps_menu(msg: Msg) -> bool {
+    match msg {
+        .Tick | .Recheck | .Ask | .Fit | .MenuStep => true
+        _ => false
+    }
+}
+
 /// Whether a message leaves an open question as it is. Doing anything else takes the question away.
 priv fn keeps_question(msg: Msg) -> bool {
     match msg {
@@ -1075,6 +1164,14 @@ priv fn keeps_question(msg: Msg) -> bool {
 }
 
 priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if s.menu.is_open() && !keeps_menu(msg) {
+        let menu = std.mem.replace(mut s.menu, Menu {})
+        let i: Option<u64> = match msg { .Choose(i) => .Some(i), .MenuEnter => menu.at, _ => .None }
+        if i is .Some(at) {
+            if at < menu.items.len() { update(mut s, s.chosen(menu.items[at].choice), mut cmds) }
+            return
+        }
+    }
     let asked = s.question != .Nothing
     if !keeps_question(msg) {
         // Enter on a line of the list answers the question instead of opening the line.
@@ -1095,6 +1192,27 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
         .Cut => s.take(true)
         .Paste => s.paste()
         .Undo => { if !asked { s.undo() } }
+        .RightClick(x, y, area) => s.open_menu(x, y, area)
+        .MenuKey => s.open_menu_here()
+        .MenuStep(down) => s.menu.step(down)
+        // Handled above, where the menu still is.
+        .Choose | .MenuEnter | .CloseMenu => {}
+        .CopyPath => s.copy_paths()
+        .OpenWith => {
+            let path = s.targets()[0].clone()
+            s.problem = if Win.open_with(std.sys.utf8_to_utf16_nul(path)) != 0 { "" } else { "Windows couldn't open ${name_of(path)}." }
+        }
+        .Explorer => {
+            let path = s.targets()[0].clone()
+            // The open folder itself opens; anything else is shown in the folder it is in.
+            let (n, _) = s.count_picked()
+            let ok = if n == 0 { open_file(path, path) } else { Win.show_in_explorer(std.sys.utf8_to_utf16_nul(path)) != 0 }
+            s.problem = if ok { "" } else { "Windows Explorer couldn't show this." }
+        }
+        .Properties => {
+            let ok = Win.show_properties(std.sys.utf8_to_utf16_nul(s.targets()[0])) != 0
+            s.problem = if ok { "" } else { "Windows couldn't show the properties." }
+        }
         .All => {
             if !s.can_change() || s.things.is_empty() { return }
             for t in mut s.things { t.picked = true }
@@ -1202,8 +1320,9 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             s.view = view
             s.scroll_to(part * s.things.len().to_f32() * s.line() - view / 2.0)
         }
-        .Fit(view) => {
-            s.view = view
+        .Fit(area) => {
+            s.area = area
+            s.view = area.h
             s.scroll_to(s.y)
         }
         .SortBy(sort) => {
@@ -1273,7 +1392,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             s.refresh()
             s.rest()
         }
-        .Focus => cmds.focus(ui.key("root").child("main").child("head").child("search"))
+        .Focus => cmds.focus(ui.key("window").child("root").child("main").child("head").child("search"))
         .Scan(fast) => {
             if s.phase != .Idle { return }
             s.problem = ""

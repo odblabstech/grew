@@ -13,23 +13,32 @@ priv const MOST_CRUMBS: u64 = 4
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let l = look(mut v)
     let root = v.style(ui.Style { bg: .Some(l.t.bg), pad: ui.Insets.all(16.0) })
-    v.row("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
-        draw_side(s, l, mut v)
-        v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-            draw_head(s, l, mut v)
-            draw_tabs(s, l, mut v)
-            if !s.only_in.is_empty() { draw_actions(s, l, mut v) }
-            draw_problem(s, l, mut v)
-            if s.tab == .Growth && !s.searching {
-                draw_growth(s, l, mut v)
-            } else if s.tab == .Settings && !s.searching {
-                draw_settings(s, l, mut v)
-            } else if s.things.is_empty() {
-                draw_nothing(s, l, mut v)
-            } else {
-                draw_list(s, l, mut v)
+    // The menu lies over all the rest.
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        v.row("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+            draw_side(s, l, mut v)
+            v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                draw_head(s, l, mut v)
+                draw_tabs(s, l, mut v)
+                if !s.only_in.is_empty() { draw_actions(s, l, mut v) }
+                draw_problem(s, l, mut v)
+                if s.tab == .Growth && !s.searching {
+                    draw_growth(s, l, mut v)
+                } else if s.tab == .Settings && !s.searching {
+                    draw_settings(s, l, mut v)
+                } else if s.things.is_empty() {
+                    draw_nothing(s, l, mut v)
+                    v.on_input { move e => match e.kind {
+                        .Down { button, .. } => if button == .Right { .Take } else { .Pass }
+                        .Up { button } => if button == .Right { .Send(.RightClick(e.rect.x + e.x, e.rect.y + e.y, e.rect)) } else { .Pass }
+                        _ => .Pass
+                    } }
+                } else {
+                    draw_list(s, l, mut v)
+                }
             }
         }
+        draw_menu(s, l, mut v)
     }
     let none = ui.Mods {}
     v.key(.Backspace, none, .Back)
@@ -44,6 +53,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.End, none, .Edge(true))
     v.key(.Enter, none, .OpenPicked)
     v.key(.F { n: 5 }, none, .Reload)
+    v.key(.F { n: 10 }, ui.Mods { shift: true }, .MenuKey)
     v.key(.Char { ch: 'h' }, ui.Mods { ctrl: true }, .Hidden)
     v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .Hidden)
     v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Focus)
@@ -113,7 +123,7 @@ priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn undo_label(did: Did) -> str {
+pub fn undo_label(did: Did) -> str {
     match did {
         .MakeFolder => "Undo new folder"
         .Rename => "Undo rename"
@@ -313,7 +323,10 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
             }
             v.on_input { move e => match e.kind {
                 .Wheel { dy, .. } => .Send(.Wheel(dy, e.rect.h))
-                .Move => if std.f32.abs(e.rect.h - s.view) > 1.0 { .Send(.Fit(e.rect.h)) } else { .Pass }
+                .Move => if std.f32.abs(e.rect.h - s.view) > 1.0 || e.rect.y != s.area.y || e.rect.w != s.area.w { .Send(.Fit(e.rect)) } else { .Pass }
+                // On the way up, like Windows. Taking the press makes sure the release comes here.
+                .Down { button, .. } => if button == .Right { .Take } else { .Pass }
+                .Up { button } => if button == .Right { .Send(.RightClick(e.rect.x + e.x, e.rect.y + e.y, e.rect)) } else { .Pass }
                 _ => .Pass
             } }
             draw_track(s, l, mut v)

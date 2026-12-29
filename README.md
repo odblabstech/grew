@@ -52,8 +52,13 @@ Run `grew` with no arguments to open the window, or `grew --open FOLDER` to open
 | Alt+Up | up one folder |
 | Ctrl+H | show or hide hidden files |
 | F5 | read the folder again |
+| Right-click, Shift+F10 | menu for what is picked, or for the open folder |
 
-Opened like this, it never changes your files: it can't copy, move, rename or delete.
+The menu can also open a file with another program, copy its path, and show it in Windows Explorer or in
+Windows' Properties window.
+
+Opened like this, Grew never changes your files: it can't copy, move, rename or delete. What you do in those
+windows of Windows is up to you.
 
 ### Trying out changes
 

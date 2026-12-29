@@ -1,0 +1,78 @@
+/// The right-click menu: what it offers and where it opens.
+namespace grew
+
+priv fn has(items: Vec<MenuItem>, choice: Choice) -> bool {
+    for m in items { if m.choice == choice { return true } }
+    false
+}
+
+priv fn sample(only_in: str, picked: u64) -> State {
+    let things: Vec<Thing> = []
+    for i in 0..3 { things.push(Thing { name: "$i.txt", is_folder: i == 2, picked: i < picked }) }
+    State { only_in: only_in.clone(), things: move things, picked: .Some(0) }
+}
+
+test "without permission to change files the menu offers no changes" {
+    for on_line in [true, false] {
+        let s = sample("", 1)
+        s.clip_files = true
+        s.steps.push(Step { did: .Copy, trips: [] })
+        let items = menu_items(s, on_line)
+        for c in [Choice.Cut, .Copy, .Paste, .Rename, .Delete, .NewFolder, .Undo] { assert !has(items, c) }
+        for c in [Choice.CopyPath, .Properties, .Explorer] { assert has(items, c) }
+    }
+}
+
+test "the menu offers what fits what is picked" {
+    let one = menu_items(sample("C:\\play", 1), true)
+    for c in [Choice.Open, .OpenWith, .Cut, .Copy, .Rename, .Delete, .Properties] { assert has(one, c) }
+    assert !has(one, .Reveal) && !has(one, .Paste)
+    let two = menu_items(sample("C:\\play", 2), true)
+    for c in [Choice.Cut, .Copy, .Delete, .CopyPath] { assert has(two, c) }
+    for c in [Choice.Open, .OpenWith, .Rename, .Properties, .Explorer] { assert !has(two, c) }
+    assert menu_items(sample("C:\\play", 0), true).is_empty()
+
+    let folder = sample("C:\\play", 0)
+    folder.things[2].picked = true
+    assert !has(menu_items(folder, true), .OpenWith)
+
+    let found = sample("C:\\play", 1)
+    found.searching = true
+    assert has(menu_items(found, true), .Reveal)
+    assert menu_items(found, false).is_empty()
+
+    let busy = sample("C:\\play", 1)
+    busy.work = .Copy
+    assert !has(menu_items(busy, true), .Delete) && has(menu_items(busy, true), .Open)
+}
+
+test "paste and undo are offered only when there is something for them" {
+    let s = sample("C:\\play", 0)
+    assert !has(menu_items(s, false), .Paste) && !has(menu_items(s, false), .Undo) && has(menu_items(s, false), .NewFolder)
+    s.clip_files = true
+    s.steps.push(Step { did: .Delete, trips: [] })
+    assert has(menu_items(s, false), .Paste) && has(menu_items(s, false), .Undo)
+}
+
+test "the menu stays in the window" {
+    let area = ui.Rect.new(228.0, 200.0, 780.0, 480.0)
+    let points: Vec<(f32, f32)> = [(230.0, 201.0), (1000.0, 210.0), (240.0, 675.0), (1005.0, 678.0), (600.0, 440.0)]
+    for (x, y) in points {
+        let m = place_menu(menu_items(sample("C:\\play", 1), true), x, y, area)
+        assert m.x >= 0.0 && m.x + MENU_WIDTH <= 1030.0 && m.y >= 0.0 && m.y + 300.0 <= 700.0
+    }
+    // Next to the mouse when there is room.
+    let m = place_menu(menu_items(sample("C:\\play", 1), true), 300.0, 220.0, area)
+    assert m.x == 300.0 && m.y == 220.0
+}
+
+test "arrow keys go around the menu" {
+    let m = Menu { items: menu_items(sample("C:\\play", 1), true) }
+    let n = m.items.len()
+    m.step(false)
+    assert m.at == .Some(n - 1)
+    m.step(true)
+    assert m.at == .Some(0)
+    m.step(true)
+    assert m.at == .Some(1)
+}

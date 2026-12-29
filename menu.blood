@@ -1,0 +1,155 @@
+/// The right-click menu: what it offers, where it opens and what it looks like. It does nothing itself;
+/// each choice becomes the same message as its key or button.
+namespace grew
+
+pub const MENU_WIDTH: f32 = 250.0
+priv const MENU_LINE: f32 = 28.0
+/// A line between two groups, with the space around it.
+priv const MENU_GAP: f32 = 9.0
+priv const MENU_PAD: f32 = 5.0
+/// How far the list ends from the window's edges.
+priv const LIST_MARGIN: f32 = 18.0
+
+@derive(Copy, Eq)
+pub enum Choice {
+    Open, OpenWith, Reveal, Explorer, Cut, Copy, Paste, Rename, Delete
+    NewFolder, Undo, Hidden, Reload, CopyPath, Properties
+}
+
+pub struct MenuItem {
+    choice: Choice
+    label: str
+    /// The key that does the same.
+    key: str = ""
+    icon: str = ""
+    /// Starts a new group, with a line above it.
+    group: bool = false
+}
+
+/// Closed while it has no items.
+pub struct Menu {
+    items: Vec<MenuItem> = []
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// The item chosen with the arrow keys.
+    at: Option<u64> = .None
+}
+
+pub fn Menu.is_open(m: Menu) -> bool { !m.items.is_empty() }
+
+/// Moves the highlight, around the ends too.
+pub fn Menu.step(mut m: Menu, down: bool) {
+    let n = m.items.len()
+    if n == 0 { return }
+    m.at = .Some(match m.at {
+        .None => if down { 0 } else { n - 1 }
+        .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n }
+    })
+}
+
+/// What there is to do with the picked lines, or with the open folder when `on_line` is false.
+/// What can't be done now is left out.
+pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    let change = s.can_change()
+    let (n, _) = s.count_picked()
+    if !on_line {
+        // Results and large files are from all over the drive, so there is no folder to do things in.
+        if s.anywhere() || s.tab != .Browse || s.closed { return [] }
+        if change {
+            if s.clip_files { out.push(MenuItem { choice: .Paste, label: "Paste", key: "Ctrl+V", icon: "doc.on.clipboard" }) }
+            out.push(MenuItem { choice: .NewFolder, label: "New folder", key: "Ctrl+Shift+N", icon: "plus" })
+            if s.steps.len() > 0 { out.push(MenuItem { choice: .Undo, label: undo_label(s.steps[s.steps.len() - 1].did), key: "Ctrl+Z", icon: "arrow.uturn.backward" }) }
+        }
+        out.push(MenuItem { choice: .Reload, label: "Refresh", key: "F5", icon: "arrow.clockwise", group: true })
+        out.push(MenuItem { choice: .Hidden, label: if s.show_hidden { "Hide hidden files" } else { "Show hidden files" }, key: "Ctrl+H", icon: if s.show_hidden { "eye.slash" } else { "eye" } })
+        out.push(MenuItem { choice: .Explorer, label: "Open in Windows Explorer", icon: "arrow.up.right.square", group: true })
+        out.push(MenuItem { choice: .CopyPath, label: "Copy path", icon: "link" })
+        out.push(MenuItem { choice: .Properties, label: "Properties", icon: "info.circle" })
+        return move out
+    }
+    if n == 0 { return [] }
+    if n == 1 {
+        for t in s.things {
+            if !t.picked { continue }
+            out.push(MenuItem { choice: .Open, label: "Open", key: "Enter", icon: if t.is_folder { "folder" } else { file_icon(t.name) } })
+            if !t.is_folder { out.push(MenuItem { choice: .OpenWith, label: "Open with…", icon: "ellipsis" }) }
+        }
+        if s.anywhere() { out.push(MenuItem { choice: .Reveal, label: "Show in its folder", icon: "folder" }) }
+        out.push(MenuItem { choice: .Explorer, label: "Show in Windows Explorer", icon: "arrow.up.right.square" })
+    }
+    if change {
+        out.push(MenuItem { choice: .Cut, label: "Cut", key: "Ctrl+X", group: true })
+        out.push(MenuItem { choice: .Copy, label: "Copy", key: "Ctrl+C", icon: "doc.on.doc" })
+        if n == 1 { out.push(MenuItem { choice: .Rename, label: "Rename", key: "F2", icon: "pencil" }) }
+        out.push(MenuItem { choice: .Delete, label: "Delete", key: "Del", icon: "trash" })
+    }
+    out.push(MenuItem { choice: .CopyPath, label: if n == 1 { "Copy path" } else { "Copy ${grouped(n)} paths" }, icon: "link", group: true })
+    if n == 1 { out.push(MenuItem { choice: .Properties, label: "Properties", icon: "info.circle" }) }
+    move out
+}
+
+/// Opens the menu at a point of the window, or to the other side of it where it wouldn't fit.
+/// `area` is where the list is, which tells where the window ends.
+pub fn place_menu(move items: Vec<MenuItem>, x: f32, y: f32, area: ui.Rect) -> Menu {
+    let tall = items.len().to_f32() * MENU_LINE + 2.0 * MENU_PAD
+    for i in 0..items.len() { if i > 0 && items[i].group { tall += MENU_GAP } }
+    let right = area.right() + LIST_MARGIN
+    let bottom = area.bottom() + LIST_MARGIN
+    let left = if x + MENU_WIDTH > right { std.num.max(x - MENU_WIDTH, 4.0) } else { x }
+    let top = if y + tall > bottom { std.num.max(std.num.min(y, bottom) - tall, 4.0) } else { y }
+    Menu { items: move items, x: left, y: top }
+}
+
+pub fn draw_menu(s: State, l: Look, mut v: ui.View<Msg>) {
+    if !s.menu.is_open() { return }
+    let over = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("menu", ui.Box { h: .Fill, style: over }) { mut v =>
+        // The list's own keys don't work under this.
+        let none = ui.Mods {}
+        v.key(.Escape, none, .CloseMenu)
+        v.key(.Up, none, .MenuStep(false))
+        v.key(.Down, none, .MenuStep(true))
+        v.key(.Enter, none, .MenuEnter)
+        // A click beside the menu closes it, and a right-click there opens another.
+        v.rect("back", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseMenu)
+        v.on_input { move e => match e.kind {
+            .Down { button, .. } => if button == .Right { .Take } else { .Pass }
+            .Up { button } => if button == .Right { .Send(.RightClick(e.x, e.y, s.area)) } else { .Pass }
+            _ => .Pass
+        } }
+        v.decorative()
+        let at = v.style(ui.Style { pad: ui.Insets { left: s.menu.x, top: s.menu.y, right: 0.0, bottom: 0.0 } })
+        v.col("place", ui.Box { h: .Fill, style: at }) { mut v =>
+            let ground = ui.Color.over_srgb(l.t.surface, l.t.text, 0.05)
+            let panel = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(ground), radius: 8.0, border_w: 1.0, border: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.18))
+                pad: ui.Insets.all(MENU_PAD), shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.35
+            })
+            let row = ui.Style { radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), hover_bg: .Some(ui.Color.over_srgb(ground, l.t.text, 0.09)) }
+            let plain = v.style(row)
+            let lit = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(ground, l.t.accent, 0.35)), ..row })
+            let line = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.14)) })
+            let label = v.style(ui.Style { font: ui.Font.sized(13.0, 0) })
+            v.col("panel", ui.Box { w: .Fixed(MENU_WIDTH), style: panel }) { mut v =>
+                for i in 0..s.menu.items.len() {
+                    let m = s.menu.items[i]
+                    if i > 0 && m.group {
+                        v.col_ix(1000 + i, ui.Box { h: .Fixed(MENU_GAP), justify: .Center }) { mut v =>
+                            v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+                        }
+                    }
+                    v.row_ix(i, ui.Box { h: .Fixed(MENU_LINE), align: .Center, gap: 10.0, style: if s.menu.at == .Some(i) { lit } else { plain } }) { mut v =>
+                        v.on_click(.Choose(i))
+                        v.describe_click_label(m.label)
+                        // The library has no scissors, so cutting has no icon.
+                        if m.icon.is_empty() { v.spacer("icon", .Fixed(14.0), .Fixed(14.0)) } else { mark(mut v, "icon", m.icon, 14.0, l.t.muted) }
+                        v.text_box("label", m.label, .Fill, .Hug, label)
+                        if !m.key.is_empty() { v.text("key", m.key, l.small) }
+                    }
+                }
+            }
+        }
+    }
+}

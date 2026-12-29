@@ -33,6 +33,10 @@ pub shareable extern service Win {
     fn final_path(handle: u64, @ptr mut out: [u16], len: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
     /// Reads the files on the clipboard: how many units their paths need, filled in when that fits.
     fn clip_files(@ptr mut out: [u16], room: u32, mut cut: i32) -> u32 = "grew_clip_get"
+    fn clip_text(@ptr text: [u16], units: u32) -> i32 = "grew_clip_text"
+    fn show_in_explorer(@ptr path: [u16]) -> i32 = "grew_show_in_explorer"
+    fn show_properties(@ptr path: [u16]) -> i32 = "grew_show_properties"
+    fn open_with(@ptr path: [u16]) -> i32 = "grew_open_with"
     /// Goes up each time any app puts something on the clipboard.
     fn clip_number() -> u32 = "GetClipboardSequenceNumber"
     fn clip_has(format: u32) -> i32 = "IsClipboardFormatAvailable"
@@ -88,6 +92,7 @@ pub fn open_file(path: str, folder: str) -> bool needs { Win } {
     if code == 31 { code = Win.shell_in(0, std.sys.utf8_to_utf16_nul("openas"), file, none, start, 1) }
     code > 32
 }
+
 
 /// Opens a whole drive for raw reading, such as `\\.\C:`. Windows allows it only for administrators.
 pub fn open_drive(letter: u16) -> Option<u64> needs { Win } {

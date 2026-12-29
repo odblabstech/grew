@@ -398,6 +398,26 @@ int32_t grew_clip_set(const uint16_t *list, uint32_t units, int32_t cut) {
     return ok;
 }
 
+// Puts text on the clipboard. `units` counts the last NUL too.
+int32_t grew_clip_text(const uint16_t *text, uint32_t units) {
+    HWND h = NULL;
+    EnumThreadWindows(GetCurrentThreadId(), find_window, (LPARAM)&h);
+    HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, (size_t)units * sizeof(WCHAR));
+    void *into = block ? GlobalLock(block) : NULL;
+    BOOL ok = FALSE;
+    if (into) {
+        memcpy(into, text, (size_t)units * sizeof(WCHAR));
+        GlobalUnlock(block);
+        if (open_clipboard(h)) {
+            ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, block);
+            if (ok) block = NULL;
+            CloseClipboard();
+        }
+    }
+    if (block) GlobalFree(block);
+    return ok;
+}
+
 // Reads the paths of files on the clipboard. Returns how many units they need, and fills `out` when
 // that fits. 0 means there are no files.
 uint32_t grew_clip_get(uint16_t *out, uint32_t room, int32_t *cut) {
