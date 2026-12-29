@@ -138,9 +138,16 @@ priv fn draw_scan(s: State, l: Look, mut v: ui.View<Msg>) {
             .Removing => "Removing the permission…"
             .Scanning => "Reading $DRIVE… ${s.seconds} s"
         }
-        v.text("info", now, l.small)
-        let label = if s.phase != .Idle && s.phase != .Removing { "Scanning…" } else if s.shot.is_some() { "Scan again" } else { "Scan" }
-        ui.kit.button(mut v, "scan", label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.phase != .Idle }, .Dark, .Scan(true))
+        if s.shot.is_some() {
+            v.row("state", ui.Box { h: .Fixed(TOOL), align: .Center }) { mut v =>
+                v.text_box("info", now, .Fill, .Hug, l.small)
+                tool(s, l, mut v, "scan", Tool { label: "Scan again", icon: "arrow.clockwise", off: s.phase != .Idle, quiet: true }, .Scan(true))
+            }
+        } else {
+            // Without a scan Grew knows no sizes, so this one may draw the eye.
+            v.text("info", now, l.small)
+            ui.kit.button(mut v, "scan", if s.phase == .Idle || s.phase == .Removing { "Scan" } else { "Scanning…" }, ui.kit.ButtonStyle { kind: .Primary, disabled: s.phase != .Idle }, .Dark, .Scan(true))
+        }
         if s.phase == .Idle && !s.ready { v.text("ask", "Windows will ask once.", l.small) }
         let here = s.tab == .Settings && !s.searching
         v.row("settings", ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if here { l.picked } else { l.open } }) { mut v =>
