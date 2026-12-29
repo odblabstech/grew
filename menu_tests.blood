@@ -76,3 +76,10 @@ test "arrow keys go around the menu" {
     m.step(true)
     assert m.at == .Some(1)
 }
+
+test "files are told apart by the ending of their name" {
+    let same: Vec<(str, str)> = [("a.JPG", "b.png"), ("a.mp3", "b.flac"), ("a.pdf", "B.PDF"), ("a.docx", "b.txt"), ("x.tar.gz", "b.zip"), ("a.py", "b.json")]
+    for (a, b) in same { assert kind_of(a).icon == kind_of(b).icon && kind_of(a).icon != "doc" }
+    assert kind_of("song.mp3").icon != kind_of("film.mp4").icon
+    for plain in ["README", "pdf", ".pdf", "a.", "a.b c", "a.unknown", ""] { assert kind_of(plain).icon == "doc" }
+}

@@ -72,7 +72,7 @@ pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
     if n == 1 {
         for t in s.things {
             if !t.picked { continue }
-            out.push(MenuItem { choice: .Open, label: "Open", key: "Enter", icon: if t.is_folder { "folder" } else { file_icon(t.name) } })
+            out.push(MenuItem { choice: .Open, label: "Open", key: "Enter", icon: if t.is_folder { "folder" } else { kind_of(t.name).icon } })
             if !t.is_folder { out.push(MenuItem { choice: .OpenWith, label: "Open with…", icon: "ellipsis" }) }
         }
         if s.anywhere() { out.push(MenuItem { choice: .Reveal, label: "Show in its folder", icon: "folder" }) }

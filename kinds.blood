@@ -1,0 +1,35 @@
+/// The kinds of files that are told apart in lists, by the ending of their name.
+namespace grew
+
+pub struct Kind {
+    icon: str
+    /// Its colour, or none for the soft grey of other files.
+    ink: Option<u32> = .None
+    /// Endings in small letters, between spaces.
+    endings: str = ""
+}
+
+priv const KINDS: [Kind; 9] = [
+    Kind { icon: "photo", ink: .Some(0x5eead4), endings: " jpg jpeg png gif webp heic heif bmp tif tiff svg ico avif psd raw cr2 nef arw dng " }
+    Kind { icon: "waveform.badge.plus", ink: .Some(0xf9a8d4), endings: " mp3 flac wav m4a aac ogg opus wma mid aiff " }
+    Kind { icon: "video", ink: .Some(0xc4b5fd), endings: " mp4 mkv mov avi webm wmv m4v mpg mpeg 3gp " }
+    Kind { icon: PDF_ICON, ink: .Some(0xfca5a5), endings: " pdf " }
+    Kind { icon: TEXT_ICON, ink: .Some(0x93c5fd), endings: " txt md doc docx odt rtf log epub " }
+    Kind { icon: SHEET_ICON, ink: .Some(0x86efac), endings: " xls xlsx xlsm ods csv tsv " }
+    Kind { icon: SLIDES_ICON, ink: .Some(0xfdba74), endings: " ppt pptx odp key " }
+    Kind { icon: ZIP_ICON, ink: .Some(0xe0c38c), endings: " zip 7z rar tar gz xz bz2 zst tgz cab iso jar " }
+    Kind { icon: "macwindow", ink: .None, endings: " exe msi appx msix com scr apk " }
+]
+priv const CODE: Kind = Kind {
+    icon: "chevron.left.forwardslash.chevron.right", ink: .Some(0x7dd3fc)
+    endings: " blood c h cpp hpp cs java kt rs go py js ts jsx tsx html css scss json xml yml yaml toml ini sh ps1 bat cmd php rb swift lua sql vue svelte ipynb "
+}
+priv const OTHER: Kind = Kind { icon: "doc" }
+
+pub fn kind_of(name: str) -> Kind {
+    let tail = stem(name)
+    if tail + 1 >= name.len() { return OTHER }
+    let ending = " ${name[tail + 1..].lower()} "
+    for k in KINDS { if k.endings.contains(ending) { return k.clone() } }
+    if CODE.endings.contains(ending) { CODE } else { OTHER }
+}

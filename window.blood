@@ -160,8 +160,9 @@ pub struct State {
     switching: bool = false
     /// The saved scans, for people.
     history: str = ""
-    /// Bytes free on the drive, or 0.
+    /// Bytes free on the drive, and all there are, or 0.
     free: u64 = 0
+    whole: u64 = 0
     phase: Phase = .Idle
     /// Scans can run without asking Windows.
     ready: bool = false
@@ -683,9 +684,10 @@ priv fn State.rest(mut s: State) {
 /// Looks for changes on the drive, and takes them in.
 priv fn State.follow(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if s.phase != .Idle { return }
-    let free = free_bytes()
+    let (free, whole) = drive_room()
     if size(free) != size(s.free) { s.news = true }
     s.free = free
+    s.whole = whole
     // The daily scan ran while the window was open.
     let result = stamp(TASK_RESULT)
     if result != 0 && result != s.seen_result {
@@ -1581,10 +1583,10 @@ priv fn State.check_daily(mut s: State) needs { Win } {
     s.switching = false
 }
 
-/// What the user can still store on the drive, or 0 when Windows doesn't say.
-priv fn free_bytes() -> u64 needs { Win } {
+/// What the user can still store on the drive and what it holds in all, or 0 when Windows doesn't say.
+priv fn drive_room() -> (u64, u64) needs { Win } {
     let (free, whole, unused): (u64, u64, u64) = (0, 0, 0)
-    if Win.free_space(std.sys.utf8_to_utf16_nul("$DRIVE\\"), mut free, mut whole, mut unused) == 0 { 0 } else { free }
+    if Win.free_space(std.sys.utf8_to_utf16_nul("$DRIVE\\"), mut free, mut whole, mut unused) == 0 { (0, 0) } else { (free, whole) }
 }
 
 /// The account the task will run as, PC\name.
@@ -1613,7 +1615,8 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     let asked = folder.replace("/", "\\")
     while asked.ends_with("\\") { asked = asked[0..asked.len() - 1].clone() }
     let place = if !asked.is_empty() { move asked } else if places.is_empty() { DRIVE.clone() } else { places[0].path.clone() }
-    let s = State { dir: history_dir(), user: account(), ready: scanner_ready(), daily: daily_on(), free: free_bytes(), places: move places, place: move place, only_in: only_in.clone() }
+    let (free, whole) = drive_room()
+    let s = State { dir: history_dir(), user: account(), ready: scanner_ready(), daily: daily_on(), free, whole, places: move places, place: move place, only_in: only_in.clone() }
     s.preview = preview_wanted(s.dir)
     s.load_last()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()

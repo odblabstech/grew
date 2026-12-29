@@ -6,6 +6,13 @@ pub const CUT_ICON: str = "grew.cut"
 pub const RENAME_ICON: str = "grew.rename"
 pub const NEW_FOLDER_ICON: str = "grew.new-folder"
 pub const PANE_ICON: str = "grew.pane"
+pub const DRIVE_ICON: str = "grew.drive"
+pub const ZIP_ICON: str = "grew.zip"
+/// These are the page of other files with something on it.
+pub const PDF_ICON: str = "grew.pdf"
+pub const TEXT_ICON: str = "grew.text"
+pub const SHEET_ICON: str = "grew.sheet"
+pub const SLIDES_ICON: str = "grew.slides"
 
 /// Boxes by their left, top, width and height.
 priv const RENAME_BOXES: [(f32, f32, f32, f32); 9] = [
@@ -19,6 +26,23 @@ priv const FOLDER_BOXES: [(f32, f32, f32, f32); 8] = [
     (1.0, 3.0, 1.0, 10.0), (2.0, 13.0, 6.0, 1.0)
     // The plus.
     (11.0, 9.0, 1.0, 5.0), (9.0, 11.0, 5.0, 1.0)
+]
+
+priv const ZIP_BOXES: [(f32, f32, f32, f32); 6] = [
+    // The teeth, and the pull below them.
+    (7.0, 2.0, 1.0, 1.0), (8.0, 3.0, 1.0, 1.0), (7.0, 4.0, 1.0, 1.0), (8.0, 5.0, 1.0, 1.0), (7.0, 6.0, 1.0, 1.0)
+    (7.0, 8.0, 2.0, 3.0)
+]
+/// A page with a folded corner. Putting boxes over the library's own page took 4.5 MB more.
+priv const PAGE_BOXES: [(f32, f32, f32, f32); 9] = [
+    (4.0, 1.0, 5.0, 1.0), (3.0, 2.0, 1.0, 12.0), (4.0, 14.0, 8.0, 1.0), (12.0, 5.0, 1.0, 9.0)
+    (9.0, 2.0, 1.0, 1.0), (10.0, 3.0, 1.0, 1.0), (11.0, 4.0, 1.0, 1.0)
+    (8.0, 2.0, 1.0, 3.0), (9.0, 5.0, 3.0, 1.0)
+]
+priv const TEXT_BOXES: [(f32, f32, f32, f32); 3] = [(5.0, 7.0, 6.0, 1.0), (5.0, 9.0, 6.0, 1.0), (5.0, 11.0, 4.0, 1.0)]
+priv const SHEET_BOXES: [(f32, f32, f32, f32); 6] = [
+    (5.0, 7.0, 6.0, 1.0), (5.0, 9.0, 6.0, 1.0), (5.0, 11.0, 6.0, 1.0)
+    (5.0, 8.0, 1.0, 3.0), (7.0, 8.0, 1.0, 3.0), (10.0, 8.0, 1.0, 3.0)
 ]
 
 priv const BLADE_STEPS: u64 = 10
@@ -49,6 +73,23 @@ pub fn draw_own(mut v: ui.View<Msg>, key: str, symbol: str, ink: ui.Color) -> bo
             for i in 0..RENAME_BOXES.len() { box(mut v, i, RENAME_BOXES[i], full) }
         } else if symbol == NEW_FOLDER_ICON {
             for i in 0..FOLDER_BOXES.len() { box(mut v, i, FOLDER_BOXES[i], full) }
+        } else if symbol == DRIVE_ICON {
+            box(mut v, 0, (1.0, 5.0, 14.0, 6.0), v.style(ui.Style { radius: 2.0, border_w: 1.0, border: .Some(ink) }))
+            box(mut v, 1, (11.0, 7.0, 2.0, 2.0), full)
+        } else if symbol == ZIP_ICON {
+            box(mut v, 10, (2.0, 1.0, 12.0, 14.0), v.style(ui.Style { radius: 2.5, border_w: 1.0, border: .Some(ink) }))
+            for i in 0..ZIP_BOXES.len() { box(mut v, i, ZIP_BOXES[i], full) }
+        } else if symbol != PANE_ICON {
+            for i in 0..PAGE_BOXES.len() { box(mut v, 10 + i, PAGE_BOXES[i], full) }
+            if symbol == TEXT_ICON {
+                for i in 0..TEXT_BOXES.len() { box(mut v, i, TEXT_BOXES[i], full) }
+            } else if symbol == SHEET_ICON {
+                for i in 0..SHEET_BOXES.len() { box(mut v, i, SHEET_BOXES[i], full) }
+            } else if symbol == SLIDES_ICON {
+                box(mut v, 0, (5.0, 7.0, 6.0, 5.0), v.style(ui.Style { border_w: 1.0, border: .Some(ink) }))
+            } else {
+                box(mut v, 0, (5.0, 8.0, 6.0, 4.0), v.style(ui.Style { radius: 1.0, bg: .Some(ink) }))
+            }
         } else {
             box(mut v, 0, (1.0, 2.0, 14.0, 12.0), v.style(ui.Style { radius: 2.5, border_w: 1.0, border: .Some(ink) }))
             box(mut v, 1, (9.0, 3.0, 1.0, 10.0), full)

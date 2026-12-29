@@ -240,8 +240,8 @@ pub fn find_places() -> Vec<Place> needs { Win } {
         out.push(Place { name: "Downloads", path: "$home\\Downloads", icon: "arrow.down.circle" })
         out.push(Place { name: "Documents", path: special_folder(5), icon: "doc" })
         out.push(Place { name: "Pictures", path: special_folder(0x27), icon: "photo" })
-        out.push(Place { name: "Music", path: special_folder(0x0D), icon: "speaker.wave.2" })
-        out.push(Place { name: "Videos", path: special_folder(0x0E), icon: "play.fill" })
+        out.push(Place { name: "Music", path: special_folder(0x0D), icon: "waveform.badge.plus" })
+        out.push(Place { name: "Videos", path: special_folder(0x0E), icon: "video" })
     }
     out.retain { p => !p.path.is_empty() }
     let drives = Win.drives()
@@ -249,7 +249,7 @@ pub fn find_places() -> Vec<Place> needs { Win } {
         if drives & (1u32 << i) != 0 {
             let from = i.to_u64()
             let letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[from..from + 1].clone()
-            out.push(Place { name: "Drive $letter:", path: "$letter:", icon: "circle.lefthalf.filled" })
+            out.push(Place { name: "Drive $letter:", path: "$letter:", icon: DRIVE_ICON })
         }
     }
     move out

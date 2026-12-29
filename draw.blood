@@ -99,14 +99,6 @@ pub fn grouped(n: u64) -> str {
     move out
 }
 
-/// The icon for a file, by its extension.
-pub fn file_icon(name: str) -> str {
-    let low = name.lower()
-    for e in [".mp4", ".mkv", ".mov", ".avi", ".webm", ".mp3", ".flac", ".wav"] { if low.ends_with(e) { return "play.fill" } }
-    for e in [".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".psd", ".raw"] { if low.ends_with(e) { return "photo" } }
-    "doc"
-}
-
 pub fn mark(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: ui.Color) {
     if !draw_own(mut v, key, symbol, color) { v.icon(key, symbol, ui.Size { w: side, h: side }, ui.IconSpec { pt_size: side, tint: .Color { color } }) }
     v.decorative()

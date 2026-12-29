@@ -113,7 +113,7 @@ priv fn draw_side(s: State, l: Look, mut v: ui.View<Msg>) {
             let target = s.drops_on(.Side(i.to_u32()))
             v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if target { l.target } else if here { l.picked } else { l.open } }) { mut v =>
                 v.on_click(.Go(p.path.clone()))
-                mark(mut v, "icon", p.icon, 15.0, if here { l.t.accent } else { l.t.muted })
+                mark(mut v, "icon", p.icon, 16.0, if here { l.t.accent } else { l.t.muted })
                 v.text_box("name", p.name, .Fill, .Hug, if here { l.name } else { l.file })
             }
         }
@@ -127,7 +127,14 @@ priv fn draw_scan(s: State, l: Look, mut v: ui.View<Msg>) {
     v.col("scan", ui.Box { gap: 8.0 }) { mut v =>
         if s.shot is .Some(shot) {
             v.text("total", "$DRIVE  ${size(if s.live.current && s.total > 0 { s.total } else { shot.rows[0].total })}", l.title)
-            v.text("files", if s.free > 0 { "${size(s.free)} free" } else { "${grouped(shot.files)} files" }, l.small)
+            if s.whole > 0 {
+                // It turns red when less than a tenth is free.
+                let full = 1.0 - s.free.to_f32() / s.whole.to_f32()
+                bar(mut v, l, SIDE_WIDTH - 8.0, full, if full > 0.9 { l.t.accent } else { ui.Color.over_srgb(l.t.bg, l.t.text, 0.55) })
+                v.text("files", "${size(s.free)} free of ${size(s.whole)}", l.small)
+            } else {
+                v.text("files", "${grouped(shot.files)} files", l.small)
+            }
         }
         let now = match s.phase {
             .Idle => if s.live.current {
@@ -152,7 +159,7 @@ priv fn draw_scan(s: State, l: Look, mut v: ui.View<Msg>) {
         let here = s.tab == .Settings && !s.searching
         v.row("settings", ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if here { l.picked } else { l.open } }) { mut v =>
             v.on_click(.Show(.Settings))
-            mark(mut v, "icon", "gearshape", 15.0, if here { l.t.accent } else { l.t.muted })
+            mark(mut v, "icon", "gearshape", 16.0, if here { l.t.accent } else { l.t.muted })
             v.text_box("name", "Settings", .Fill, .Hug, if here { l.name } else { l.file })
         }
     }
@@ -352,8 +359,9 @@ priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
             } }
         }
         v.describe(0, t.name)
-        let ink = if faded || !t.is_folder { l.t.muted } else { l.folder }
-        mark(mut v, "icon", if t.is_link { "arrow.up.right.square" } else if t.is_folder { "folder.fill" } else { file_icon(t.name) }, 16.0, ink)
+        let kind = if t.is_link { Kind { icon: "arrow.up.right.square" } } else if t.is_folder { Kind { icon: "folder.fill" } } else { kind_of(t.name) }
+        let ink = if faded { l.t.muted } else if t.is_folder { l.folder } else if kind.ink is .Some(rgb) { ui.Color.from_rgb(rgb, 1.0) } else { l.t.muted }
+        mark(mut v, "icon", kind.icon, 16.0, ink)
         v.col("name", ui.Box { gap: 1.0 }) { mut v =>
             v.text("n", shorten(t.name, name_room(s)), if faded { l.faded } else if t.is_folder { l.name } else { l.file })
             if anywhere { v.text("p", shorten(t.folder, name_room(s) * 5 / 4), l.small) }
