@@ -10,6 +10,8 @@ Early work: expect rough edges. Blood's Windows support is experimental too.
 ## What it does
 
 - Browses folders with their sizes. Double-click opens a file.
+- Shows what is in the picked file next to the list: pictures, text and code, the first page of a PDF, and
+  a frame of a video.
 - Copies, moves, renames and deletes to the Recycle Bin, also by dragging, with undo. It leaves Windows'
   and programs' folders alone.
 - Keeps up by itself: new, renamed, moved and deleted files show up within about a second, in folders,
@@ -53,11 +55,25 @@ Run `grew` with no arguments to open the window, or `grew --open FOLDER` to open
 | Backspace, Alt+Left / Alt+Right | back / forward |
 | Alt+Up | up one folder |
 | Ctrl+H | show or hide hidden files |
+| Alt+P | show or hide the preview |
 | F5 | read the folder again |
 | Right-click, Shift+F10 | menu for what is picked, or for the open folder |
 
 The menu can also open a file with another program, copy its path, and show it in Windows Explorer or in
 Windows' Properties window.
+
+### Preview
+
+Pick a file and its preview appears on the right, with its size in pixels, length or number of pages. Windows' own
+readers do the work, so what else can be shown, such as HEIC photos or a cover of an Office file, depends on
+what is installed. Text shows its first 64 KB; scroll with the mouse wheel.
+
+A hidden second Grew opens the file and hands over only pixels or text, so a broken file can't harm the window.
+It may take 10 seconds for a file, and goes away after 15 seconds without work. On the test PC a 12-megapixel
+photo took about 50 ms and a PDF about 250 ms.
+
+The preview only reads. It doesn't download files that are only online, and Grew keeps nothing of what it
+shows. For videos and such, Windows may keep a small picture in its own store, as it does for Windows Explorer.
 
 ### Changing files
 

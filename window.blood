@@ -63,6 +63,8 @@ pub enum Msg {
     OpenWith, Explorer, CopyPath, Properties
     /// The mouse pulls at a line, lets go of it, and Escape ends the drag.
     Pull(u32), LetGo, StopDrag
+    /// Shows or hides the preview, and scrolls its text.
+    Preview, PreviewWheel(f32)
 }
 
 @derive(Copy)
@@ -104,6 +106,12 @@ pub struct State {
     area: ui.Rect = ui.Rect.zero()
     menu: Menu = Menu {}
     drag: Drag = Drag {}
+    /// The preview is turned on, what it shows, and what it is waiting for.
+    preview: bool = false
+    peek: Peek = Peek {}
+    asked: Asked = Asked {}
+    /// The picture in the preview, as the UI library knows it.
+    picture: ui.ImageId = ui.ImageId.none()
     /// The scroll bar is being dragged.
     dragging: bool = false
     /// While this isn't blank, its results replace the open tab.
@@ -1255,7 +1263,7 @@ priv fn keeps_menu(msg: Msg) -> bool {
 priv fn keeps_question(msg: Msg) -> bool {
     match msg {
         .Typed | .Yes | .No | .Tick | .Recheck | .Ask => true
-        .Wheel | .Fit | .Thumb | .Drop | .LetGo | .StopDrag => true
+        .Wheel | .Fit | .Thumb | .Drop | .LetGo | .StopDrag | .Preview | .PreviewWheel => true
         _ => false
     }
 }
@@ -1293,6 +1301,13 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
         .Pull(i) => s.pull(i)
         .LetGo => s.drag.pulled = false
         .StopDrag => Win.drag_stop()
+        .PreviewWheel(dy) => s.scroll_preview(dy)
+        .Preview => {
+            s.preview = !s.preview
+            keep_preview(s.dir, s.preview)
+            // The mouse tells how wide the list really is; until it moves, this is as good.
+            if s.area.w > 0.0 { s.area.w += if s.preview { -PREVIEW_WIDTH - PREVIEW_GAP } else { PREVIEW_WIDTH + PREVIEW_GAP } }
+        }
         .MenuKey => s.open_menu_here()
         .MenuStep(down) => s.menu.step(down)
         // Handled above, where the menu still is.
@@ -1561,14 +1576,14 @@ priv fn account() -> str needs { std.sys.Env } {
 
 /// Opens the window, in the user's own folder unless another is given, and stays until it is closed.
 /// `only_in` says where files can be changed; see `change.blood`.
-pub fn run_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+pub fn run_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let code = show_window(folder, only_in)
     // Leaving now would break off a copy halfway. Windows shows how far it is in a window of its own.
     while work_end().is_none() { std.time.sleep(std.time.millis(50)) }
     code
 }
 
-priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     // Drawing in software skips loading the graphics driver: less memory, and it opens sooner.
     let _ = Win.set_env(std.sys.utf8_to_utf16_nul("BLOOD_UI_PREFER_WARP"), std.sys.utf8_to_utf16_nul("1"))
     // Smoothing letters in grey, like newer Windows apps do. Colour would take three more copies of all
@@ -1579,14 +1594,15 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.Win
     while asked.ends_with("\\") { asked = asked[0..asked.len() - 1].clone() }
     let place = if !asked.is_empty() { move asked } else if places.is_empty() { DRIVE.clone() } else { places[0].path.clone() }
     let s = State { dir: history_dir(), user: account(), ready: scanner_ready(), daily: daily_on(), free: free_bytes(), places: move places, place: move place, only_in: only_in.clone() }
+    s.preview = preview_wanted(s.dir)
     s.load_last()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let looked: u64 = 0
     loop {
-        r.set_idle_wait_ms(if s.busy { 1 } else if s.drag.over || s.drag.going { 30 } else if s.work != .Nothing { 50 } else { 1000 })
+        r.set_idle_wait_ms(if s.busy { 1 } else if s.asked.question != 0 { 8 } else if s.drag.over || s.drag.going { 30 } else if s.work != .Nothing { 50 } else { 1000 })
         let more = r.next(mut s, { s, mut shell =>
-            shell.window(ui.app.MAIN, "Grew", 1040.0, 700.0)
+            shell.window(ui.app.MAIN, "Grew", 1200.0, 700.0)
             if s.phase != .Idle { shell.every("tick", std.time.millis(100), .Tick) }
         }, { _, s, mut v => draw(s, mut v) }) { mut s, move msg, mut cmds =>
             update(mut s, move msg, mut cmds)
@@ -1599,6 +1615,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.Win
             let h = look_at_drag()
             if h.phase != 0 || s.drag.over || s.drag.going { s.follow_drag(h, find_areas(mut r, s)) }
         }
+        show_preview(mut r, mut s)
         if s.busy || std.perf.now_ns() - looked >= 950_000_000 {
             looked = std.perf.now_ns()
             s.follow()
@@ -1612,6 +1629,22 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.Win
     0
 }
 
+/// Keeps the preview up with what is picked.
+priv fn show_preview(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { Viewer, ui.WindowHost } {
+    let picture = s.picture
+    s.follow_preview { pixels, w, h =>
+        let _ = r.with_window(ui.app.MAIN) { mut sh => picture = sh.replace_image(picture, pixels, w, h) }
+        !picture.is_none()
+    }
+    s.picture = picture
+    if s.preview || s.picture.is_none() { return }
+    // Turned off: its memory goes back.
+    let _ = r.with_window(ui.app.MAIN) { mut sh => sh.release_image(picture) }
+    s.picture = ui.ImageId.none()
+    s.peek = Peek {}
+    s.asked = Asked {}
+}
+
 /// Where the list, the sidebar's folders and the parts of the path are drawn now.
 priv fn find_areas(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) -> Areas {
     let out = Areas {}
@@ -1623,8 +1656,8 @@ priv fn find_areas(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) -> Areas {
         let main = root.child("main")
         let none = ui.Rect.zero()
         // An empty folder has no list.
-        let list = w.session.scene.rect_of(main.child("frame").child("body"))
-        out.list = list ?? w.session.scene.rect_of(main.child("empty")) ?? none
+        let list = w.session.scene.rect_of(main.child("middle").child("frame").child("body"))
+        out.list = list ?? w.session.scene.rect_of(main.child("middle").child("empty")) ?? none
         for i in 0..s.places.len() { out.side.push(w.session.scene.rect_of(root.child("side").index(i)) ?? none) }
         for i in 0..s.place.split("\\").len() { out.crumbs.push(w.session.scene.rect_of(main.child("head").child("crumbs").index(i)) ?? none) }
     }

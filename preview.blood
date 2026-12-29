@@ -1,0 +1,296 @@
+/// The panel beside the list that shows what is in the picked file. `preview.c` reads the file, in a hidden
+/// copy of this program, and only gives back pixels or text.
+namespace grew
+
+pub shareable extern service Viewer {
+    /// How many pixels 96 points take on the window's screen.
+    fn dpi() -> i32 = "grew_preview_dpi"
+    /// Asks for a preview in this many pixels at most. Gives the question's number, or 0.
+    fn ask(@ptr path: [u16], w: u32, h: u32) -> u32 = "grew_preview_ask"
+    /// Not 0 when the answer to that question is there. `out` needs room for `ANSWER` numbers.
+    fn look(question: u32, @ptr mut out: [u32]) -> i32 = "grew_preview_look"
+    fn take(@ptr mut out: [u8], room: u32) -> u32 = "grew_preview_take"
+    /// The number of the helper's process, or 0. For tests.
+    fn helper() -> u32 = "grew_preview_helper"
+    /// The same as asking, but right here and without the helper. For tests.
+    fn now(@ptr path: [u16], w: u32, h: u32, @ptr mut out: [u32]) -> i32 = "grew_preview_now"
+}
+
+pub const PREVIEW_WIDTH: f32 = 300.0
+/// The space between the list and the panel.
+pub const PREVIEW_GAP: f32 = 12.0
+priv const PREVIEW_PAD: f32 = 14.0
+/// The most room a picture gets, in points.
+priv const ROOM_W: f32 = 272.0
+priv const ROOM_H: f32 = 400.0
+priv const TEXT_LINE: f32 = 15.0
+/// How many letters fit next to each other, all being equally wide.
+priv const TEXT_WIDTH: u64 = 40
+priv const MOST_LINES: u64 = 4000
+priv const ANSWER: u64 = 10
+/// A file that takes longer than this says so.
+priv const SLOW_NS: u64 = 400_000_000
+/// Its presence means the user turned the preview off.
+priv const PREVIEW_OFF: str = "preview.off"
+
+@derive(Copy, Eq)
+pub enum Shows { Nothing, Picture, Text, Icon, Online, Closed }
+
+/// What the panel knows about a file.
+pub struct Peek {
+    /// The file it is about, and when that was last changed.
+    path: str = ""
+    stamp: u64 = 0
+    shows: Shows = .Nothing
+    /// In points.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// The real size in pixels, or 0.
+    full_w: u32 = 0
+    full_h: u32 = 0
+    seconds: u32 = 0
+    pages: u32 = 0
+    /// There is more text than this.
+    more: bool = false
+    lines: Vec<str> = []
+    /// How far down the text is, in points.
+    y: f32 = 0.0
+}
+
+/// What the helper was asked last. `question` is 0 once it answered.
+pub struct Asked { path: str = "", stamp: u64 = 0, question: u32 = 0, since: u64 = 0, slow: bool = false }
+
+pub fn preview_wanted(dir: str) -> bool needs { Win } { !is_there("$dir\\$PREVIEW_OFF") }
+
+pub fn keep_preview(dir: str, on: bool) needs { std.sys.Fs } {
+    // When this fails, the choice just isn't remembered.
+    if on {
+        let _ = try std.sys.Fs.remove("$dir\\$PREVIEW_OFF")
+    } else {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.write("$dir\\$PREVIEW_OFF", [])
+    }
+}
+
+/// Whether the panel is on screen.
+pub fn State.previewing(s: State) -> bool { s.preview && (s.anywhere() || s.tab == .Browse) }
+
+/// The line the panel is about: the only one that is picked.
+pub fn State.previewed(s: State) -> Option<u64> {
+    if !s.previewing() { return .None }
+    let found: Option<u64> = .None
+    for i in 0..s.things.len() {
+        if !s.things[i].picked { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+/// Changes when the file does.
+priv fn stamp_of(t: Thing) -> u64 { (t.size << 32) ^ (t.size >> 32) ^ t.changed.to_u64() }
+
+/// Asks about the picked file and takes in the answer. `keep` gets a picture's pixels and size; it returns
+/// false when it can't keep them.
+pub fn State.follow_preview(mut s: State, keep: |[u8], u64, u64| -> bool) needs { Viewer } {
+    if s.previewed() is .Some(i) {
+        let stamp = stamp_of(s.things[i])
+        let path = s.path_of(i)
+        if !s.things[i].is_folder && (path != s.asked.path || stamp != s.asked.stamp) {
+            let dpi = Viewer.dpi().to_f32()
+            let question = Viewer.ask(std.sys.utf8_to_utf16_nul(path), (ROOM_W * dpi / 96.0).to_u32(), (ROOM_H * dpi / 96.0).to_u32())
+            s.asked = Asked { path: move path, stamp, question, since: std.perf.now_ns() }
+        }
+    }
+    if s.asked.question == 0 { return }
+    let answer = Vec.filled<u32>(ANSWER, 0)
+    if Viewer.look(s.asked.question, mut answer) == 0 {
+        if !s.asked.slow && std.perf.now_ns() - s.asked.since > SLOW_NS {
+            s.asked.slow = true
+            s.news = true
+        }
+        return
+    }
+    let bytes = Vec.filled<u8>(std.num.max(answer[9], 1).to_u64(), 0)
+    let got = Viewer.take(mut bytes, answer[9]).to_u64()
+    let p = read_answer(answer, bytes.view_of()[0..got], Viewer.dpi().to_f32())
+    if p.shows == .Picture || p.shows == .Icon {
+        if !keep(bytes.view_of()[0..got], answer[2].to_u64(), answer[3].to_u64()) { p.shows = .Nothing }
+    }
+    // The same file a moment later: stay where the user was reading.
+    if s.peek.path == s.asked.path { p.y = s.peek.y }
+    p.path = s.asked.path.clone()
+    p.stamp = s.asked.stamp
+    s.asked.question = 0
+    s.peek = move p
+    s.news = true
+}
+
+/// Makes sense of the ten numbers from `preview.c` and what came with them.
+pub fn read_answer(answer: [u32], bytes: [u8], dpi: f32) -> Peek {
+    let shows: Shows = match answer[1] { 1 => .Picture, 2 => .Text, 3 => .Icon, 4 => .Online, 5 => .Closed, _ => .Nothing }
+    Peek {
+        shows, full_w: answer[4], full_h: answer[5], seconds: answer[6], pages: answer[7], more: answer[8] != 0
+        w: answer[2].to_f32() * 96.0 / dpi, h: answer[3].to_f32() * 96.0 / dpi
+        lines: if shows == .Text { wrap_text(std.text.from_utf8_lossy(bytes), TEXT_WIDTH) } else { [] }
+    }
+}
+
+/// Whether a letter takes the room of two, as Chinese and Japanese ones and most small pictures do.
+priv fn is_broad(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0x1F300 && c <= 0x1FAFF) || (c >= 0x20000 && c <= 0x3FFFD)
+}
+
+/// Letters that only steer how text is shown; they could make it look like something else.
+priv fn is_steering(c: u32) -> bool { (c < 32 && c != '\n' && c != '\t') || c == 127 || (c >= 0x200E && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF }
+
+/// Cuts text into lines of at most `width` letters, between words where it can.
+pub fn wrap_text(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    // How wide the line is, and where its last word begins.
+    let (used, word, word_used): (u64, u64, u64) = (0, 0, 0)
+    for c in text.chars() {
+        if out.len() >= MOST_LINES { return move out }
+        if c == '\n' {
+            out.push(std.mem.take(mut line))
+            used = 0
+            word = 0
+            continue
+        }
+        if is_steering(c) { continue }
+        let wide: u64 = if c == '\t' { 4 - used % 4 } else if is_broad(c) { 2 } else { 1 }
+        if used + wide > width {
+            let whole = std.mem.take(mut line)
+            // A very long word is cut, and so is one that would leave most of the line empty.
+            if c != ' ' && c != '\t' && word > 0 && word_used * 2 > width {
+                line = whole[word..].clone()
+                used -= word_used
+                whole = whole[0..word].clone()
+            } else {
+                used = 0
+            }
+            out.push(move whole)
+            word = 0
+            word_used = 0
+            if c == ' ' || c == '\t' { continue }
+        }
+        if c == '\t' { for _ in 0..wide { line.push(" ") } } else { line.push_char(c) }
+        used += wide
+        if c == ' ' || c == '\t' {
+            word = line.len()
+            word_used = used
+        }
+    }
+    if !line.is_empty() { out.push(move line) }
+    move out
+}
+
+priv fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `3:07`, or `1:02:03` from an hour.
+pub fn play_time(seconds: u32) -> str {
+    let (h, m, sec) = (seconds / 3600, seconds / 60 % 60, seconds % 60)
+    if h > 0 { "$h:${two(m)}:${two(sec)}" } else { "$m:${two(sec)}" }
+}
+
+/// What kind of thing it is, how large, and what the preview found out if that is about this file.
+pub fn facts(t: Thing, k: Peek, mine: bool) -> str {
+    let parts: Vec<str> = []
+    let end = stem(t.name)
+    if t.is_link {
+        parts.push("Link to a folder")
+    } else if t.is_folder {
+        parts.push("Folder")
+    } else if end + 1 < t.name.len() && t.name.len() - end <= 9 {
+        parts.push(t.name[end + 1..].upper())
+    } else {
+        parts.push("File")
+    }
+    if t.sized { parts.push(file_size(t.size)) }
+    if mine {
+        if k.full_w > 0 && k.full_h > 0 { parts.push("${k.full_w} × ${k.full_h}") }
+        if k.seconds > 0 { parts.push(play_time(k.seconds)) }
+        if k.pages > 0 { parts.push(if k.pages == 1 { "1 page" } else { "${k.pages} pages" }) }
+    }
+    std.text.join(parts, "  ·  ")
+}
+
+/// How many points of text the panel has room for. The list next to it says how tall it is.
+priv fn text_room(s: State) -> f32 { std.num.max(s.view - 90.0, 5.0 * TEXT_LINE) }
+
+pub fn State.scroll_preview(mut s: State, by: f32) {
+    s.peek.y = std.num.clamp(s.peek.y + by, 0.0, std.num.max(s.peek.lines.len().to_f32() * TEXT_LINE - text_room(s), 0.0))
+}
+
+pub fn draw_preview(s: State, l: Look, picture: ui.ImageId, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(l.t.surface), radius: 10.0, border_w: 1.0, border: .Some(l.t.border), pad: ui.Insets.all(PREVIEW_PAD), clip_children: true })
+    v.col("preview", ui.Box { w: .Fixed(PREVIEW_WIDTH), h: .Fill, gap: 12.0, style: card }) { mut v =>
+        let .Some(i) = s.previewed() else {
+            let (n, bytes) = s.count_picked()
+            say(if n > 1 { "${grouped(n)} things, ${file_size(bytes)}" } else { "Pick a file to see it here." }, l, mut v)
+            return
+        }
+        let t = s.things[i]
+        let mine = s.peek.path == s.path_of(i)
+        v.col("about", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("name", shorten(t.name, 90), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
+            v.text("facts", facts(t, s.peek, mine), l.muted)
+            if !t.when.is_empty() { v.text("when", "Changed ${t.when}", l.muted) }
+        }
+        if t.is_folder {
+            v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => mark(mut v, "icon", "folder.fill", 72.0, l.folder) }
+            return
+        }
+        if !mine {
+            if s.asked.slow && s.asked.question != 0 { say("Opening…", l, mut v) }
+            return
+        }
+        match s.peek.shows {
+            .Picture => {
+                v.col("middle", ui.Box { align: .Center }) { mut v =>
+                    v.image("picture", ui.Size { w: s.peek.w, h: s.peek.h }, picture)
+                    v.describe_image("Preview of ${t.name}")
+                }
+            }
+            .Text => {
+                if s.peek.lines.is_empty() {
+                    say("This file is empty.", l, mut v)
+                    return
+                }
+                draw_text(s, l, mut v)
+            }
+            .Icon => {
+                v.col("middle", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+                    v.image("picture", ui.Size { w: s.peek.w, h: s.peek.h }, picture)
+                    v.decorative()
+                    // Of music there is nothing to see, but how long it plays is told above.
+                    if s.peek.seconds == 0 { v.text("why", "No preview for this kind of file.", l.muted) }
+                }
+            }
+            .Online => say("This file is only online. Grew doesn't download files to show them.", l, mut v)
+            .Closed => say("Windows doesn't let Grew read this file now.", l, mut v)
+            .Nothing => say("No preview for this file.", l, mut v)
+        }
+    }
+}
+
+priv fn draw_text(s: State, l: Look, mut v: ui.View<Msg>) {
+    let code = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let from = std.num.min((s.peek.y / TEXT_LINE).to_u64(), s.peek.lines.len() - 1)
+    let end = std.num.min(from + (text_room(s) / TEXT_LINE).to_u64() + 2, s.peek.lines.len())
+    v.col("text", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in from..end { v.row_ix(i, ui.Box { h: .Fixed(TEXT_LINE), align: .Center }) { mut v => v.text("line", s.peek.lines[i], code) } }
+        if end == s.peek.lines.len() && s.peek.more { v.text("more", "Only the beginning is shown.", l.small) }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.PreviewWheel(dy))
+        _ => .Pass
+    } }
+}
+
+/// One sentence in the middle of the panel.
+priv fn say(text: str, l: Look, mut v: ui.View<Msg>) {
+    let middle = v.style(ui.Style { color: .Some(l.t.muted), font: ui.Font.aligned(12.5, 0, .Center) })
+    v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("say", text, middle) }
+}

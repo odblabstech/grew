@@ -7,6 +7,8 @@ priv const SIZE_WIDTH: f32 = 80.0
 priv const DATE_WIDTH: f32 = 125.0
 priv const ACTION_WIDTH: f32 = 28.0
 priv const TRACK_WIDTH: f32 = 12.0
+/// The width of the lines in a new window without the preview.
+priv const FIRST_WIDTH: f32 = 936.0
 /// How many folders of a long path are shown.
 priv const MOST_CRUMBS: u64 = 4
 
@@ -26,15 +28,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     draw_growth(s, l, mut v)
                 } else if s.tab == .Settings && !s.searching {
                     draw_settings(s, l, mut v)
-                } else if s.things.is_empty() {
-                    draw_nothing(s, l, mut v)
-                    v.on_input { move e => match e.kind {
-                        .Down { button, .. } => if button == .Right { .Take } else { .Pass }
-                        .Up { button } => if button == .Right { .Send(.RightClick(e.rect.x + e.x, e.rect.y + e.y, e.rect)) } else { .Pass }
-                        _ => .Pass
-                    } }
                 } else {
-                    draw_list(s, l, mut v)
+                    v.row("middle", ui.Box { h: .Fill, gap: PREVIEW_GAP }) { mut v =>
+                        if s.things.is_empty() { draw_nothing(s, l, mut v) } else { draw_list(s, l, mut v) }
+                        if s.previewing() { draw_preview(s, l, s.picture, mut v) }
+                    }
                 }
             }
         }
@@ -56,6 +54,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.F { n: 10 }, ui.Mods { shift: true }, .MenuKey)
     v.key(.Char { ch: 'h' }, ui.Mods { ctrl: true }, .Hidden)
     v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .Hidden)
+    v.key(.Char { ch: 'p' }, ui.Mods { opt: true }, .Preview)
     v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Focus)
     v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Focus)
     if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.question != .Nothing { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
@@ -255,6 +254,9 @@ priv fn draw_tabs(s: State, l: Look, mut v: ui.View<Msg>) {
         if s.tab == .Browse || s.searching {
             ui.kit.button(mut v, "hidden", if s.show_hidden { "Hide hidden" } else { "Show hidden" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Hidden)
         }
+        if s.anywhere() || s.tab == .Browse {
+            ui.kit.button(mut v, "preview", if s.preview { "Hide preview" } else { "Preview" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Preview)
+        }
     }
 }
 
@@ -299,6 +301,11 @@ priv fn draw_nothing(s: State, l: Look, mut v: ui.View<Msg>) {
     } else {
         draw_empty("folder", "This folder is empty", if s.show_hidden { "" } else { "Hidden files aren't shown." }, l, mut v, s.drops_on(.Here))
     }
+    v.on_input { move e => match e.kind {
+        .Down { button, .. } => if button == .Right { .Take } else { .Pass }
+        .Up { button } => if button == .Right { .Send(.RightClick(e.rect.x + e.x, e.rect.y + e.y, e.rect)) } else { .Pass }
+        _ => .Pass
+    } }
 }
 
 /// A column's name. Clicking it sorts by that column, and again turns the order around.
@@ -320,7 +327,7 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
                 v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
                 draw_column(s, l, "name", "Name", .Fill, .Name, false, mut v)
                 draw_column(s, l, "changed", "Changed", .Fixed(DATE_WIDTH), .Changed, false, mut v)
-                draw_column(s, l, "size", "Size", .Fixed(BAR_WIDTH + SIZE_WIDTH + 12.0), .Size, true, mut v)
+                draw_column(s, l, "size", "Size", .Fixed(if s.previewing() { SIZE_WIDTH } else { BAR_WIDTH + SIZE_WIDTH + 12.0 }), .Size, true, mut v)
                 v.spacer("track", .Fixed(TRACK_WIDTH), .Fixed(1.0))
             }
         }
@@ -370,6 +377,23 @@ priv fn draw_track(s: State, l: Look, mut v: ui.View<Msg>) {
     } }
 }
 
+/// How wide the list was drawn last, or will be in a new window.
+priv fn list_width(s: State) -> f32 {
+    if s.area.w > 0.0 { s.area.w } else { FIRST_WIDTH - if s.previewing() { PREVIEW_WIDTH + PREVIEW_GAP } else { 0.0 } }
+}
+
+/// How many letters of a name fit in a line. With the preview open there is less room, so the bars go, and
+/// in lists from all over the drive the dates; the preview has them.
+pub fn name_room(s: State) -> u64 {
+    let used = 20.0 + 16.0 + 12.0 + SIZE_WIDTH + 12.0
+    if s.shows_dates() { used += DATE_WIDTH + 12.0 }
+    if !s.previewing() { used += BAR_WIDTH + 12.0 }
+    if s.anywhere() { used += ACTION_WIDTH + 12.0 }
+    std.num.clamp((list_width(s) - used) / 7.6, 12.0, 120.0).to_u64()
+}
+
+priv fn State.shows_dates(s: State) -> bool { !s.anywhere() || (s.searching && !s.previewing()) }
+
 priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
     let t = s.things[i]
     let anywhere = s.anywhere()
@@ -389,13 +413,15 @@ priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
         let ink = if faded || !t.is_folder { l.t.muted } else { l.folder }
         mark(mut v, "icon", if t.is_link { "arrow.up.right.square" } else if t.is_folder { "folder.fill" } else { file_icon(t.name) }, 16.0, ink)
         v.col("name", ui.Box { gap: 1.0 }) { mut v =>
-            v.text("n", shorten(t.name, 44), if faded { l.faded } else if t.is_folder { l.name } else { l.file })
-            if anywhere { v.text("p", shorten(t.folder, 54), l.small) }
+            v.text("n", shorten(t.name, name_room(s)), if faded { l.faded } else if t.is_folder { l.name } else { l.file })
+            if anywhere { v.text("p", shorten(t.folder, name_room(s) * 5 / 4), l.small) }
         }
-        if !anywhere || s.searching { v.text_box("when", t.when, .Fixed(DATE_WIDTH), .Hug, l.muted) }
+        if s.shows_dates() { v.text_box("when", t.when, .Fixed(DATE_WIDTH), .Hug, l.muted) }
         let part = t.size.to_f32() / s.largest.to_f32()
         // A thinner bar couldn't be seen anyway.
-        if t.sized && part > 0.005 {
+        if s.previewing() {
+            // No bar.
+        } else if t.sized && part > 0.005 {
             bar(mut v, l, BAR_WIDTH, part, l.t.accent)
         } else {
             v.spacer("bar", .Fixed(BAR_WIDTH), .Fixed(6.0))

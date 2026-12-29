@@ -54,6 +54,8 @@ pub shareable extern service Win {
     fn drop_answer(effect: i32, @ptr name: [u16]) -> () = "grew_drop_answer"
     fn drop_close() -> () = "grew_drop_close"
     fn drag_stop() -> () = "grew_drag_stop"
+    /// Makes previews until the window that started this copy is done with it. See `preview.c`.
+    fn preview_serve() -> i32 = "grew_preview_serve"
     fn drives() -> u32 = "GetLogicalDrives"
     fn free_space(@ptr folder: [u16], mut free: u64, mut whole: u64, mut unused: u64) -> i32 = "GetDiskFreeSpaceExW"
     /// The same as `shell`, starting in a folder.

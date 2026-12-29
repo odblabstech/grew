@@ -44,10 +44,10 @@ priv fn report(t: Tree, by_table: bool, ms: u64) -> str {
 
 /// `grew` opens the window, and `grew --open FOLDER` opens it there. `grew PATH [--walk] [--threads N] [--save FILE]` scans and prints the
 /// result, or saves it for the window. `grew --daily` is what the daily task runs. --install USER and
-/// --uninstall are for the window's use. `grew --test-changes FOLDER` can change files only in
+/// --uninstall are for the window's use, and so is --preview. `grew --test-changes FOLDER` can change files only in
 /// that folder, which must hold a file called `grew-test-folder.txt`.
 pub fn main() -> u8 {
-    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { std.sys.Host, Win, Writer, Viewer, std.tasks.PoolTasks, ui.WindowHost } {
         let args = std.os.args()
         if args.is_empty() { return run_window("", EVERYWHERE) }
         if args[0] == "--open" && args.len() == 2 { return run_window(args[1], EVERYWHERE) }
@@ -56,6 +56,7 @@ pub fn main() -> u8 {
             if only_in.is_empty() { return 3 }
             return run_window(only_in, only_in)
         }
+        if args[0] == "--preview" && args.len() == 1 { return if Win.preview_serve() != 0 { 0 } else { 1 } }
         if args[0] == "--install" && args.len() == 2 { return if install(args[1]) { 0 } else { 1 } }
         if args[0] == "--daily" { return if run_daily() { 0 } else { 1 } }
         if args[0] == "--uninstall" { return if uninstall() { 0 } else { 1 } }

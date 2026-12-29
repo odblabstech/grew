@@ -1,0 +1,171 @@
+/// The preview: cutting text into lines, what is told about a file, and reading files of several kinds.
+namespace grew
+
+test "text is cut between words, and long words anywhere" {
+    assert wrap_text("one two three", 8) == ["one two ", "three"]
+    assert wrap_text("one two", 7) == ["one two"]
+    // The space that doesn't fit is the end of the line.
+    assert wrap_text("one two three", 7) == ["one two", "three"]
+    assert wrap_text("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+    // Moving the long word down would leave the first line nearly empty.
+    assert wrap_text("a bcdefghijkl", 6) == ["a bcde", "fghijk", "l"]
+    assert wrap_text("a\n\nb\r\n", 9) == ["a", "", "b"]
+    assert wrap_text("", 9).is_empty()
+    assert wrap_text("a\tb", 9) == ["a   b"]
+    assert wrap_text("ñandú é", 5) == ["ñandú", "é"]
+    // Chinese letters are twice as wide.
+    assert wrap_text("漢字漢字", 5) == ["漢字", "漢字"]
+    // Letters that turn text around or can't be seen are left out.
+    assert wrap_text("ab\u{202e}cd\u{1b}e", 9) == ["abcde"]
+    // Every line fits and nothing gets lost, however wide the panel is.
+    let text = "the quick brown fox jumps over a remarkably-long-hyphenated-word and then rests"
+    for width in 1..90 {
+        let all = ""
+        for l in wrap_text(text, width) {
+            assert l.len() <= width
+            all.push(l)
+        }
+        assert all.replace(" ", "") == text.replace(" ", "")
+    }
+    let long = ""
+    for _ in 0..9000 { long.push("x\n") }
+    assert wrap_text(long, 9).len() == 4000
+}
+
+test "facts about a file are short" {
+    assert play_time(7) == "0:07" && play_time(187) == "3:07" && play_time(3723) == "1:02:03"
+    let photo = Thing { name: "a.b.jpg", size: 2048 }
+    assert facts(photo, Peek { full_w: 40, full_h: 30 }, true) == "JPG  ·  2 KB  ·  40 × 30"
+    // What is known about another file isn't told here.
+    assert facts(photo, Peek { full_w: 40, full_h: 30 }, false) == "JPG  ·  2 KB"
+    assert facts(Thing { name: "x.pdf", size: 1 }, Peek { pages: 1 }, true) == "PDF  ·  1 B  ·  1 page"
+    assert facts(Thing { name: "Makefile", size: 1 }, Peek {}, true) == "File  ·  1 B"
+    assert facts(Thing { name: ".gitignore", size: 1 }, Peek {}, true) == "File  ·  1 B"
+    assert facts(Thing { name: "x.y", is_folder: true, sized: false }, Peek {}, true) == "Folder"
+}
+
+test "the preview is about the one picked line, and only next to a list" {
+    let things: Vec<Thing> = [Thing { name: "a" }, Thing { name: "b" }, Thing { name: "c" }]
+    let s = State { things: move things, preview: true }
+    assert s.previewed().is_none()
+    s.things[1].picked = true
+    assert s.previewed() == .Some(1)
+    s.tab = .Settings
+    assert s.previewed().is_none() && !s.previewing()
+    s.tab = .Files
+    assert s.previewed() == .Some(1)
+    s.things[2].picked = true
+    assert s.previewed().is_none() && s.previewing()
+    s.things[2].picked = false
+    s.preview = false
+    assert s.previewed().is_none()
+}
+
+test "names get the room that is left" {
+    let s = State {}
+    let wide = name_room(s)
+    s.preview = true
+    assert name_room(s) < wide && name_room(s) > 40
+    s.area = ui.Rect.new(0.0, 0.0, 300.0, 400.0)
+    assert name_room(s) == 12
+    s.area = ui.Rect.new(0.0, 0.0, 3000.0, 400.0)
+    assert name_room(s) == 120
+}
+
+test "the text can't be scrolled out of sight" {
+    let s = State { view: 400.0 }
+    for _ in 0..100 { s.peek.lines.push("x") }
+    s.scroll_preview(-50.0)
+    assert s.peek.y == 0.0
+    s.scroll_preview(1.0e6)
+    assert s.peek.y > 1000.0 && s.peek.y < 1500.0
+    s.peek.lines.truncate(3)
+    s.scroll_preview(10.0)
+    assert s.peek.y == 0.0
+}
+
+/// Makes a preview without the helper.
+priv fn peek_at(path: str) -> Peek needs { Viewer } {
+    let answer = Vec.filled<u32>(10, 0)
+    assert Viewer.now(std.sys.utf8_to_utf16_nul(path), 272, 400, mut answer) != 0
+    let bytes = Vec.filled<u8>(std.num.max(answer[9], 1).to_u64(), 0)
+    let got = Viewer.take(mut bytes, answer[9]).to_u64()
+    assert got == answer[9].to_u64()
+    // It is handed over only once.
+    assert Viewer.take(mut bytes, answer[9]) == 0
+    read_answer(answer, bytes.view_of()[0..got], 96.0)
+}
+
+/// A picture of `w` by `h` in the simplest format Windows knows.
+priv fn small_bmp(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = ['B', 'M']
+    let row = (w * 3 + 3) / 4 * 4
+    for n in [54 + row * h, 0, 54, 40, w, h, 0x0018_0001, 0, row * h, 0, 0, 0, 0] { out.push_u32_le(n) }
+    for _ in 0..row * h { out.push(200) }
+    move out
+}
+
+test "files of several kinds are read, and none is changed" {
+    provide { std.sys.Host, Win, Viewer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        let put = "$dir\\plain.txt"
+        std.sys.write_text(put, "Hola, ¿qué tal?\nBien.\n")?
+        let p = peek_at(put)
+        assert p.shows == .Text && p.lines == ["Hola, ¿qué tal?", "Bien."] && !p.more
+        assert std.sys.Fs.read_text(put)? == "Hola, ¿qué tal?\nBien.\n"
+
+        std.sys.Fs.write("$dir\\mark.txt", [0xEF, 0xBB, 0xBF, 'h', 'i'])?
+        assert peek_at("$dir\\mark.txt").lines == ["hi"]
+        std.sys.Fs.write("$dir\\wide.txt", [0xFF, 0xFE, 'h', 0, 0xF1, 0])?
+        assert peek_at("$dir\\wide.txt").lines == ["hñ"]
+        std.sys.Fs.write("$dir\\other.txt", [0xFE, 0xFF, 0, 'h', 0, 0xF1])?
+        assert peek_at("$dir\\other.txt").lines == ["hñ"]
+        std.sys.Fs.write("$dir\\empty", [])?
+        let none = peek_at("$dir\\empty")
+        assert none.shows == .Text && none.lines.is_empty()
+
+        // Only the start is read. The last letter there is cut in two, so it is left out.
+        let long = "x"
+        for _ in 0..40_000 { long.push("é") }
+        std.sys.write_text("$dir\\long.txt", long)?
+        let start = peek_at("$dir\\long.txt")
+        let letters: u64 = 0
+        for l in start.lines { for c in l.chars() { if c == 'é' { letters += 1 } else { assert c == 'x' } } }
+        assert start.more && letters == 32_767
+
+        std.sys.Fs.write("$dir\\a.bmp", small_bmp(544, 100))?
+        let picture = peek_at("$dir\\a.bmp")
+        assert picture.shows == .Picture && picture.full_w == 544 && picture.full_h == 100 && picture.w == 272.0 && picture.h == 50.0
+        // It goes by what is in the file, not by its name.
+        std.sys.Fs.write("$dir\\a.txt", small_bmp(4, 2))?
+        let tiny = peek_at("$dir\\a.txt")
+        assert tiny.shows == .Picture && tiny.w == 4.0 && tiny.h == 2.0
+
+        // These claim to be something they aren't.
+        for f in ["bad.pdf", "bad.png", "bad.jpg", "bad.mp4", "bad.lnk", "bad"] {
+            std.sys.Fs.write("$dir\\$f", [0x25, 'P', 'D', 'F', '-', '1', 0, 0, 0xFF, 0xD8, 0xFF, 0, 1, 2, 3])?
+            let bad = peek_at("$dir\\$f")
+            assert bad.shows == .Icon || bad.shows == .Nothing
+            // Afterwards nothing holds on to the file.
+            std.sys.Fs.remove("$dir\\$f")?
+        }
+        assert peek_at("$dir\\not there").shows == .Closed
+        assert peek_at(dir).shows == .Closed
+        assert peek_at("\\\\.\\C:").shows != .Text
+    }
+}
+
+test "the choice to hide the preview is kept" {
+    provide { std.sys.Host, Win } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path().replace("/", "\\")}\\new"
+        assert preview_wanted(dir)
+        keep_preview(dir, false)
+        assert !preview_wanted(dir)
+        keep_preview(dir, true)
+        assert preview_wanted(dir)
+    }
+}
