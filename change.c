@@ -1,0 +1,338 @@
+// Copies, moves and recycles files with Windows' own IFileOperation, and passes files through the
+// clipboard. In C because Windows offers the first only as COM objects, which Blood can't call yet.
+//
+// Windows asks the user about files with the same name, and shows how far a long copy is.
+#define COBJMACROS
+#include <windows.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { IDLE = 0, WORKING = 1, ENDED = 2 };
+enum { RECYCLE = 1, COPY = 2, MOVE = 3 };
+// Where `counts` keeps what happened.
+enum { ERASED = 0, NO_BIN = 1, REFUSED = 2, STOPPED = 3, FAILED = 4, SKIPPED = 5, COUNTS = 6 };
+enum { LONGEST = 32768 };
+// The user told Windows to leave a file out. It counts as a success.
+#define USER_SKIPPED ((HRESULT)0x00270005L)
+
+// One at a time: `state` is WORKING while the thread below owns the others.
+static volatile LONG state = IDLE;
+static uint32_t counts[COUNTS];
+static int32_t kind;
+static BOOL keep_both;
+static WCHAR *paths;  // Each ends with a NUL, and the last with two.
+static WCHAR *dest;
+static WCHAR *fence;  // Nothing outside this folder may change. It is a real path, without links.
+static DWORD clip;    // Which clipboard the files came from.
+
+// Whether a folder really is the fence or in it, after following every link on the way.
+static BOOL folder_inside(const WCHAR *folder) {
+    static WCHAR real[LONGEST];
+    HANDLE h = CreateFileW(folder, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD n = GetFinalPathNameByHandleW(h, real, LONGEST, 0);
+    CloseHandle(h);
+    size_t f = wcslen(fence);
+    if (n == 0 || n >= LONGEST || f == 0 || n < f + 4 || wcsncmp(real, L"\\\\?\\", 4) != 0) return FALSE;
+    return wcsncmp(real + 4, fence, f) == 0 && (real[4 + f] == 0 || real[4 + f] == L'\\');
+}
+
+// The same for a shell item, or for the folder it is in.
+static BOOL item_inside(IShellItem *item, BOOL parent) {
+    WCHAR *path = NULL;
+    if (!item || FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)) || !path) return FALSE;
+    WCHAR *end = parent ? wcsrchr(path, L'\\') : NULL;
+    if (end) *end = 0;
+    BOOL ok = (!parent || end) && folder_inside(path);
+    CoTaskMemFree(path);
+    return ok;
+}
+
+typedef IFileOperationProgressSink Sink;
+
+static HRESULT allow(BOOL ok) {
+    if (ok) return S_OK;
+    counts[REFUSED]++;
+    return E_ABORT;
+}
+
+static HRESULT STDMETHODCALLTYPE query(Sink *me, REFIID id, void **out) {
+    if (IsEqualIID(id, &IID_IUnknown) || IsEqualIID(id, &IID_IFileOperationProgressSink)) {
+        *out = me;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+// There is only one and it is never freed, so nothing is counted.
+static ULONG STDMETHODCALLTYPE add_ref(Sink *me) { (void)me; return 2; }
+static ULONG STDMETHODCALLTYPE release(Sink *me) { (void)me; return 1; }
+static HRESULT STDMETHODCALLTYPE nothing(Sink *me) { (void)me; return S_OK; }
+static HRESULT STDMETHODCALLTYPE finish(Sink *me, HRESULT hr) { (void)me; (void)hr; return S_OK; }
+static HRESULT STDMETHODCALLTYPE progress(Sink *me, UINT all, UINT now) { (void)me; (void)all; (void)now; return S_OK; }
+
+#ifdef TRY
+#include <stdio.h>
+static void tell(const char *what, DWORD f, IShellItem *item, IShellItem *to, HRESULT hr) {
+    WCHAR *a = NULL, *b = NULL;
+    if (item) IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &a);
+    if (to) IShellItem_GetDisplayName(to, SIGDN_FILESYSPATH, &b);
+    printf("  %s flags %lx hr %lx  %ls -> %ls\n", what, f, hr, a ? a : L"-", b ? b : L"-");
+    fflush(stdout);
+}
+#else
+#define tell(what, f, item, to, hr) ((void)0)
+#endif
+
+// Windows tells about each thing just before it changes it, also those deep in a folder.
+static HRESULT STDMETHODCALLTYPE pre_rename(Sink *me, DWORD f, IShellItem *i, LPCWSTR n) {
+    (void)me; (void)f; (void)n;
+    tell("pre-rename", f, i, NULL, 0);
+    return allow(item_inside(i, TRUE));
+}
+static HRESULT STDMETHODCALLTYPE post_rename(Sink *me, DWORD f, IShellItem *i, LPCWSTR n, HRESULT hr, IShellItem *c) {
+    (void)me; (void)f; (void)i; (void)n; (void)hr; (void)c; return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE pre_move(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n) {
+    (void)me; (void)f; (void)n;
+    tell("pre-move", f, i, to, 0);
+    return allow(kind == MOVE && item_inside(i, TRUE) && item_inside(to, FALSE));
+}
+static HRESULT STDMETHODCALLTYPE pre_copy(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n) {
+    (void)me; (void)f; (void)i; (void)n;
+    tell("pre-copy", f, i, to, 0);
+    return allow(kind != RECYCLE && item_inside(to, FALSE));
+}
+static HRESULT STDMETHODCALLTYPE post_put(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n, HRESULT hr, IShellItem *c) {
+    (void)me; (void)f; (void)i; (void)to; (void)n; (void)c;
+    tell("post-copy/move", f, i, to, hr);
+    if (hr == USER_SKIPPED) counts[SKIPPED]++;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE pre_new(Sink *me, DWORD f, IShellItem *to, LPCWSTR n) {
+    (void)me; (void)f; (void)n;
+    tell("pre-new", f, NULL, to, 0);
+    return allow(item_inside(to, FALSE));
+}
+static HRESULT STDMETHODCALLTYPE post_new(Sink *me, DWORD f, IShellItem *to, LPCWSTR n, LPCWSTR t, DWORD a, HRESULT hr, IShellItem *c) {
+    (void)me; (void)f; (void)to; (void)n; (void)t; (void)a; (void)hr; (void)c; return S_OK;
+}
+
+// Windows erases for good what it can't recycle, in two cases:
+// - The place has no Recycle Bin. Windows says so in `pre_delete`, and we stop it there.
+// - The thing is too large. `pre_delete` isn't told (tried on Windows 11), so FOF_WANTNUKEWARNING must
+//   stay: with it Windows asks the user first, and without it the file is silently gone.
+static HRESULT STDMETHODCALLTYPE pre_delete(Sink *me, DWORD flags, IShellItem *item) {
+    (void)me;
+    tell("pre-delete", flags, item, NULL, 0);
+    if (kind == RECYCLE && !(flags & TSF_DELETE_RECYCLE_IF_POSSIBLE)) {
+        counts[NO_BIN]++;
+        return E_ABORT;
+    }
+    return allow(item_inside(item, TRUE));
+}
+static HRESULT STDMETHODCALLTYPE post_delete(Sink *me, DWORD flags, IShellItem *item, HRESULT hr, IShellItem *in_bin) {
+    (void)me; (void)flags; (void)item;
+    tell(in_bin ? "post-delete (in bin)" : "post-delete (not in bin)", flags, item, NULL, hr);
+    if (kind == RECYCLE && SUCCEEDED(hr) && !in_bin) counts[ERASED]++;
+    return S_OK;
+}
+
+static IFileOperationProgressSinkVtbl calls = {
+    query, add_ref, release, nothing, finish, pre_rename, post_rename, pre_move, post_put,
+    pre_copy, post_put, pre_delete, post_delete, pre_new, post_new, progress, nothing, nothing, nothing,
+};
+static Sink sink = { .lpVtbl = &calls };
+
+static HRESULT add(IFileOperation *op, const WCHAR *path, IShellItem *to) {
+    IShellItem *item = NULL;
+    HRESULT hr = SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item);
+    if (FAILED(hr)) return hr;
+    if (kind == RECYCLE) hr = IFileOperation_DeleteItem(op, item, NULL);
+    else if (kind == COPY) hr = IFileOperation_CopyItem(op, item, to, NULL, NULL);
+    else hr = IFileOperation_MoveItem(op, item, to, NULL, NULL);
+    IShellItem_Release(item);
+    return hr;
+}
+
+static void change(void) {
+    IFileOperation *op = NULL;
+    IShellItem *to = NULL;
+    BOOL stopped = FALSE;
+    DWORD cookie = 0;
+    DWORD flags = FOF_ALLOWUNDO | FOFX_ADDUNDORECORD;
+    if (kind == RECYCLE) flags |= FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION | FOFX_RECYCLEONDELETE;
+    else flags |= FOF_NOCONFIRMMKDIR | (keep_both ? FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS : 0);
+    HRESULT hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_ALL, &IID_IFileOperation, (void **)&op);
+    // Without the flags or the checks nothing may change at all, so a failure anywhere ends it.
+    if (SUCCEEDED(hr)) hr = IFileOperation_SetOperationFlags(op, flags);
+    if (SUCCEEDED(hr)) hr = IFileOperation_Advise(op, &sink, &cookie);
+    if (SUCCEEDED(hr) && kind != RECYCLE) hr = SHCreateItemFromParsingName(dest, NULL, &IID_IShellItem, (void **)&to);
+    for (const WCHAR *p = paths; SUCCEEDED(hr) && *p; p += wcslen(p) + 1) hr = add(op, p, to);
+    if (SUCCEEDED(hr)) hr = IFileOperation_PerformOperations(op);
+    if (op) IFileOperation_GetAnyOperationsAborted(op, &stopped);
+    if (stopped) counts[STOPPED]++;
+    if (FAILED(hr)) counts[FAILED]++;
+    if (to) IShellItem_Release(to);
+    if (op) IFileOperation_Release(op);
+}
+
+static BOOL any_left(void) {
+    for (const WCHAR *p = paths; *p; p += wcslen(p) + 1) if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) return TRUE;
+    return FALSE;
+}
+
+static BOOL open_clipboard(HWND h) {
+    // Another app may be reading it, which takes a moment.
+    for (int i = 0; i < 20; i++) {
+        if (OpenClipboard(h)) return TRUE;
+        Sleep(10);
+    }
+    return FALSE;
+}
+
+static void drop_lists(void) {
+    free(paths); free(dest); free(fence);
+    paths = dest = fence = NULL;
+}
+
+static DWORD WINAPI work(void *unused) {
+    (void)unused;
+    if (SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
+        change();
+        CoUninitialize();
+    } else {
+        counts[FAILED]++;
+    }
+    // What was cut and is now moved can't be pasted again.
+    if (kind == MOVE && !any_left() && GetClipboardSequenceNumber() == clip && open_clipboard(NULL)) {
+        EmptyClipboard();
+        CloseClipboard();
+    }
+    drop_lists();
+    InterlockedExchange(&state, ENDED);
+    return 0;
+}
+
+static WCHAR *keep(const uint16_t *text, size_t units) {
+    WCHAR *out = malloc((units + 2) * sizeof(WCHAR));
+    if (!out) return NULL;
+    memcpy(out, text, units * sizeof(WCHAR));
+    out[units] = out[units + 1] = 0;
+    return out;
+}
+
+// Starts it on a thread of its own, because Windows may show questions that wait for an answer.
+// Each text's length counts its units without the last NUL. Returns 0 when it couldn't start.
+int32_t grew_change(int32_t what, const uint16_t *list, uint32_t list_units, const uint16_t *to, uint32_t to_units,
+                    const uint16_t *only_in, uint32_t only_in_units, int32_t both) {
+    if (only_in_units == 0 || list_units == 0) return 0;
+    if (InterlockedCompareExchange(&state, WORKING, IDLE) != IDLE) return 0;
+    memset(counts, 0, sizeof counts);
+    kind = what;
+    keep_both = both != 0;
+    clip = GetClipboardSequenceNumber();
+    paths = keep(list, list_units);
+    dest = keep(to, to_units);
+    fence = keep(only_in, only_in_units);
+    HANDLE t = paths && dest && fence ? CreateThread(NULL, 0, work, NULL, 0, NULL) : NULL;
+    if (!t) {
+        drop_lists();
+        InterlockedExchange(&state, IDLE);
+        return 0;
+    }
+    CloseHandle(t);
+    return 1;
+}
+
+// How it is going. An end is told once, with what happened; after that the next one can start.
+int32_t grew_change_state(uint32_t *out) {
+    LONG now = InterlockedCompareExchange(&state, 0, 0);
+    if (now == ENDED) {
+        memcpy(out, counts, sizeof counts);
+        InterlockedExchange(&state, IDLE);
+    }
+    return now;
+}
+
+static BOOL CALLBACK find_window(HWND h, LPARAM out) {
+    if (!IsWindowVisible(h)) return TRUE;
+    *(HWND *)out = h;
+    return FALSE;
+}
+
+static UINT drop_effect(void) { return RegisterClipboardFormatW(L"Preferred DropEffect"); }
+
+// Puts files on the clipboard as Windows Explorer does, so either can paste what the other copied.
+// `list` holds paths that end with a NUL each.
+int32_t grew_clip_set(const uint16_t *list, uint32_t units, int32_t cut) {
+    HWND h = NULL;
+    EnumThreadWindows(GetCurrentThreadId(), find_window, (LPARAM)&h);
+    size_t bytes = sizeof(DROPFILES) + ((size_t)units + 1) * sizeof(WCHAR);
+    HGLOBAL files = GlobalAlloc(GHND, bytes);
+    HGLOBAL effect = GlobalAlloc(GHND, sizeof(DWORD));
+    DROPFILES *d = files ? GlobalLock(files) : NULL;
+    DWORD *e = effect ? GlobalLock(effect) : NULL;
+    BOOL ok = FALSE;
+    if (d && e) {
+        d->pFiles = sizeof(DROPFILES);
+        d->fWide = TRUE;
+        memcpy(d + 1, list, units * sizeof(WCHAR));
+        *e = cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+        GlobalUnlock(files);
+        GlobalUnlock(effect);
+        if (open_clipboard(h)) {
+            // The files go last: a cut must never be taken for a copy, or the other way around.
+            ok = EmptyClipboard() && SetClipboardData(drop_effect(), effect);
+            if (ok) {
+                effect = NULL;
+                ok = SetClipboardData(CF_HDROP, files) != NULL;
+                if (ok) files = NULL; else EmptyClipboard();
+            }
+            CloseClipboard();
+        }
+    }
+    if (files) GlobalFree(files);
+    if (effect) GlobalFree(effect);
+    return ok;
+}
+
+// Reads the paths of files on the clipboard. Returns how many units they need, and fills `out` when
+// that fits. 0 means there are no files.
+uint32_t grew_clip_get(uint16_t *out, uint32_t room, int32_t *cut) {
+    *cut = 0;
+    if (!IsClipboardFormatAvailable(CF_HDROP) || !open_clipboard(NULL)) return 0;
+    size_t need = 0;
+    HDROP files = GetClipboardData(CF_HDROP);
+    UINT n = files ? DragQueryFileW(files, 0xFFFFFFFF, NULL, 0) : 0;
+    for (UINT i = 0; i < n; i++) need += DragQueryFileW(files, i, NULL, 0) + 1;
+    if (need > 0 && need <= room) {
+        size_t at = 0;
+        for (UINT i = 0; i < n; i++) at += DragQueryFileW(files, i, out + at, (UINT)(room - at)) + 1;
+    }
+    HGLOBAL effect = GetClipboardData(drop_effect());
+    DWORD *e = effect ? GlobalLock(effect) : NULL;
+    if (e) {
+        *cut = GlobalSize(effect) >= sizeof(DWORD) && (*e & DROPEFFECT_MOVE) && !(*e & DROPEFFECT_COPY);
+        GlobalUnlock(effect);
+    }
+    CloseClipboard();
+    return need > UINT32_MAX ? 0 : (uint32_t)need;
+}
+
+#ifdef TRY
+// try KIND BOTH FENCE DEST PATH... : runs it and prints everything Windows says.
+int wmain(int c, WCHAR **a) {
+    static WCHAR list[LONGEST];
+    uint32_t units = 0, out[COUNTS] = {0};
+    for (int i = 5; i < c; i++) { wcscpy(list + units, a[i]); units += (uint32_t)wcslen(a[i]) + 1; }
+    if (!grew_change(_wtoi(a[1]), list, units, a[4], (uint32_t)wcslen(a[4]), a[3], (uint32_t)wcslen(a[3]), _wtoi(a[2]))) { printf("didn't start\n"); return 1; }
+    while (grew_change_state(out) != ENDED) Sleep(20);
+    printf("erased %u, no bin %u, refused %u, stopped %u, failed %u, skipped %u\n", out[0], out[1], out[2], out[3], out[4], out[5]);
+    return 0;
+}
+#endif

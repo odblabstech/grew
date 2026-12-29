@@ -61,21 +61,29 @@ test "nothing outside the test folder can be reached" {
         ]
         for folder in outside {
             assert inside(folder, "keep.txt", play).is_none()
-            assert !start_delete("$folder\\keep.txt", play).is_empty()
+            assert !start_delete(["$folder\\keep.txt"], play).is_empty()
+            // One thing outside is enough to refuse all of them.
+            assert !start_delete(["$dir\\play\\a.txt", "$folder\\keep.txt"], play).is_empty()
+            assert !put_on_clipboard(["$dir\\play\\a.txt", "$folder\\keep.txt"], true, play).is_empty()
+            assert !start_paste(Clip { paths: ["$folder\\keep.txt"], cut: true }, "$dir\\play\\inner", play).is_empty()
+            assert !start_paste(Clip { paths: ["$dir\\play\\a.txt"], cut: true }, folder, play).is_empty()
+            assert !start_paste(Clip { paths: ["$dir\\play\\a.txt"] }, folder, play).is_empty()
             assert !rename("$folder\\keep.txt", "gone.txt", play).is_empty()
             assert !make_folder(folder, "new", play).is_empty()
         }
         // The test folder itself stays, and without one nothing can change at all.
-        assert !start_delete("$dir\\play", play).is_empty()
+        assert !start_delete(["$dir\\play"], play).is_empty()
+        assert !start_paste(Clip { paths: ["$dir\\play"], cut: true }, "$dir\\play\\inner", play).is_empty()
         assert !rename("$dir\\play", "played", play).is_empty()
-        assert !start_delete("$dir\\play\\a.txt", "").is_empty()
+        assert !start_delete(["$dir\\play\\a.txt"], "").is_empty()
+        assert !start_paste(Clip { paths: ["$dir\\play\\a.txt"] }, "$dir\\play\\inner", "").is_empty()
         assert !rename("$dir\\play\\a.txt", "c.txt", "").is_empty()
         assert !make_folder("$dir\\play", "new", "").is_empty()
         // A new name can't move something elsewhere.
         for name in ["..\\a.txt", "$dir\\real\\a.txt", "link\\a.txt", "..", "a.txt:x"] {
             assert !rename("$dir\\play\\a.txt", name, play).is_empty()
         }
-        assert delete_state() == .No
+        assert work_end().is_some()
         for f in ["real\\keep.txt", "real\\deep\\keep.txt", "play-other\\keep.txt", "play\\a.txt"] {
             assert std.sys.Fs.read_text("$dir\\$f")? == f
         }
@@ -110,5 +118,62 @@ test "folders are made and things renamed without replacing anything" {
         assert rename("$play\\link", "link 2", play).is_empty()
         assert std.sys.Fs.read_text("$dir\\real\\keep.txt")? == "real\\keep.txt"
         assert std.sys.Fs.read_text("$play\\link 2\\keep.txt")? == "real\\keep.txt"
+    }
+}
+
+/// Waits for Windows to finish, for ten seconds at most.
+priv fn wait_end() -> Outcome needs { Writer, std.sys.Clock } {
+    for _ in 0..500 {
+        if work_end() is .Some(end) { return end }
+        std.time.sleep(std.time.millis(20))
+    }
+    Outcome { erased: 0, no_bin: 0, refused: 0, stopped: true, failed: true, skipped: 0 }
+}
+
+test "things are copied and moved, and only within the test folder" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build(dir)?
+        let play = test_folder("$dir\\play")
+        let inner = "$play\\inner"
+
+        assert start_paste(Clip { paths: ["$play\\a.txt", "$play\\b.txt"] }, inner, play).is_empty()
+        let end = wait_end()
+        assert !end.failed && !end.stopped && end.refused == 0
+        assert std.sys.Fs.read_text("$inner\\a.txt")? == "play\\a.txt" && is_there("$play\\a.txt") && is_there("$inner\\b.txt")
+
+        // A copy next to its original gets another name.
+        assert start_paste(Clip { paths: ["$inner\\a.txt"] }, inner, play).is_empty()
+        assert !wait_end().failed
+        assert (read_folder(inner, true) ?? []).len() == 3
+
+        assert start_paste(Clip { paths: ["$play\\a.txt"], cut: true }, play, play).contains("already")
+        assert start_paste(Clip { paths: [inner.clone()], cut: true }, inner, play).contains("itself")
+        assert start_paste(Clip { paths: [play.clone()] }, inner, play).contains("itself")
+        assert start_paste(Clip { paths: ["$play\\gone.txt"] }, inner, play).contains("any more")
+        assert !start_paste(Clip {}, inner, play).is_empty()
+
+        assert make_folder(play, "moved", play).is_empty()
+        assert start_paste(Clip { paths: ["$inner\\a.txt", "$inner\\b.txt"], cut: true }, "$play\\moved", play).is_empty()
+        assert !wait_end().failed
+        assert is_there("$play\\moved\\a.txt") && is_there("$play\\moved\\b.txt")
+        assert !is_there("$inner\\a.txt") && !is_there("$inner\\b.txt")
+
+        // Copying from outside only reads there.
+        assert start_paste(Clip { paths: ["$dir\\real\\deep"] }, inner, play).is_empty()
+        assert !wait_end().failed
+        assert is_there("$inner\\deep\\keep.txt") && is_there("$dir\\real\\deep\\keep.txt")
+
+        // The folder `link` would be merged into the link of that name, which leads outside.
+        std.sys.Fs.make_dir_all("$inner\\link")?
+        std.sys.write_text("$inner\\link\\new.txt", "new")?
+        for cut in [false, true] {
+            assert start_paste(Clip { paths: ["$inner\\link"], cut }, play, play).is_empty()
+            assert wait_end().refused > 0
+            assert is_there("$inner\\link\\new.txt") && !is_there("$dir\\real\\new.txt")
+        }
+        assert (read_folder("$dir\\real", true) ?? []).len() == 2
     }
 }

@@ -54,6 +54,19 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.F { n: 2 }, none, .AskRename)
         v.key(.Char { ch: 'n' }, ui.Mods { ctrl: true, shift: true }, .AskFolder)
         v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .AskFolder)
+        let shift = ui.Mods { shift: true }
+        v.key(.Up, shift, .StretchBy(-1))
+        v.key(.Down, shift, .StretchBy(1))
+        v.key(.PageUp, shift, .StretchBy(-page(s)))
+        v.key(.PageDown, shift, .StretchBy(page(s)))
+        v.key(.Home, shift, .StretchTo(false))
+        v.key(.End, shift, .StretchTo(true))
+        for held in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+            v.key(.Char { ch: 'a' }, held, .All)
+            v.key(.Char { ch: 'c' }, held, .Copy)
+            v.key(.Char { ch: 'x' }, held, .Cut)
+            v.key(.Char { ch: 'v' }, held, .Paste)
+        }
     }
 }
 
@@ -62,24 +75,32 @@ priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
     v.row("change", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
         match s.question {
             .Nothing => {
-                let text = if !s.deleting.is_empty() {
-                    "Moving to the Recycle Bin…"
-                } else if !s.done.is_empty() {
-                    s.done.clone()
-                } else {
-                    "Test: only ${shorten(s.only_in, 55)} can change."
+                let (n, _) = s.count_picked()
+                let text = match s.work {
+                    .Delete => "Moving to the Recycle Bin…"
+                    .Copy => "Copying…"
+                    .Move => "Moving…"
+                    .Nothing => if !s.done.is_empty() {
+                        s.done.clone()
+                    } else {
+                        "Test: only ${shorten(s.only_in, if n > 0 { 28 } else { 55 })} can change."
+                    }
                 }
                 v.text_box("about", text, .Fill, .Hug, l.muted)
-                let picked = (s.anywhere() || s.tab == .Browse) && s.picked.is_some() && s.deleting.is_empty()
-                if s.tab == .Browse && !s.searching && !s.closed { action(mut v, "folder", "New folder", .AskFolder) }
-                if picked {
-                    action(mut v, "rename", "Rename", .AskRename)
+                if !s.can_change() { return }
+                if s.tab == .Browse && !s.searching && !s.closed {
+                    action(mut v, "folder", "New folder", .AskFolder)
+                    if s.clip_files { action(mut v, "paste", "Paste", .Paste) }
+                }
+                if n > 0 {
+                    action(mut v, "copy", "Copy", .Copy)
+                    action(mut v, "cut", "Cut", .Cut)
+                    if n == 1 { action(mut v, "rename", "Rename", .AskRename) }
                     action(mut v, "delete", "Delete", .AskDelete)
                 }
             }
-            .Delete(path) => {
-                let name = path[folder_of(path).len() + 1..].clone()
-                v.text_box("about", "Move “${shorten(name, 50)}” to the Recycle Bin?", .Fill, .Hug, l.name)
+            .Delete(paths) => {
+                v.text_box("about", "Move ${what(paths)} to the Recycle Bin?", .Fill, .Hug, l.name)
                 action(mut v, "no", "Cancel", .No)
                 ui.kit.button(mut v, "yes", "Move to Recycle Bin", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .Yes)
             }
@@ -213,7 +234,9 @@ pub fn about(s: State) -> str {
     let folders: u64 = 0
     for t in s.things { if t.is_folder { folders += 1 } }
     let files = n - folders
-    "${grouped(folders)} ${if folders == 1 { "folder" } else { "folders" }}, ${grouped(files)} ${if files == 1 { "file" } else { "files" }}"
+    let all = "${grouped(folders)} ${if folders == 1 { "folder" } else { "folders" }}, ${grouped(files)} ${if files == 1 { "file" } else { "files" }}"
+    let (picked, bytes) = s.count_picked()
+    if picked > 1 { "${grouped(picked)} picked, ${file_size(bytes)}" } else { move all }
 }
 
 priv fn draw_problem(s: State, l: Look, mut v: ui.View<Msg>) {
@@ -311,14 +334,14 @@ priv fn draw_track(s: State, l: Look, mut v: ui.View<Msg>) {
 priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
     let t = s.things[i]
     let anywhere = s.anywhere()
-    let picked = s.picked == .Some(i.to_u32())
-    v.row_ix(i, ui.Box { h: .Fixed(s.line()), align: .Center, gap: 12.0, style: if picked { l.picked } else { l.open } }) { mut v =>
+    let faded = t.hidden || (s.cut.len() > 0 && s.cut.lookup(s.path_of(i)).is_some())
+    v.row_ix(i, ui.Box { h: .Fixed(s.line()), align: .Center, gap: 12.0, style: if t.picked { l.picked } else { l.open } }) { mut v =>
         v.on_click(.Pick(i.to_u32()))
         v.describe(0, t.name)
-        let ink = if t.hidden || !t.is_folder { l.t.muted } else { l.folder }
+        let ink = if faded || !t.is_folder { l.t.muted } else { l.folder }
         mark(mut v, "icon", if t.is_link { "arrow.up.right.square" } else if t.is_folder { "folder.fill" } else { file_icon(t.name) }, 16.0, ink)
         v.col("name", ui.Box { gap: 1.0 }) { mut v =>
-            v.text("n", shorten(t.name, 44), if t.is_folder { l.name } else { l.file })
+            v.text("n", shorten(t.name, 44), if faded { l.faded } else if t.is_folder { l.name } else { l.file })
             if anywhere { v.text("p", shorten(t.folder, 54), l.small) }
         }
         if !anywhere || s.searching { v.text_box("when", t.when, .Fixed(DATE_WIDTH), .Hug, l.muted) }

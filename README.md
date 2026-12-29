@@ -57,15 +57,22 @@ Opened like this, it never changes your files: it can't copy, move, rename or de
 
 ### Trying out changes
 
-New folder, rename and delete to the Recycle Bin are being tested, and work only inside one folder you set
-aside for it. Put an empty file called `grew-test-folder.txt` in that folder, then run
-`grew --test-changes FOLDER`. Everything outside it is refused, also through links that lead out of it.
+New folder, rename, copy, move and delete to the Recycle Bin are being tested, and work only inside one
+folder you set aside for it. Put an empty file called `grew-test-folder.txt` in that folder, then run
+`grew --test-changes FOLDER`. Changes outside it are refused, also through links that lead out of it. Files
+from elsewhere can be copied in, which only reads them.
 
 | Keys | |
 |---|---|
+| Ctrl+click, Shift+click, Shift+arrows, Ctrl+A | pick several |
+| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste, also to and from Windows Explorer |
 | Delete | move to the Recycle Bin, after asking |
 | F2 | rename |
 | Ctrl+Shift+N | new folder |
+
+Windows itself does the copying and moving: it asks about files with the same name and shows how far a long
+copy is. A copy goes on when you close Grew. What was cut and pasted in Windows Explorer is moved by
+Explorer, wherever you paste it.
 
 Renaming never replaces another file. When something is too large for the Recycle Bin, Windows asks before it
 erases it for good. That was tried on Windows 11 with the Recycle Bin's normal settings only.

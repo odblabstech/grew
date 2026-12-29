@@ -26,6 +26,8 @@ pub struct Thing {
     when: str = ""
     /// Its number on the drive, or 0.
     record: u32 = 0
+    /// The user picked it, maybe along with others.
+    picked: bool = false
 }
 
 @derive(Copy, Eq)

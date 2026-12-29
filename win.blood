@@ -31,6 +31,13 @@ pub shareable extern service Win {
     fn special_folder(window: u64, id: i32, token: u64, flags: u32, @ptr mut out: [u16]) -> i32 = "SHGetFolderPathW"
     /// Where something open really is, whatever links led to it.
     fn final_path(handle: u64, @ptr mut out: [u16], len: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    /// Reads the files on the clipboard: how many units their paths need, filled in when that fits.
+    fn clip_files(@ptr mut out: [u16], room: u32, mut cut: i32) -> u32 = "grew_clip_get"
+    /// Goes up each time any app puts something on the clipboard.
+    fn clip_number() -> u32 = "GetClipboardSequenceNumber"
+    fn clip_has(format: u32) -> i32 = "IsClipboardFormatAvailable"
+    /// Negative while the key was down at the click or key press being handled.
+    fn key_state(key: i32) -> i16 = "GetKeyState"
     fn drives() -> u32 = "GetLogicalDrives"
     fn free_space(@ptr folder: [u16], mut free: u64, mut whole: u64, mut unused: u64) -> i32 = "GetDiskFreeSpaceExW"
     /// The same as `shell`, starting in a folder.

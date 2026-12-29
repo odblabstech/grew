@@ -1,6 +1,6 @@
-/// The only part of Grew that changes the user's files: new folder, rename, and delete to the Recycle
-/// Bin. It is still being tested, so it works only inside one folder made for that, and everything
-/// here goes through `inside` first.
+/// The only part of Grew that changes the user's files: new folder, rename, copy, move, and delete to
+/// the Recycle Bin. It is still being tested, so it works only inside one folder made for that, and
+/// everything here goes through `inside` or `fenced` first. `change.c` checks each file once more.
 namespace grew
 
 /// Every function that can change the user's files has to say `needs { Writer }`.
@@ -8,8 +8,13 @@ pub shareable extern service Writer {
     /// Never replaces anything: it fails when the new name is taken.
     fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
     fn make_folder(@ptr path: [u16], security: Option<std.ffi.Ptr<u8>>) -> i32 = "CreateDirectoryW"
-    fn recycle(@ptr path: [u16]) -> i32 = "grew_recycle"
-    fn recycle_state() -> i32 = "grew_recycle_state"
+    /// Texts come with their lengths, without the last NUL. Each path in `list` ends with one.
+    fn change(
+        what: i32, @ptr list: [u16], list_units: u32, @ptr dest: [u16], dest_units: u32,
+        @ptr only_in: [u16], only_in_units: u32, keep_both: i32,
+    ) -> i32 = "grew_change"
+    fn change_state(@ptr mut counts: [u32]) -> i32 = "grew_change_state"
+    fn clip_set(@ptr list: [u16], units: u32, cut: i32) -> i32 = "grew_clip_set"
 }
 
 /// Only a folder holding a file with this name can be opened for testing.
@@ -19,7 +24,14 @@ priv const LONGEST_NAME: u64 = 255
 priv const LONGEST_PATH: u64 = 259
 
 @derive(Copy, Eq)
-pub enum Deleting { No, Working, Done, Failed, NoBin, Cancelled, Erased }
+pub enum Work { Nothing, Delete, Copy, Move }
+
+/// What happened to the files, once Windows is done with them.
+@derive(Copy)
+pub struct Outcome { erased: u32, no_bin: u32, refused: u32, stopped: bool, failed: bool, skipped: u32 }
+
+/// Files on the clipboard.
+pub struct Clip { paths: Vec<str> = [], cut: bool = false }
 
 /// Where a folder really is, after following every link on the way. Empty when it can't be opened.
 pub fn real_path(folder: str) -> str needs { Win } {
@@ -51,11 +63,24 @@ pub fn test_folder(folder: str) -> str needs { Win } {
 /// The real path of something directly in `folder`, or `.None` when that isn't in the test folder.
 /// Only the folder's links are followed: a link that is itself deleted or renamed stays a link.
 pub fn inside(folder: str, name: str, only_in: str) -> Option<str> needs { Win } {
-    if only_in.is_empty() || !name_problem(name).is_empty() { return .None }
+    if !name_problem(name).is_empty() { return .None }
+    let real = fenced(folder, only_in)
+    if real.is_empty() { .None } else { .Some(join_path(real, name)) }
+}
+
+/// The real path of a folder, or empty when it isn't the test folder or in it.
+pub fn fenced(folder: str, only_in: str) -> str needs { Win } {
+    if only_in.is_empty() { return "" }
     let real = real_path(folder)
     // Both come from Windows in the same spelling, so capitals must match too.
-    if real != only_in && !real.starts_with("$only_in\\") { return .None }
-    .Some(join_path(real, name))
+    if real != only_in && !real.starts_with("$only_in\\") { return "" }
+    move real
+}
+
+/// The last part of a path.
+pub fn name_of(path: str) -> str {
+    let folder = folder_of(path)
+    if folder.is_empty() { path.clone() } else { path[folder.len() + 1..].clone() }
 }
 
 /// Why Windows wouldn't take this name, or empty when it is fine.
@@ -121,27 +146,115 @@ pub fn rename(path: str, name: str, only_in: str) -> str needs { Win, Writer } {
     }
 }
 
-/// Starts moving something to the Recycle Bin. Returns why it couldn't, or empty.
-pub fn start_delete(path: str, only_in: str) -> str needs { Win, Writer } {
-    let folder = folder_of(path)
-    let name = path[folder.len() + 1..].clone()
-    let .Some(real) = inside(folder, name, only_in) else { return REFUSED }
-    if !is_there(real) { return "$name isn't there any more." }
-    let wide = std.sys.utf8_to_utf16_nul(real)
-    if wide.len() - 1 > LONGEST_PATH { return "The path of $name is too long for the Recycle Bin." }
-    let started = Writer.recycle(wide) != 0
-    if started { "" } else { "Deleting couldn't start." }
+/// The real paths of all of them, or why they can't be changed.
+priv fn all_inside(paths: Vec<str>, only_in: str) -> (Vec<str>, str) needs { Win } {
+    let out: Vec<str> = []
+    for path in paths {
+        let name = name_of(path)
+        let .Some(real) = inside(folder_of(path), name, only_in) else { return ([], REFUSED) }
+        if !is_there(real) { return ([], "$name isn't there any more.") }
+        if units(real) > LONGEST_PATH { return ([], "The path of $name is too long for this.") }
+        out.push(move real)
+    }
+    (move out, "")
 }
 
-/// How deleting is going. An end is told only once.
-pub fn delete_state() -> Deleting needs { Writer } {
-    match Writer.recycle_state() {
-        0 => .No
-        1 => .Working
-        2 => .Done
-        4 => .NoBin
-        5 => .Cancelled
-        6 => .Erased
-        _ => .Failed
+/// How long Windows finds a text.
+priv fn units(text: str) -> u64 { std.sys.utf8_to_utf16_nul(text).len() - 1 }
+
+/// Paths as Windows takes them, each with a NUL behind it.
+priv fn path_list(paths: Vec<str>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for p in paths { for u in std.sys.utf8_to_utf16_nul(p) { out.push(u) } }
+    move out
+}
+
+priv fn begin(what: i32, paths: Vec<str>, dest: str, only_in: str, keep_both: bool) -> bool needs { Writer } {
+    let list = path_list(paths)
+    let to = std.sys.utf8_to_utf16_nul(dest)
+    let fence = std.sys.utf8_to_utf16_nul(only_in)
+    let both: i32 = if keep_both { 1 } else { 0 }
+    Writer.change(what, list, list.len().to_u32(), to, (to.len() - 1).to_u32(), fence, (fence.len() - 1).to_u32(), both) != 0
+}
+
+/// Starts moving things to the Recycle Bin. Returns why it couldn't, or empty.
+pub fn start_delete(paths: Vec<str>, only_in: str) -> str needs { Win, Writer } {
+    let (real, problem) = all_inside(paths, only_in)
+    if !problem.is_empty() { return move problem }
+    if real.is_empty() { return "There is nothing to delete." }
+    if begin(1, real, "", only_in, false) { "" } else { "Deleting couldn't start." }
+}
+
+/// Starts pasting into `folder`. Returns why it couldn't, or empty. What is copied may come from
+/// anywhere, because that only reads it; what is moved must be in the test folder too.
+pub fn start_paste(clip: Clip, folder: str, only_in: str) -> str needs { Win, Writer } {
+    let to = fenced(folder, only_in)
+    if to.is_empty() { return REFUSED }
+    let from: Vec<str> = []
+    // Windows gives a copy next to its original another name.
+    let beside = false
+    if clip.cut {
+        let (real, problem) = all_inside(clip.paths, only_in)
+        if !problem.is_empty() { return move problem }
+        for p in real { if folder_of(p) != to { from.push(p.clone()) } }
+        if from.is_empty() && !real.is_empty() { return "It is already in this folder." }
+    } else {
+        for p in clip.paths {
+            if !is_there(p) { return "${name_of(p)} isn't there any more." }
+            beside = beside || real_path(folder_of(p)) == to
+            from.push(p.clone())
+        }
     }
+    if from.is_empty() { return "There are no files to paste." }
+    for p in from {
+        let real = real_path(p)
+        if !real.is_empty() && (to == real || to.starts_with("$real\\")) { return "${name_of(p)} can't go into itself." }
+    }
+    if begin(if clip.cut { 3 } else { 2 }, from, to, only_in, beside) { "" } else { "Pasting couldn't start." }
+}
+
+/// What happened, or `.None` while Windows is still at it. An end is told only once.
+pub fn work_end() -> Option<Outcome> needs { Writer } {
+    let c = Vec.filled<u32>(6, 0)
+    if Writer.change_state(mut c) == 1 { return .None }
+    .Some(Outcome { erased: c[0], no_bin: c[1], refused: c[2], stopped: c[3] > 0, failed: c[4] > 0, skipped: c[5] })
+}
+
+/// Puts files on Windows' clipboard. Returns why it couldn't, or empty. Another app moves what was cut
+/// when it is pasted there, so only what may change can be cut.
+pub fn put_on_clipboard(paths: Vec<str>, cut: bool, only_in: str) -> str needs { Win, Writer } {
+    if cut {
+        let (_, problem) = all_inside(paths, only_in)
+        if !problem.is_empty() { return move problem }
+    }
+    let list = path_list(paths)
+    if list.is_empty() || Writer.clip_set(list, list.len().to_u32(), if cut { 1 } else { 0 }) == 0 {
+        return "Windows' clipboard is busy. Try again."
+    }
+    ""
+}
+
+/// The files on Windows' clipboard, whichever app put them there.
+pub fn read_clipboard() -> Clip needs { Win } {
+    let cut: i32 = 0
+    let out = Vec.filled<u16>(1024, 0)
+    let need = Win.clip_files(mut out, 1024, mut cut)
+    if need.to_u64() > out.len() {
+        out = Vec.filled<u16>(need.to_u64(), 0)
+        // It may have changed in between; then the next try gets it right.
+        if Win.clip_files(mut out, need, mut cut) != need { return Clip {} }
+    }
+    let paths: Vec<str> = []
+    let bytes: Vec<u8> = []
+    for i in 0..need.to_u64() {
+        if out[i] != 0 {
+            bytes.push_u16_le(out[i])
+            continue
+        }
+        let name: Vec<u8> = []
+        push_name(mut name, bytes, 0, bytes.len())
+        paths.push(readable(name))
+        bytes = []
+    }
+    Clip { paths: move paths, cut: cut != 0 }
 }

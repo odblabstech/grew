@@ -9,6 +9,7 @@ pub struct Look {
     title: ui.StyleId
     name: ui.StyleId
     file: ui.StyleId
+    faded: ui.StyleId
     muted: ui.StyleId
     small: ui.StyleId
     warn: ui.StyleId
@@ -36,6 +37,7 @@ pub fn look(mut v: ui.View<Msg>) -> Look {
         title: v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
         name: v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM) })
         file: v.style(ui.Style { font: ui.Font.sized(13.5, 0) })
+        faded: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.5, 0) })
         muted: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.5, 0) })
         small: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0) })
         warn: v.style(ui.Style { color: .Some(amber), font: ui.Font.sized(12.5, 0) })

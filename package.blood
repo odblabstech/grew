@@ -10,12 +10,13 @@ Package {
             "SetEnvironmentVariableW", "GetModuleFileNameW", "ShellExecuteW",
             "GetFileAttributesW", "SHGetFolderPathW", "GetLogicalDrives", "GetDiskFreeSpaceExW",
             "OpenFileById", "GetLastError",
-            "MoveFileExW", "CreateDirectoryW", "GetFinalPathNameByHandleW", "grew_recycle", "grew_recycle_state",
+            "MoveFileExW", "CreateDirectoryW", "GetFinalPathNameByHandleW", "grew_change", "grew_change_state",
+            "grew_clip_set", "grew_clip_get", "GetClipboardSequenceNumber", "IsClipboardFormatAvailable", "GetKeyState",
         ]
         // libvcruntime puts Microsoft's C++ runtime inside the exe; not every PC has it installed.
         windows: Link {
-            c_sources: ["recycle.c"]
-            libs: ["ntdll", "shell32", "ole32", "uuid", "libvcruntime"]
+            c_sources: ["change.c"]
+            libs: ["ntdll", "shell32", "user32", "ole32", "uuid", "libvcruntime"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }
