@@ -14,6 +14,11 @@ pub shareable extern service Writer {
         @ptr only_in: [u16], only_in_units: u32, keep_both: i32,
     ) -> i32 = "grew_change"
     fn change_state(@ptr mut counts: [u32]) -> i32 = "grew_change_state"
+    fn change_story(@ptr mut out: [u16], room: u32) -> u32 = "grew_change_story"
+    /// Works only on an empty folder.
+    fn remove_folder(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
+    /// Erases a file for good. Only `forget_in_bin` may use it.
+    fn erase_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
     fn clip_set(@ptr list: [u16], units: u32, cut: i32) -> i32 = "grew_clip_set"
 }
 
@@ -24,11 +29,20 @@ priv const LONGEST_NAME: u64 = 255
 priv const LONGEST_PATH: u64 = 259
 
 @derive(Copy, Eq)
-pub enum Work { Nothing, Delete, Copy, Move }
+pub enum Work { Nothing, Delete, Copy, Move, Uncopy }
+
+@derive(Copy, Eq)
+pub enum Did { MakeFolder, Rename, Copy, Move, Delete }
+
+/// Where something was and where it is now. What was deleted is in the Recycle Bin now.
+pub struct Trip { from: str, to: str }
+
+/// Something the user did here that can be undone.
+pub struct Step { did: Did, trips: Vec<Trip> }
 
 /// What happened to the files, once Windows is done with them.
 @derive(Copy)
-pub struct Outcome { erased: u32, no_bin: u32, refused: u32, stopped: bool, failed: bool, skipped: u32 }
+pub struct Outcome { erased: u32, no_bin: u32, refused: u32, stopped: bool, failed: bool, skipped: u32, replaced: u32 }
 
 /// Files on the clipboard.
 pub struct Clip { paths: Vec<str> = [], cut: bool = false }
@@ -221,9 +235,9 @@ pub fn start_paste(clip: Clip, folder: str, only_in: str) -> str needs { Win, Wr
 
 /// What happened, or `.None` while Windows is still at it. An end is told only once.
 pub fn work_end() -> Option<Outcome> needs { Writer } {
-    let c = Vec.filled<u32>(6, 0)
+    let c = Vec.filled<u32>(7, 0)
     if Writer.change_state(mut c) == 1 { return .None }
-    .Some(Outcome { erased: c[0], no_bin: c[1], refused: c[2], stopped: c[3] > 0, failed: c[4] > 0, skipped: c[5] })
+    .Some(Outcome { erased: c[0], no_bin: c[1], refused: c[2], stopped: c[3] > 0, failed: c[4] > 0, skipped: c[5], replaced: c[6] })
 }
 
 /// Puts files on Windows' clipboard. Returns why it couldn't, or empty. Another app moves what was cut
@@ -250,17 +264,126 @@ pub fn read_clipboard() -> Clip needs { Win } {
         // It may have changed in between; then the next try gets it right.
         if Win.clip_files(mut out, need, mut cut) != need { return Clip {} }
     }
-    let paths: Vec<str> = []
+    Clip { paths: split_list(out, need.to_u64()), cut: cut != 0 }
+}
+
+/// Takes apart the first `n` units of a list of texts that each end with a NUL.
+priv fn split_list(list: Vec<u16>, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
     let bytes: Vec<u8> = []
-    for i in 0..need.to_u64() {
-        if out[i] != 0 {
-            bytes.push_u16_le(out[i])
+    for i in 0..n {
+        if list[i] != 0 {
+            bytes.push_u16_le(list[i])
             continue
         }
         let name: Vec<u8> = []
         push_name(mut name, bytes, 0, bytes.len())
-        paths.push(readable(name))
+        out.push(readable(name))
         bytes = []
     }
-    Clip { paths: move paths, cut: cut != 0 }
+    move out
+}
+
+/// What the change that just ended really did.
+pub fn work_story() -> Vec<Trip> needs { Writer } {
+    let none = Vec.filled<u16>(1, 0)
+    let need = Writer.change_story(mut none, 0)
+    if need == 0 { return [] }
+    let list = Vec.filled<u16>(need.to_u64(), 0)
+    let _ = Writer.change_story(mut list, need)
+    let out: Vec<Trip> = []
+    let from: Option<str> = .None
+    for text in split_list(list, need.to_u64()) {
+        if std.mem.take(mut from) is .Some(f) { out.push(Trip { from: move f, to: text.clone() }) } else { from = .Some(text.clone()) }
+    }
+    move out
+}
+
+/// Whether this is a file or folder as Windows keeps it in a Recycle Bin: `C:$$Recycle.Bin\S-1-…$$R….txt`.
+pub fn in_bin(path: str) -> bool {
+    let parts = path.split("\\")
+    parts.len() == 4 && parts[0].len() == 2 && parts[1].lower() == "$$recycle.bin" && parts[2].starts_with("S-1-") && parts[3].starts_with("$$R")
+}
+
+/// Takes away the bin's note about something that is no longer in it. Windows would leave it there.
+priv fn forget_in_bin(path: str) needs { Win, Writer } {
+    if !in_bin(path) || is_there(path) { return }
+    let _ = Writer.erase_file(wide_path(join_path(folder_of(path), "$$I${name_of(path)[2..]}")))
+}
+
+/// Makes a folder and those above it that are missing. False when one can't be, or would be outside.
+priv fn make_missing(folder: str, only_in: str) -> bool needs { Win, Writer } {
+    if folder.is_empty() { return false }
+    if is_there(folder) { return !fenced(folder, only_in).is_empty() }
+    let above = folder_of(folder)
+    make_missing(above, only_in) && make_folder(above, name_of(folder), only_in).is_empty()
+}
+
+/// How undoing went: where things are now, how many had to take another name, and what there is to say
+/// when not everything is back.
+pub struct Undone { placed: Vec<str> = [], renamed: u64 = 0, problem: str = "" }
+
+/// Puts moved or deleted things back where they were. It never replaces anything: when something else has
+/// the name by now, what comes back gets a number.
+pub fn put_back(trips: Vec<Trip>, only_in: str) -> Undone needs { Win, Writer } {
+    let placed: Vec<str> = []
+    let (missing, renamed): (u64, u64) = (0, 0)
+    // Looking up where a folder really is takes longer than moving a file.
+    let real: Map<str, str> = Map.new()
+    // Backwards, so a folder is back before what was taken out of it earlier.
+    for i in 0..trips.len() {
+        let t = trips[trips.len() - 1 - i]
+        if !is_there(t.to) {
+            missing += 1
+            continue
+        }
+        // It has to come from the Recycle Bin or the test folder.
+        let from = if in_bin(t.to) { t.to.clone() } else { inside(folder_of(t.to), name_of(t.to), only_in) ?? "" }
+        if from.is_empty() || is_mark(from, only_in) || !name_problem(name_of(t.from)).is_empty() { continue }
+        let home = folder_of(t.from)
+        if real.lookup(home).is_none() { real.insert(home.clone(), if make_missing(home, only_in) { fenced(home, only_in) } else { "" }) }
+        let folder = (real.lookup(home) ?? "").clone()
+        if folder.is_empty() { continue }
+        let name = name_of(t.from)
+        if is_there(join_path(folder, name)) {
+            name = numbered(folder, name, is_folder(from))
+            renamed += 1
+        }
+        if Writer.move_file(wide_path(from), wide_path(join_path(folder, name)), 0) == 0 { continue }
+        placed.push(join_path(home, name))
+        forget_in_bin(from)
+    }
+    let all = trips.len()
+    let problem = if placed.len() == all {
+        ""
+    } else if missing == all {
+        if all == 1 { "${name_of(trips[0].from)} isn't where it went any more, so it can't be put back." } else { "Those things aren't where they went any more, so they can't be put back." }
+    } else {
+        "Only ${placed.len()} of $all could be put back."
+    }
+    Undone { placed: move placed, renamed, problem: move problem }
+}
+
+/// The name with the first number that is free: `photo (2).jpg`.
+priv fn numbered(folder: str, name: str, is_folder: bool) -> str needs { Win } {
+    let end = if is_folder { name.len() } else { stem(name) }
+    let n: u64 = 2
+    loop {
+        let next = "${name[0..end]} ($n)${name[end..]}"
+        if !is_there(join_path(folder, next)) { return move next }
+        n += 1
+    }
+}
+
+priv fn is_folder(path: str) -> bool needs { Win } {
+    let a = Win.attributes(wide_path(path))
+    a != 0xFFFF_FFFF && a & 0x10 != 0
+}
+
+/// Takes away a folder that was just made, as long as nothing is in it.
+pub fn unmake_folder(path: str, only_in: str) -> str needs { Win, Writer } {
+    let name = name_of(path)
+    let .Some(real) = inside(folder_of(path), name, only_in) else { return REFUSED }
+    if !is_there(real) { return "$name isn't there any more." }
+    if Writer.remove_folder(wide_path(real)) != 0 { "" } else { "$name isn't empty any more, so it stays." }
 }

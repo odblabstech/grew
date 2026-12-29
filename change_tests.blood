@@ -135,7 +135,7 @@ priv fn wait_end() -> Outcome needs { Writer, std.sys.Clock } {
         if work_end() is .Some(end) { return end }
         std.time.sleep(std.time.millis(20))
     }
-    Outcome { erased: 0, no_bin: 0, refused: 0, stopped: true, failed: true, skipped: 0 }
+    Outcome { erased: 0, no_bin: 0, refused: 0, stopped: true, failed: true, skipped: 0, replaced: 0 }
 }
 
 test "things are copied and moved, and only within the test folder" {
@@ -183,5 +183,80 @@ test "things are copied and moved, and only within the test folder" {
             assert is_there("$inner\\link\\new.txt") && !is_there("$dir\\real\\new.txt")
         }
         assert (read_folder("$dir\\real", true) ?? []).len() == 2
+    }
+}
+
+test "only the Recycle Bin's own files count as being in it" {
+    assert in_bin("C:\\$$Recycle.Bin\\S-1-5-21-1\\$$RABC.txt")
+    for other in [
+        "C:\\$$Recycle.Bin\\S-1-5-21-1\\$$IABC.txt", "C:\\$$Recycle.Bin\\S-1-5-21-1", "C:\\$$Recycle.Bin\\S-1-5-21-1\\$$RABC\\x.txt"
+        "C:\\Users\\S-1-5-21-1\\$$RABC.txt", "C:\\x\\$$Recycle.Bin\\S-1-5-21-1\\$$RABC.txt", "$$RABC.txt", ""
+    ] { assert !in_bin(other) }
+}
+
+test "what was moved goes back, and nothing is replaced" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build(dir)?
+        let play = test_folder("$dir\\play")
+        let inner = "$play\\inner"
+
+        assert start_paste(Clip { paths: ["$play\\a.txt", "$play\\b.txt"], cut: true }, inner, play).is_empty()
+        assert !wait_end().failed
+        let trips = work_story()
+        assert trips.len() == 2 && trips[0].from == "$play\\a.txt" && trips[0].to == "$inner\\a.txt"
+        assert work_story().is_empty()
+        // Something else has the name now, and keeps it.
+        std.sys.write_text("$play\\b.txt", "newer")?
+        std.sys.write_text("$play\\b (2).txt", "newer 2")?
+        let r = put_back(trips, play)
+        assert r.placed.len() == 2 && r.renamed == 1 && r.problem.is_empty()
+        assert std.sys.Fs.read_text("$play\\a.txt")? == "play\\a.txt" && !is_there("$inner\\a.txt")
+        assert std.sys.Fs.read_text("$play\\b.txt")? == "newer" && std.sys.Fs.read_text("$play\\b (2).txt")? == "newer 2"
+        assert std.sys.Fs.read_text("$play\\b (3).txt")? == "play\\b.txt" && !is_there("$inner\\b.txt")
+        let r = put_back(trips, play)
+        assert r.placed.is_empty() && !r.problem.is_empty()
+
+        // A folder that joined another comes back out of it, with only its own things.
+        std.sys.Fs.make_dir_all("$inner\\box")?
+        std.sys.Fs.make_dir_all("$play\\box\\sub")?
+        std.sys.write_text("$inner\\box\\old.txt", "old")?
+        std.sys.write_text("$play\\box\\new.txt", "new")?
+        std.sys.write_text("$play\\box\\sub\\deep.txt", "deep")?
+        assert start_paste(Clip { paths: ["$play\\box"], cut: true }, inner, play).is_empty()
+        assert !wait_end().failed
+        let trips = work_story()
+        assert is_there("$inner\\box\\new.txt") && !is_there("$play\\box\\new.txt")
+        assert put_back(trips, play).problem.is_empty()
+        assert std.sys.Fs.read_text("$play\\box\\sub\\deep.txt")? == "deep" && is_there("$play\\box\\new.txt")
+        assert is_there("$inner\\box\\old.txt") && !is_there("$inner\\box\\new.txt")
+
+        // Neither end may be outside the test folder.
+        for bad in [Trip { from: "$dir\\real\\a.txt", to: "$play\\a.txt" }, Trip { from: "$play\\x.txt", to: "$dir\\real\\keep.txt" }, Trip { from: "$play\\link\\new\\a.txt", to: "$play\\a.txt" }] {
+            assert put_back([Trip { from: bad.from.clone(), to: bad.to.clone() }], play).placed.is_empty()
+        }
+        assert is_there("$play\\a.txt") && is_there("$dir\\real\\keep.txt") && (read_folder("$dir\\real", true) ?? []).len() == 2
+
+        assert make_folder(play, "empty", play).is_empty() && unmake_folder("$play\\empty", play).is_empty() && !is_there("$play\\empty")
+        assert unmake_folder(inner, play).contains("empty") && is_there("$inner\\box\\old.txt")
+        assert !unmake_folder("$dir\\real", play).is_empty()
+    }
+}
+
+test "a copy tells what it made" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build(dir)?
+        let play = test_folder("$dir\\play")
+        assert start_paste(Clip { paths: ["$dir\\real\\deep", "$play\\a.txt"] }, play, play).is_empty()
+        assert wait_end().replaced == 0
+        // The folder counts once, not each file in it, and the copy next to its original has its own name.
+        let trips = work_story()
+        assert trips.len() == 2 && trips[0].to == "$play\\deep"
+        assert trips[1].to != "$play\\a.txt" && is_there(trips[1].to)
     }
 }

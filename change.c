@@ -10,14 +10,18 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 enum { IDLE = 0, WORKING = 1, ENDED = 2 };
 enum { RECYCLE = 1, COPY = 2, MOVE = 3 };
 // Where `counts` keeps what happened.
-enum { ERASED = 0, NO_BIN = 1, REFUSED = 2, STOPPED = 3, FAILED = 4, SKIPPED = 5, COUNTS = 6 };
+enum { ERASED = 0, NO_BIN = 1, REFUSED = 2, STOPPED = 3, FAILED = 4, SKIPPED = 5, REPLACED = 6, COUNTS = 7 };
 enum { LONGEST = 32768 };
 // The user told Windows to leave a file out. It counts as a success.
 #define USER_SKIPPED ((HRESULT)0x00270005L)
+// A folder joins one of the same name, or the user still has to be asked: nothing has happened yet.
+#define FOLDER_MERGED ((HRESULT)0x00270006L)
+#define ASKS_LATER ((HRESULT)0x0027000BL)
 
 // One at a time: `state` is WORKING while the thread below owns the others.
 static volatile LONG state = IDLE;
@@ -28,6 +32,57 @@ static WCHAR *paths;  // Each ends with a NUL, and the last with two.
 static WCHAR *dest;
 static WCHAR *fence;  // Nothing outside this folder may change. It is a real path, without links.
 static DWORD clip;    // Which clipboard the files came from.
+
+// What really happened, so it can be undone: where each thing was and where it is now, both with a
+// NUL behind them. What moved along inside a folder isn't told apart.
+static WCHAR *story;
+static size_t story_units, story_room;
+static WCHAR *last_from, *last_to;
+// Something was already there under the name the next copy or move would get.
+static BOOL taken;
+static WCHAR *will_be;
+
+static void forget_story(void) {
+    free(story); free(last_from); free(last_to); free(will_be);
+    story = last_from = last_to = will_be = NULL;
+    taken = FALSE;
+    story_units = story_room = 0;
+}
+
+static BOOL below(const WCHAR *path, const WCHAR *folder) {
+    size_t n = folder ? wcslen(folder) : 0;
+    return n > 0 && wcsncmp(path, folder, n) == 0 && path[n] == L'\\';
+}
+
+static WCHAR *path_of(IShellItem *item) {
+    WCHAR *shell = NULL;
+    if (!item || FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &shell)) || !shell) return NULL;
+    WCHAR *own = _wcsdup(shell);
+    CoTaskMemFree(shell);
+    return own;
+}
+
+// Without memory for it the change still counts, but can't be undone.
+static void note(IShellItem *old, IShellItem *made) {
+    WCHAR *from = path_of(old), *to = path_of(made);
+    if (from && to && !(below(from, last_from) && below(to, last_to))) {
+        size_t a = wcslen(from) + 1, b = wcslen(to) + 1;
+        if (story_units + a + b > story_room) {
+            size_t room = (story_units + a + b) * 2;
+            WCHAR *more = realloc(story, room * sizeof(WCHAR));
+            if (more) { story = more; story_room = room; }
+        }
+        if (story_units + a + b <= story_room) {
+            memcpy(story + story_units, from, a * sizeof(WCHAR));
+            memcpy(story + story_units + a, to, b * sizeof(WCHAR));
+            story_units += a + b;
+        }
+        free(last_from); free(last_to);
+        last_from = from; last_to = to;
+        return;
+    }
+    free(from); free(to);
+}
 
 // Whether a folder really is the fence or in it, after following every link on the way.
 static BOOL folder_inside(const WCHAR *folder) {
@@ -97,20 +152,48 @@ static HRESULT STDMETHODCALLTYPE pre_rename(Sink *me, DWORD f, IShellItem *i, LP
 static HRESULT STDMETHODCALLTYPE post_rename(Sink *me, DWORD f, IShellItem *i, LPCWSTR n, HRESULT hr, IShellItem *c) {
     (void)me; (void)f; (void)i; (void)n; (void)hr; (void)c; return S_OK;
 }
+// Notes whether the name is taken, to tell afterwards whether something was replaced.
+static void look_ahead(IShellItem *item, IShellItem *to, LPCWSTR name) {
+    WCHAR *from = path_of(item), *folder = path_of(to);
+    taken = FALSE;
+    if (from && folder) {
+        const WCHAR *last = wcsrchr(from, L'\\');
+        const WCHAR *as = name && *name ? name : last ? last + 1 : L"";
+        size_t n = wcslen(folder) + wcslen(as) + 2;
+        WCHAR *path = malloc(n * sizeof(WCHAR));
+        if (path) {
+            swprintf(path, n, L"%ls\\%ls", folder, as);
+            taken = GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+            free(will_be);
+            will_be = path;
+        }
+    }
+    free(from); free(folder);
+}
+
 static HRESULT STDMETHODCALLTYPE pre_move(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n) {
-    (void)me; (void)f; (void)n;
+    (void)me; (void)f;
     tell("pre-move", f, i, to, 0);
+    look_ahead(i, to, n);
     return allow(kind == MOVE && item_inside(i, TRUE) && item_inside(to, FALSE));
 }
 static HRESULT STDMETHODCALLTYPE pre_copy(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n) {
-    (void)me; (void)f; (void)i; (void)n;
+    (void)me; (void)f;
     tell("pre-copy", f, i, to, 0);
+    look_ahead(i, to, n);
     return allow(kind != RECYCLE && item_inside(to, FALSE));
 }
 static HRESULT STDMETHODCALLTYPE post_put(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n, HRESULT hr, IShellItem *c) {
-    (void)me; (void)f; (void)i; (void)to; (void)n; (void)c;
+    (void)me; (void)f; (void)to; (void)n;
     tell("post-copy/move", f, i, to, hr);
     if (hr == USER_SKIPPED) counts[SKIPPED]++;
+    if (FAILED(hr) || !c || hr == USER_SKIPPED || hr == FOLDER_MERGED || hr == ASKS_LATER) return S_OK;
+    WCHAR *made = path_of(c);
+    BOOL replaced = taken && made && will_be && _wcsicmp(made, will_be) == 0;
+    free(made);
+    if (replaced) counts[REPLACED]++;
+    // Taking away a copy that replaced something wouldn't bring that back, so it isn't noted.
+    if (kind == MOVE || !replaced) note(i, c);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE pre_new(Sink *me, DWORD f, IShellItem *to, LPCWSTR n) {
@@ -138,7 +221,9 @@ static HRESULT STDMETHODCALLTYPE pre_delete(Sink *me, DWORD flags, IShellItem *i
 static HRESULT STDMETHODCALLTYPE post_delete(Sink *me, DWORD flags, IShellItem *item, HRESULT hr, IShellItem *in_bin) {
     (void)me; (void)flags; (void)item;
     tell(in_bin ? "post-delete (in bin)" : "post-delete (not in bin)", flags, item, NULL, hr);
-    if (kind == RECYCLE && SUCCEEDED(hr) && !in_bin) counts[ERASED]++;
+    if (kind == RECYCLE && SUCCEEDED(hr)) {
+        if (in_bin) note(item, in_bin); else counts[ERASED]++;
+    }
     return S_OK;
 }
 
@@ -233,6 +318,7 @@ int32_t grew_change(int32_t what, const uint16_t *list, uint32_t list_units, con
     if (only_in_units == 0 || list_units == 0) return 0;
     if (InterlockedCompareExchange(&state, WORKING, IDLE) != IDLE) return 0;
     memset(counts, 0, sizeof counts);
+    forget_story();
     kind = what;
     keep_both = both != 0;
     clip = GetClipboardSequenceNumber();
@@ -257,6 +343,17 @@ int32_t grew_change_state(uint32_t *out) {
         InterlockedExchange(&state, IDLE);
     }
     return now;
+}
+
+// What the change that just ended did. Returns how many units that takes, and hands it over when it fits.
+uint32_t grew_change_story(uint16_t *out, uint32_t room) {
+    if (InterlockedCompareExchange(&state, 0, 0) != IDLE || story_units > UINT32_MAX) return 0;
+    uint32_t n = (uint32_t)story_units;
+    if (n > 0 && n <= room) {
+        memcpy(out, story, n * sizeof(WCHAR));
+        forget_story();
+    }
+    return n;
 }
 
 static BOOL CALLBACK find_window(HWND h, LPARAM out) {
@@ -332,7 +429,10 @@ int wmain(int c, WCHAR **a) {
     for (int i = 5; i < c; i++) { wcscpy(list + units, a[i]); units += (uint32_t)wcslen(a[i]) + 1; }
     if (!grew_change(_wtoi(a[1]), list, units, a[4], (uint32_t)wcslen(a[4]), a[3], (uint32_t)wcslen(a[3]), _wtoi(a[2]))) { printf("didn't start\n"); return 1; }
     while (grew_change_state(out) != ENDED) Sleep(20);
-    printf("erased %u, no bin %u, refused %u, stopped %u, failed %u, skipped %u\n", out[0], out[1], out[2], out[3], out[4], out[5]);
+    printf("erased %u, no bin %u, refused %u, stopped %u, failed %u, skipped %u, replaced %u\n", out[0], out[1], out[2], out[3], out[4], out[5], out[6]);
+    static uint16_t text[LONGEST];
+    uint32_t n = grew_change_story(text, LONGEST);
+    for (uint32_t i = 0; i < n; i += (uint32_t)wcslen(text + i) + 1) printf("  story: %ls\n", (WCHAR *)text + i);
     return 0;
 }
 #endif

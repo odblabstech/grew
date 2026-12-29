@@ -66,6 +66,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.key(.Char { ch: 'c' }, held, .Copy)
             v.key(.Char { ch: 'x' }, held, .Cut)
             v.key(.Char { ch: 'v' }, held, .Paste)
+            v.key(.Char { ch: 'z' }, held, .Undo)
         }
     }
 }
@@ -80,6 +81,7 @@ priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
                     .Delete => "Moving to the Recycle Bin…"
                     .Copy => "Copying…"
                     .Move => "Moving…"
+                    .Uncopy => "Undoing…"
                     .Nothing => if !s.done.is_empty() {
                         s.done.clone()
                     } else {
@@ -88,6 +90,7 @@ priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
                 }
                 v.text_box("about", text, .Fill, .Hug, l.muted)
                 if !s.can_change() { return }
+                if s.steps.len() > 0 { action(mut v, "undo", undo_label(s.steps[s.steps.len() - 1].did), .Undo) }
                 if s.tab == .Browse && !s.searching && !s.closed {
                     action(mut v, "folder", "New folder", .AskFolder)
                     if s.clip_files { action(mut v, "paste", "Paste", .Paste) }
@@ -107,6 +110,16 @@ priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
             .Rename => draw_name(s, l, "Rename", mut v)
             .NewFolder => draw_name(s, l, "Make folder", mut v)
         }
+    }
+}
+
+priv fn undo_label(did: Did) -> str {
+    match did {
+        .MakeFolder => "Undo new folder"
+        .Rename => "Undo rename"
+        .Copy => "Undo copy"
+        .Move => "Undo move"
+        .Delete => "Undo delete"
     }
 }
 

@@ -7,6 +7,7 @@ priv const MOST_ITEMS: u64 = 200
 /// The most results looked through to find some the user can open.
 priv const MOST_CHECKED: u64 = 25_600
 priv const MOST_HISTORY: u64 = 100
+priv const MOST_STEPS: u64 = 100
 priv const GIVE_UP_NS: u64 = 120_000_000_000
 priv const SETUP_GIVE_UP_NS: u64 = 30_000_000_000
 /// Two clicks closer together than this open something, as in Windows.
@@ -53,7 +54,7 @@ pub enum Msg {
     Visit(str), Daily, SavedScans
     AskDelete, AskRename, AskFolder, Typed(ui.FieldChange), Yes, No
     /// Like `Step` and `Edge`, picking all lines on the way.
-    StretchBy(i32), StretchTo(bool), All, Copy, Cut, Paste
+    StretchBy(i32), StretchTo(bool), All, Copy, Cut, Paste, Undo
 }
 
 @derive(Copy)
@@ -161,6 +162,8 @@ pub struct State {
     /// What Windows is doing now, and with what.
     work: Work = .Nothing
     working_on: Vec<str> = []
+    /// What can be undone, the last thing at the end. It is forgotten when the window closes.
+    steps: Vec<Step> = []
     /// Where it is pasting, and what was there before.
     pasting_in: str = ""
     before: Map<str, bool> = Map.new()
@@ -880,6 +883,7 @@ priv fn State.answer(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Cloc
                 s.question = .Rename(move path)
                 return
             }
+            s.remember(.Rename, [Trip { from: path.clone(), to: join_path(folder_of(path), name) }])
             s.done = "Renamed to $name."
             s.show_change(join_path(folder_of(path), name))
         }
@@ -889,6 +893,7 @@ priv fn State.answer(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Cloc
                 s.question = .NewFolder(move folder)
                 return
             }
+            s.remember(.MakeFolder, [Trip { from: "", to: join_path(folder, name) }])
             s.done = "Made $name."
             s.show_change(join_path(folder, name))
         }
@@ -907,6 +912,85 @@ priv fn State.show_change(mut s: State, path: str) needs { Win, std.sys.Fs, std.
     }
 }
 
+priv fn State.remember(mut s: State, did: Did, move trips: Vec<Trip>) {
+    if trips.is_empty() { return }
+    s.steps.push(Step { did, trips: move trips })
+    if s.steps.len() > MOST_STEPS { let _ = try s.steps.remove(0) }
+}
+
+/// Takes back the last thing the user did here.
+priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !s.can_change() { return }
+    let .Some(step) = (try s.steps.pop()).ok() else { return }
+    s.problem = ""
+    // What to pick afterwards, if it is listed.
+    let back: Vec<str> = []
+    match step.did {
+        .MakeFolder => {
+            s.problem = unmake_folder(step.trips[0].to, s.only_in)
+            if s.problem.is_empty() { s.done = "Undone: ${name_of(step.trips[0].to)} is gone again." }
+        }
+        .Rename => {
+            let old = step.trips[0].from.clone()
+            s.problem = rename(step.trips[0].to, name_of(old), s.only_in)
+            if s.problem.is_empty() {
+                s.done = "Undone: it is called ${shorten(name_of(old), 40)} again."
+                back.push(move old)
+            }
+        }
+        .Copy => {
+            // Copies go to the Recycle Bin, in case the user has worked on them since.
+            let paths: Vec<str> = []
+            for t in step.trips { if is_there(t.to) { paths.push(t.to.clone()) } }
+            if paths.is_empty() {
+                s.problem = "The copies aren't there any more."
+                return
+            }
+            s.problem = start_delete(paths, s.only_in)
+            if s.problem.is_empty() {
+                s.work = .Uncopy
+                s.working_on = move paths
+            }
+            return
+        }
+        .Move | .Delete => {
+            let r = put_back(step.trips, s.only_in)
+            s.problem = r.problem.clone()
+            for p in r.placed { back.push(p.clone()) }
+            if s.problem.is_empty() {
+                let folder = folder_of(back[0])
+                let where = if folder == s.place { "" } else { " in ${shorten(name_of(folder), 30)}" }
+                let one = back.len() == 1
+                s.done = "Undone: ${if one { what([step.trips[0].from.clone()]) } else { what(back) }} ${if one { "is" } else { "are" }} back$where"
+                s.done.push(if r.renamed == 0 {
+                    "."
+                } else if one {
+                    ", now called ${shorten(name_of(back[0]), 40)}."
+                } else {
+                    ", ${r.renamed} with a number, because the name was taken."
+                })
+            }
+        }
+    }
+    s.known = Map.new()
+    s.refresh_kept()
+    s.pick_paths(back)
+}
+
+/// Picks these, if any of them is listed.
+priv fn State.pick_paths(mut s: State, paths: Vec<str>) {
+    let wanted: Map<str, bool> = Map.new()
+    for p in paths { wanted.insert(p.clone(), true) }
+    let first = true
+    for i in 0..s.things.len() {
+        if wanted.lookup(s.path_of(i)).is_none() { continue }
+        if first { s.pick_only(i.to_u32()) }
+        first = false
+        s.things[i].picked = true
+        if s.picked == .Some(i.to_u32()) { s.reveal_line(i) }
+    }
+}
+
 /// Tells how it went, once Windows is done copying, moving or deleting.
 priv fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if s.work == .Nothing { return }
@@ -915,9 +999,11 @@ priv fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.
     let paths = std.mem.take(mut s.working_on)
     s.work = .Nothing
     s.news = true
+    let did: Option<Did> = match work { .Delete => .Some(.Delete), .Copy => .Some(.Copy), .Move => .Some(.Move), _ => .None }
+    if did is .Some(d) { s.remember(d, work_story()) }
     s.tell(work, end, paths)
     s.known = Map.new()
-    if work == .Delete || s.place != s.pasting_in || s.tab != .Browse || s.searching {
+    if work == .Delete || work == .Uncopy || s.place != s.pasting_in || s.tab != .Browse || s.searching {
         s.refresh_kept()
         return
     }
@@ -943,6 +1029,12 @@ priv fn State.tell(mut s: State, work: Work, end: Outcome, paths: Vec<str>) need
     let is = if paths.len() == 1 { "is" } else { "are" }
     if end.refused > 0 {
         s.problem = "Stopped: something would have changed outside the test folder."
+    } else if work == .Uncopy {
+        if left == 0 {
+            s.done = "Undone: ${if paths.len() == 1 { "the copy is" } else { "the copies are" }} in the Recycle Bin."
+        } else {
+            s.problem = "Not all copies could be taken away."
+        }
     } else if work == .Delete {
         if end.erased > 0 {
             s.problem = "What was too large for the Recycle Bin is gone for good, as you told Windows."
@@ -963,6 +1055,8 @@ priv fn State.tell(mut s: State, work: Work, end: Outcome, paths: Vec<str>) need
             s.problem = "Stopped before everything was ${done.lower()}."
         } else if end.failed {
             s.problem = "Windows couldn't ${if work == .Copy { "copy" } else { "move" }} everything."
+        } else if end.replaced > 0 {
+            s.done = "$done $all here. What was replaced can't be brought back."
         } else if end.skipped > 0 {
             s.done = "$done, but ${end.skipped} skipped, as you told Windows."
         } else {
@@ -981,6 +1075,7 @@ priv fn keeps_question(msg: Msg) -> bool {
 }
 
 priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let asked = s.question != .Nothing
     if !keeps_question(msg) {
         // Enter on a line of the list answers the question instead of opening the line.
         if s.question != .Nothing && msg is .OpenPicked {
@@ -999,6 +1094,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
         .Copy => s.take(false)
         .Cut => s.take(true)
         .Paste => s.paste()
+        .Undo => { if !asked { s.undo() } }
         .All => {
             if !s.can_change() || s.things.is_empty() { return }
             for t in mut s.things { t.picked = true }

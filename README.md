@@ -69,6 +69,11 @@ from elsewhere can be copied in, which only reads them.
 | Delete | move to the Recycle Bin, after asking |
 | F2 | rename |
 | Ctrl+Shift+N | new folder |
+| Ctrl+Z | undo the last of these, one step at a time |
+
+Undo never replaces or erases anything: what comes back gets a number when its name is taken, and undoing a
+copy moves the copy to the Recycle Bin. It can't bring back a file that you told Windows to replace. The
+steps are forgotten when you close Grew; what you deleted is still in the Recycle Bin then.
 
 Windows itself does the copying and moving: it asks about files with the same name and shows how far a long
 copy is. A copy goes on when you close Grew. What you cut in Grew and paste in
