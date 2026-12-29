@@ -20,6 +20,10 @@ pub struct Look {
     track: ui.StyleId
     thumb: ui.StyleId
     picked: ui.StyleId
+    /// Where dragged files would go.
+    target: ui.StyleId
+    list_target: ui.StyleId
+    crumb_target: ui.StyleId
     columns: ui.StyleId
     column: ui.StyleId
     column_right: ui.StyleId
@@ -49,6 +53,9 @@ pub fn look(mut v: ui.View<Msg>) -> Look {
         })
         still: v.style(row)
         picked: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.28)), ..row })
+        target: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.45)), ..row })
+        list_target: v.style(ui.Style { bg: .Some(t.surface), radius: 10.0, border_w: 1.0, border: .Some(t.accent), pad: ui.Insets.all(6.0) })
+        crumb_target: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.45)), font: ui.Font.sized(13.0, 0), ..crumb })
         thumb: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.25)) })
         columns: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
         column: v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
@@ -120,9 +127,9 @@ pub fn bar(mut v: ui.View<Msg>, l: Look, width: f32, part: f32, color: ui.Color)
     }
 }
 
-pub fn draw_empty(icon: str, title: str, info: str, l: Look, mut v: ui.View<Msg>) {
+pub fn draw_empty(icon: str, title: str, info: str, l: Look, mut v: ui.View<Msg>, target: bool = false) {
     let head = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
-    v.col("empty", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center, style: l.list }) { mut v =>
+    v.col("empty", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center, style: if target { l.list_target } else { l.list } }) { mut v =>
         mark(mut v, "icon", icon, 30.0, l.t.muted)
         v.text("title", title, head)
         v.text("info", info, l.muted)

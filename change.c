@@ -28,6 +28,7 @@ static volatile LONG state = IDLE;
 static uint32_t counts[COUNTS];
 static int32_t kind;
 static BOOL keep_both;
+static BOOL from_clip;  // What is moved was cut, and not dragged.
 static WCHAR *paths;  // Each ends with a NUL, and the last with two.
 static WCHAR *dest;
 static WCHAR *fence;  // Nothing outside this folder may change. It is a real path, without links.
@@ -294,7 +295,7 @@ static DWORD WINAPI work(void *unused) {
         counts[FAILED]++;
     }
     // What was cut and is now moved can't be pasted again.
-    if (kind == MOVE && !any_left() && GetClipboardSequenceNumber() == clip && open_clipboard(NULL)) {
+    if (kind == MOVE && from_clip && !any_left() && GetClipboardSequenceNumber() == clip && open_clipboard(NULL)) {
         EmptyClipboard();
         CloseClipboard();
     }
@@ -312,15 +313,17 @@ static WCHAR *keep(const uint16_t *text, size_t units) {
 }
 
 // Starts it on a thread of its own, because Windows may show questions that wait for an answer.
-// Each text's length counts its units without the last NUL. Returns 0 when it couldn't start.
+// Each text's length counts its units without the last NUL. `options`: 1 gives copies another name when
+// theirs is taken, 2 empties the clipboard once all is moved. Returns 0 when it couldn't start.
 int32_t grew_change(int32_t what, const uint16_t *list, uint32_t list_units, const uint16_t *to, uint32_t to_units,
-                    const uint16_t *only_in, uint32_t only_in_units, int32_t both) {
+                    const uint16_t *only_in, uint32_t only_in_units, int32_t options) {
     if (only_in_units == 0 || list_units == 0) return 0;
     if (InterlockedCompareExchange(&state, WORKING, IDLE) != IDLE) return 0;
     memset(counts, 0, sizeof counts);
     forget_story();
     kind = what;
-    keep_both = both != 0;
+    keep_both = (options & 1) != 0;
+    from_clip = (options & 2) != 0;
     clip = GetClipboardSequenceNumber();
     paths = keep(list, list_units);
     dest = keep(to, to_units);

@@ -62,7 +62,7 @@ windows of Windows is up to you.
 
 ### Trying out changes
 
-New folder, rename, copy, move and delete to the Recycle Bin are being tested, and work only inside one
+New folder, rename, copy, move, drag and drop, and delete to the Recycle Bin are being tested, and work only inside one
 folder you set aside for it. Put an empty file called `grew-test-folder.txt` in that folder, then run
 `grew --test-changes FOLDER`. Changes outside it are refused, also through links that lead out of it. Files
 from elsewhere can be copied in, which only reads them.
@@ -75,6 +75,13 @@ from elsewhere can be copied in, which only reads them.
 | F2 | rename |
 | Ctrl+Shift+N | new folder |
 | Ctrl+Z | undo the last of these, one step at a time |
+| Escape | stop dragging |
+
+Files can be dragged onto a folder in the list, a part of the path at the top, or the open folder. Within the
+test folder that moves them, or copies them while you hold Ctrl; what comes from elsewhere is copied. Dragging
+to and from Windows Explorer works too. What you drag out of Grew is copied, unless you hold Shift: then the
+other app moves it, out of the test folder. Dragging with the right button, and things that aren't files on
+your PC yet, such as mail attachments, aren't supported.
 
 Undo never replaces or erases anything: what comes back gets a number when its name is taken, and undoing a
 copy moves the copy to the Recycle Bin. It can't bring back a file that you told Windows to replace. The

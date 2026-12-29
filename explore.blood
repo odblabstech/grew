@@ -58,7 +58,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .Hidden)
     v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Focus)
     v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Focus)
-    if s.question != .Nothing { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
+    if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.question != .Nothing { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
     if !s.only_in.is_empty() {
         v.key(.Delete, none, .AskDelete)
         v.key(.F { n: 2 }, none, .AskRename)
@@ -98,8 +98,8 @@ priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
                         "Test: only ${shorten(s.only_in, if n > 0 { 28 } else { 55 })} can change."
                     }
                 }
-                v.text_box("about", text, .Fill, .Hug, l.muted)
-                if !s.can_change() { return }
+                v.text_box("about", if s.drag.over { drag_text(s) } else { move text }, .Fill, .Hug, l.muted)
+                if !s.can_change() || s.drag.over { return }
                 if s.steps.len() > 0 { action(mut v, "undo", undo_label(s.steps[s.steps.len() - 1].did), .Undo) }
                 if s.tab == .Browse && !s.searching && !s.closed {
                     action(mut v, "folder", "New folder", .AskFolder)
@@ -120,6 +120,16 @@ priv fn draw_actions(s: State, l: Look, mut v: ui.View<Msg>) {
             .Rename => draw_name(s, l, "Rename", mut v)
             .NewFolder => draw_name(s, l, "Make folder", mut v)
         }
+    }
+}
+
+/// What dropping the files here would do.
+pub fn drag_text(s: State) -> str {
+    let name = shorten(name_of(s.drag.folder), 30)
+    match s.drag.work {
+        .Move => "Move ${what(s.drag.load.paths)} to $name. Hold Ctrl to copy."
+        .Copy => "Copy ${what(s.drag.load.paths)} to $name."
+        _ => if s.drag.why.is_empty() { "Drop on a folder." } else { s.drag.why.clone() }
     }
 }
 
@@ -157,7 +167,8 @@ priv fn draw_side(s: State, l: Look, mut v: ui.View<Msg>) {
         for i in 0..s.places.len() {
             let p = s.places[i]
             let here = s.tab == .Browse && !s.searching && p.path.lower() == s.place.lower()
-            v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if here { l.picked } else { l.open } }) { mut v =>
+            let target = s.drops_on(.Side(i.to_u32()))
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 10.0, style: if target { l.target } else if here { l.picked } else { l.open } }) { mut v =>
                 v.on_click(.Go(p.path.clone()))
                 mark(mut v, "icon", p.icon, 15.0, if here { l.t.accent } else { l.t.muted })
                 v.text_box("name", p.name, .Fill, .Hug, if here { l.name } else { l.file })
@@ -225,7 +236,7 @@ priv fn draw_crumbs(s: State, l: Look, mut v: ui.View<Msg>) {
             v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
                 if i > 0 { mark(mut v, "sep", "chevron.right", 9.0, l.t.muted) }
                 let last = i + 1 == parts.len()
-                v.button_styled("part", shorten(parts[i], if last { 30 } else { 16 }), if last { l.crumb_here } else { l.crumb }, .Go(path.clone()))
+                v.button_styled("part", shorten(parts[i], if last { 30 } else { 16 }), if s.drops_on(.Crumb(i.to_u32())) { l.crumb_target } else if last { l.crumb_here } else { l.crumb }, .Go(path.clone()))
             }
         }
     }
@@ -284,7 +295,7 @@ priv fn draw_nothing(s: State, l: Look, mut v: ui.View<Msg>) {
     } else if s.tab == .Files {
         draw_empty("doc", "No scan yet", "Scan $DRIVE to see its largest files.", l, mut v)
     } else {
-        draw_empty("folder", "This folder is empty", if s.show_hidden { "" } else { "Hidden files aren't shown." }, l, mut v)
+        draw_empty("folder", "This folder is empty", if s.show_hidden { "" } else { "Hidden files aren't shown." }, l, mut v, s.drops_on(.Here))
     }
 }
 
@@ -301,7 +312,7 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
     let anywhere = s.anywhere()
     let line = s.line()
     let count = s.things.len()
-    v.col("frame", ui.Box { h: .Fill, gap: 4.0, style: l.list }) { mut v =>
+    v.col("frame", ui.Box { h: .Fill, gap: 4.0, style: if s.drops_on(.Here) { l.list_target } else { l.list } }) { mut v =>
         if !anywhere {
             v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, style: l.columns }) { mut v =>
                 v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
@@ -361,8 +372,17 @@ priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
     let t = s.things[i]
     let anywhere = s.anywhere()
     let faded = t.hidden || (s.cut.len() > 0 && s.cut.lookup(s.path_of(i)).is_some())
-    v.row_ix(i, ui.Box { h: .Fixed(s.line()), align: .Center, gap: 12.0, style: if t.picked { l.picked } else { l.open } }) { mut v =>
+    v.row_ix(i, ui.Box { h: .Fixed(s.line()), align: .Center, gap: 12.0, style: if s.drops_on(.Line(i.to_u32())) { l.target } else if t.picked { l.picked } else { l.open } }) { mut v =>
         v.on_click(.Pick(i.to_u32()))
+        // With this the library no longer counts a press as a click, so letting go near it picks the line.
+        if !s.only_in.is_empty() {
+            v.on_drag { e => match e.kind {
+                .Move => if !s.drag.pulled && is_pull(e.dx, e.dy) { .Some(.Pull(i.to_u32())) } else { .None }
+                .End => if s.drag.pulled { .Some(.LetGo) } else if is_pull(e.dx, e.dy) { .None } else { .Some(.Pick(i.to_u32())) }
+                .Cancel => if s.drag.pulled { .Some(.LetGo) } else { .None }
+                _ => .None
+            } }
+        }
         v.describe(0, t.name)
         let ink = if faded || !t.is_folder { l.t.muted } else { l.folder }
         mark(mut v, "icon", if t.is_link { "arrow.up.right.square" } else if t.is_folder { "folder.fill" } else { file_icon(t.name) }, 16.0, ink)

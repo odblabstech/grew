@@ -1,0 +1,139 @@
+/// Dragging files: what may be dropped where, above all what must be refused.
+namespace grew
+
+/// A test folder `play` next to a folder `real`, with a link from one to the other.
+priv fn build_drag(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for f in ["play\\inner\\deep", "play\\other", "real"] { std.sys.Fs.make_dir_all("$dir\\$f")? }
+    for f in ["play\\$TEST_MARK", "play\\a.txt", "play\\inner\\b.txt", "real\\keep.txt"] { std.sys.write_text("$dir\\$f", f)? }
+    let _ = std.sys.Process.run(std.sys.Command.win_shell("C:\\Windows\\System32\\cmd.exe", "mklink /J \"$dir\\play\\link\" \"$dir\\real\""))?
+}
+
+test "a drop moves within the test folder, and only copies what comes from elsewhere" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build_drag(dir)?
+        let play = test_folder("$dir\\play")
+        let inner = "$play\\inner"
+        let none: Vec<Place> = []
+
+        let own = weigh(["$play\\a.txt"], none, play)
+        assert own.stuck.is_empty()
+        assert drop_work(own, inner, 0, true, play).0 == .Move
+        assert drop_work(own, inner, SHIFT_HELD, true, play).0 == .Move
+        assert drop_work(own, inner, CTRL_HELD, true, play).0 == .Copy
+        // Back where it was does nothing, but a copy can go there.
+        assert drop_work(own, play, 0, true, play).0 == .Nothing
+        assert drop_work(own, play, CTRL_HELD, true, play).0 == .Copy
+        // Shortcuts and the right button, which would ask first, aren't there.
+        for keys in [ALT_HELD, SHIFT_HELD | CTRL_HELD, 2] { assert drop_work(own, inner, keys, true, play).0 == .Nothing }
+        // The other app doesn't let it be moved.
+        assert drop_work(own, inner, 0, false, play).0 == .Copy
+        assert drop_work(own, inner, SHIFT_HELD, false, play).0 == .Nothing
+
+        let foreign: Vec<Vec<str>> = [["$dir\\real\\keep.txt"], ["$play\\a.txt", "$dir\\real\\keep.txt"], ["$play\\link\\keep.txt"]]
+        for paths in foreign {
+            let load = weigh(paths.clone(), none, play)
+            assert !load.stuck.is_empty()
+            assert drop_work(load, inner, 0, true, play).0 == .Copy
+            assert drop_work(load, inner, SHIFT_HELD, true, play).0 == .Nothing
+        }
+        // Nothing can be dropped outside, also not through a link or with any key.
+        for folder in ["$dir\\real", "$play\\link", dir.clone(), "$play\\..\\real", "C:", "C:\\Windows", "$play\\absent", ""] {
+            for keys in [0u32, SHIFT_HELD, CTRL_HELD] { assert drop_work(own, folder, keys, true, play).0 == .Nothing }
+        }
+        assert drop_work(own, inner, 0, true, "").0 == .Nothing
+        assert drop_work(Load {}, inner, 0, true, play).0 == .Nothing
+
+        // Not into itself, nor into something in it.
+        let box = weigh([inner.clone()], none, play)
+        for folder in [inner.clone(), "$inner\\deep"] {
+            for keys in [0u32, CTRL_HELD] { assert drop_work(box, folder, keys, true, play).1.contains("itself") }
+        }
+        assert drop_work(box, "$play\\other", 0, true, play).0 == .Move
+
+        // The file that marks the test folder stays, also among others.
+        let mark = weigh(["$play\\a.txt", "$play\\$TEST_MARK"], none, play)
+        for can_move in [true, false] {
+            let (work, why) = drop_work(mark, inner, 0, can_move, play)
+            assert work == .Nothing && why.contains("marks")
+        }
+        // One of Windows' own folders can only be copied.
+        let place = weigh(["$play\\other"], [Place { name: "Other", path: "$play\\other", icon: "" }], play)
+        assert drop_work(place, inner, 0, true, play).0 == .Copy
+        assert drop_work(place, inner, SHIFT_HELD, true, play).0 == .Nothing
+    }
+}
+
+test "dropped files are moved without touching the clipboard" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build_drag(dir)?
+        let play = test_folder("$dir\\play")
+        let number = Win.clip_number()
+        assert start_paste(Clip { paths: ["$play\\a.txt"], cut: true, dropped: true }, "$play\\inner", play).is_empty()
+        let done = false
+        for _ in 0..500 {
+            if work_end() is .Some(end) {
+                assert !end.failed && end.refused == 0
+                done = true
+                break
+            }
+            std.time.sleep(std.time.millis(20))
+        }
+        assert done && is_there("$play\\inner\\a.txt") && !is_there("$play\\a.txt")
+        assert Win.clip_number() == number
+        // The locks are the same as for pasting.
+        assert !start_paste(Clip { paths: ["$dir\\real\\keep.txt"], cut: true, dropped: true }, play, play).is_empty()
+        assert !start_paste(Clip { paths: ["$play\\inner\\a.txt"], cut: true, dropped: true }, "$play\\link", play).is_empty()
+        // Without a window there is nothing to drag from.
+        assert !start_drag(["$play\\inner\\a.txt"], true, play)
+    }
+}
+
+priv fn drag_sample() -> State {
+    let things: Vec<Thing> = []
+    for i in 0..40 { things.push(Thing { name: "$i", folder: "C:\\far", is_folder: i % 2 == 0 }) }
+    State { only_in: "C:\\play", place: "C:\\play\\inner", things: move things, places: [Place { name: "Home", path: "C:\\Users\\me", icon: "" }] }
+}
+
+test "the mouse finds the folder it is over" {
+    let s = drag_sample()
+    let a = Areas {
+        list: ui.Rect.new(200.0, 100.0, 600.0, 300.0), side: [ui.Rect.new(0.0, 100.0, 180.0, 32.0)]
+        crumbs: [ui.Rect.new(300.0, 20.0, 30.0, 20.0), ui.Rect.new(335.0, 20.0, 40.0, 20.0), ui.Rect.new(380.0, 20.0, 40.0, 20.0)]
+    }
+    assert s.target_at(a, 250.0, 105.0) == .Line(0)
+    assert s.folder_at(.Line(0)) == "C:\\play\\inner\\0"
+    // A file, and the space below the last line, mean the open folder.
+    assert s.target_at(a, 250.0, 135.0) == .Here && s.folder_at(.Here) == "C:\\play\\inner"
+    assert s.target_at(a, 10.0, 110.0) == .Side(0) && s.folder_at(.Side(0)) == "C:\\Users\\me"
+    assert s.target_at(a, 340.0, 30.0) == .Crumb(1) && s.folder_at(.Crumb(1)) == "C:\\play" && s.folder_at(.Crumb(0)) == "C:"
+    let beside: Vec<(f32, f32)> = [(190.0, 110.0), (250.0, 90.0), (250.0, 401.0), (-5.0, -5.0)]
+    for (x, y) in beside {
+        assert s.target_at(a, x, y) == .Nowhere && s.folder_at(.Nowhere).is_empty()
+    }
+    // Scrolled down, the same point is another line.
+    s.y = 60.0
+    assert s.target_at(a, 250.0, 105.0) == .Line(2)
+
+    s.y = 0.0
+    s.searching = true
+    assert s.target_at(a, 250.0, 105.0) == .Line(0) && s.folder_at(.Line(0)) == "C:\\far\\0"
+    assert s.target_at(a, 250.0, 150.0) == .Nowhere
+    s.searching = false
+    s.tab = .Growth
+    assert s.target_at(a, 250.0, 105.0) == .Nowhere
+}
+
+test "a list scrolls only near its edges" {
+    let list = ui.Rect.new(200.0, 100.0, 600.0, 300.0)
+    assert edge_scroll(list, 250.0, 105.0, 30.0) < 0.0
+    assert edge_scroll(list, 250.0, 395.0, 30.0) > 0.0
+    let still: Vec<(f32, f32)> = [(250.0, 250.0), (250.0, 95.0), (250.0, 405.0), (100.0, 105.0)]
+    for (x, y) in still { assert edge_scroll(list, x, y, 30.0) == 0.0 }
+    assert !is_pull(3.0, -4.0) && is_pull(0.0, 6.0) && is_pull(-6.0, 0.0)
+}

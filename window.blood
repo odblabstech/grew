@@ -12,6 +12,9 @@ priv const GIVE_UP_NS: u64 = 120_000_000_000
 priv const SETUP_GIVE_UP_NS: u64 = 30_000_000_000
 /// Two clicks closer together than this open something, as in Windows.
 priv const DOUBLE_CLICK_NS: u64 = 500_000_000
+/// The time between two steps of two lines when dragged files make the list scroll. Each step draws the
+/// window anew, which takes most of the work.
+priv const SCROLL_NS: u64 = 120_000_000
 /// Points per notch of the mouse wheel come from the UI library; this is only a first guess of the
 /// list's height, until the mouse is over it.
 priv const FIRST_VIEW: f32 = 480.0
@@ -58,6 +61,8 @@ pub enum Msg {
     /// Where in the window, and where the list is.
     RightClick(f32, f32, ui.Rect), MenuKey, MenuStep(bool), MenuEnter, Choose(u64), CloseMenu
     OpenWith, Explorer, CopyPath, Properties
+    /// The mouse pulls at a line, lets go of it, and Escape ends the drag.
+    Pull(u32), LetGo, StopDrag
 }
 
 @derive(Copy)
@@ -98,6 +103,7 @@ pub struct State {
     /// Where in the window the list is, once the mouse was over it.
     area: ui.Rect = ui.Rect.zero()
     menu: Menu = Menu {}
+    drag: Drag = Drag {}
     /// The scroll bar is being dragged.
     dragging: bool = false
     /// While this isn't blank, its results replace the open tab.
@@ -841,14 +847,89 @@ priv fn State.look_at_clipboard(mut s: State) needs { Win } {
 
 priv fn State.paste(mut s: State) needs { Win, Writer } {
     if !s.can_change() || s.tab != .Browse || s.searching || s.closed { return }
-    let clip = read_clipboard()
-    s.problem = start_paste(clip, s.place, s.only_in)
+    s.put(read_clipboard(), s.place.clone())
+}
+
+/// Starts copying or moving things into a folder.
+priv fn State.put(mut s: State, clip: Clip, move folder: str) needs { Win, Writer } {
+    s.problem = start_paste(clip, folder, s.only_in)
     if !s.problem.is_empty() { return }
     s.work = if clip.cut { .Move } else { .Copy }
-    s.pasting_in = s.place.clone()
     s.before = Map.new()
-    for t in read_folder(s.place, true) ?? [] { s.before.insert(t.name.clone(), true) }
+    if folder == s.place { for t in read_folder(folder, true) ?? [] { s.before.insert(t.name.clone(), true) } }
+    s.pasting_in = move folder
     s.working_on = clip.paths.clone()
+}
+
+/// Starts dragging what is picked, or the line the mouse pulls at when that isn't.
+priv fn State.pull(mut s: State, i: u32) needs { Win, Writer } {
+    s.drag.pulled = true
+    if !s.can_change() || i.to_u64() >= s.things.len() { return }
+    if !s.things[i.to_u64()].picked { s.pick_only(i) }
+    s.picked_ns = 0
+    s.problem = ""
+    let paths = s.picked_paths()
+    let load = weigh(paths.clone(), s.places, s.only_in)
+    s.drag.going = start_drag(paths, load.stuck.is_empty(), s.only_in)
+    if !s.drag.going { s.problem = "Windows couldn't start dragging this." }
+}
+
+/// Whether files being dragged would go there now.
+pub fn State.drops_on(s: State, target: Target) -> bool { s.drag.over && s.drag.work != .Nothing && s.drag.target == target }
+
+/// Keeps up with files that are dragged over the window, and takes them in when they are dropped.
+priv fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writer } {
+    if s.drag.going != h.dragging {
+        s.drag.going = h.dragging
+        s.news = true
+    }
+    if h.phase == 0 {
+        if s.drag.over {
+            s.drag.over = false
+            s.news = true
+        }
+        return
+    }
+    if !s.drag.over || h.visit != s.drag.visit {
+        s.drag.over = true
+        s.drag.visit = h.visit
+        s.drag.load = weigh(dragged_files(), s.places, s.only_in)
+        s.drag.folder = ""
+        s.drag.target = .Nowhere
+        s.drag.work = .Nothing
+        s.drag.why = ""
+        s.news = true
+    }
+    let now = std.perf.now_ns()
+    let by = edge_scroll(areas.list, h.x, h.y, 2.0 * s.line())
+    if by != 0.0 && h.phase == 1 && now - s.drag.scrolled_ns > SCROLL_NS {
+        s.drag.scrolled_ns = now
+        let old = s.y
+        s.view = areas.list.h
+        s.scroll_to(s.y + by)
+        if s.y != old { s.news = true }
+    }
+    let target = s.target_at(areas, h.x, h.y)
+    let folder = s.folder_at(target)
+    if target != s.drag.target || folder != s.drag.folder || h.keys != s.drag.keys {
+        let (work, why) = if s.work == .Nothing { drop_work(s.drag.load, folder, h.keys, h.can_move, s.only_in) } else { (Work.Nothing, "") }
+        s.news = s.news || target != s.drag.target || work != s.drag.work || why != s.drag.why || folder != s.drag.folder
+        s.drag.target = target
+        s.drag.folder = move folder
+        s.drag.keys = h.keys
+        s.drag.work = work
+        s.drag.why = move why
+        answer_drag(work, s.drag.folder)
+    }
+    if h.phase != 2 { return }
+    s.drag.over = false
+    s.news = true
+    // These were about what was picked or done before.
+    s.question = .Nothing
+    s.menu = Menu {}
+    s.done = ""
+    if s.drag.work == .Nothing { return }
+    s.put(Clip { paths: s.drag.load.paths.clone(), cut: s.drag.work == .Move, dropped: true }, s.drag.folder.clone())
 }
 
 /// One thing by its name, or how many there are.
@@ -1059,16 +1140,17 @@ priv fn State.tell(mut s: State, work: Work, end: Outcome, paths: Vec<str>) need
         }
     } else {
         let done = if work == .Copy { "Copied" } else { "Moved" }
+        let here = if s.pasting_in == s.place && s.tab == .Browse && !s.searching { "here" } else { "to ${shorten(name_of(s.pasting_in), 30)}" }
         if end.stopped {
             s.problem = "Stopped before everything was ${done.lower()}."
         } else if end.failed {
             s.problem = "Windows couldn't ${if work == .Copy { "copy" } else { "move" }} everything."
         } else if end.replaced > 0 {
-            s.done = "$done $all here. What was replaced can't be brought back."
+            s.done = "$done $all $here. What was replaced can't be brought back."
         } else if end.skipped > 0 {
             s.done = "$done, but ${end.skipped} skipped, as you told Windows."
         } else {
-            s.done = "$done $all here."
+            s.done = "$done $all $here."
         }
     }
 }
@@ -1149,7 +1231,7 @@ priv fn State.chosen(s: State, choice: Choice) -> Msg {
 /// Whether a message leaves an open menu as it is.
 priv fn keeps_menu(msg: Msg) -> bool {
     match msg {
-        .Tick | .Recheck | .Ask | .Fit | .MenuStep => true
+        .Tick | .Recheck | .Ask | .Fit | .MenuStep | .LetGo => true
         _ => false
     }
 }
@@ -1158,7 +1240,7 @@ priv fn keeps_menu(msg: Msg) -> bool {
 priv fn keeps_question(msg: Msg) -> bool {
     match msg {
         .Typed | .Yes | .No | .Tick | .Recheck | .Ask => true
-        .Wheel | .Fit | .Thumb | .Drop => true
+        .Wheel | .Fit | .Thumb | .Drop | .LetGo | .StopDrag => true
         _ => false
     }
 }
@@ -1193,6 +1275,9 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
         .Paste => s.paste()
         .Undo => { if !asked { s.undo() } }
         .RightClick(x, y, area) => s.open_menu(x, y, area)
+        .Pull(i) => s.pull(i)
+        .LetGo => s.drag.pulled = false
+        .StopDrag => Win.drag_stop()
         .MenuKey => s.open_menu_here()
         .MenuStep(down) => s.menu.step(down)
         // Handled above, where the menu still is.
@@ -1484,7 +1569,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.Win
     defer r.close()
     let looked: u64 = 0
     loop {
-        r.set_idle_wait_ms(if s.busy { 1 } else if s.work != .Nothing { 50 } else { 1000 })
+        r.set_idle_wait_ms(if s.busy { 1 } else if s.drag.over || s.drag.going { 30 } else if s.work != .Nothing { 50 } else { 1000 })
         let more = r.next(mut s, { s, mut shell =>
             shell.window(ui.app.MAIN, "Grew", 1040.0, 700.0)
             if s.phase != .Idle { shell.every("tick", std.time.millis(100), .Tick) }
@@ -1495,6 +1580,10 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.Win
         if !more { break }
         // Done here and not on a timer of the library, because that would redraw the window each time.
         s.check_work()
+        if !s.only_in.is_empty() && Win.drop_open() != 0 {
+            let h = look_at_drag()
+            if h.phase != 0 || s.drag.over || s.drag.going { s.follow_drag(h, find_areas(mut r, s)) }
+        }
         if s.busy || std.perf.now_ns() - looked >= 950_000_000 {
             looked = std.perf.now_ns()
             s.follow()
@@ -1503,6 +1592,26 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, ui.Win
         if s.news { r.invalidate(ui.app.MAIN) }
         s.news = false
     }
+    Win.drop_close()
     s.live.stop()
     0
+}
+
+/// Where the list, the sidebar's folders and the parts of the path are drawn now.
+priv fn find_areas(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) -> Areas {
+    let out = Areas {}
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return move out }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(w) {
+        defer r.restore_slot(ix, move w)
+        let root = ui.key("window").child("root")
+        let main = root.child("main")
+        let none = ui.Rect.zero()
+        // An empty folder has no list.
+        let list = w.session.scene.rect_of(main.child("frame").child("body"))
+        out.list = list ?? w.session.scene.rect_of(main.child("empty")) ?? none
+        for i in 0..s.places.len() { out.side.push(w.session.scene.rect_of(root.child("side").index(i)) ?? none) }
+        for i in 0..s.place.split("\\").len() { out.crumbs.push(w.session.scene.rect_of(main.child("head").child("crumbs").index(i)) ?? none) }
+    }
+    move out
 }

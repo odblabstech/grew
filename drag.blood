@@ -1,0 +1,163 @@
+/// Dragging files: what can be dropped where, and what that does. `drag.c` talks to Windows about it.
+/// The answers here are for the mouse and the highlight only. A drop then goes through `start_paste`,
+/// which checks everything again before anything changes.
+namespace grew
+
+/// Windows' numbers for the keys held during a drag, and for copying and moving.
+priv const RIGHT_BUTTON: u32 = 2
+pub const SHIFT_HELD: u32 = 4
+pub const CTRL_HELD: u32 = 8
+pub const ALT_HELD: u32 = 32
+priv const COPY_EFFECT: i32 = 1
+priv const MOVE_EFFECT: i32 = 2
+/// How near the list's edge the mouse makes it scroll, in points.
+priv const EDGE: f32 = 26.0
+/// How far the mouse goes with the button down before that is a drag, in points.
+priv const PULL: f32 = 5.0
+
+/// What the mouse is over during a drag.
+@derive(Copy, Eq)
+pub enum Target { Nowhere, Here, Line(u32), Side(u32), Crumb(u32) }
+
+/// Where things are in the window, in points.
+pub struct Areas { list: ui.Rect = ui.Rect.zero(), side: Vec<ui.Rect> = [], crumbs: Vec<ui.Rect> = [] }
+
+/// The files being dragged, and why they can't be moved, if so.
+pub struct Load { paths: Vec<str> = [], folders: Vec<str> = [], stuck: str = "" }
+
+/// What Windows says about a drag. `phase` is 0 while nothing is over the window, 1 while something is,
+/// and 2 once when it was dropped.
+@derive(Copy)
+pub struct Hover { phase: i32 = 0, x: f32 = 0.0, y: f32 = 0.0, keys: u32 = 0, can_move: bool = false, own: bool = false, visit: i32 = 0, dragging: bool = false }
+
+pub struct Drag {
+    /// Files are over the window.
+    over: bool = false
+    /// These files were dragged out of this window.
+    own: bool = false
+    visit: i32 = 0
+    load: Load = Load {}
+    target: Target = .Nowhere
+    /// The folder there, and the keys held, which the answer below is for.
+    folder: str = ""
+    keys: u32 = 0
+    work: Work = .Nothing
+    /// Why dropping there does nothing, when that needs saying.
+    why: str = ""
+    /// A drag that began here is going on, maybe over another app.
+    going: bool = false
+    /// The mouse button is down and this press has become a drag.
+    pulled: bool = false
+    scrolled_ns: u64 = 0
+}
+
+pub fn is_pull(dx: f32, dy: f32) -> bool { std.f32.abs(dx) > PULL || std.f32.abs(dy) > PULL }
+
+/// The path that part `i` of a path stands for.
+pub fn crumb_path(place: str, i: u64) -> str {
+    let parts = place.split("\\")
+    let path = ""
+    for k in 0..std.num.min(i + 1, parts.len()) { path = join_path(path, parts[k]) }
+    move path
+}
+
+/// Looks at files that come over the window. They can be moved only when all are in the test folder.
+pub fn weigh(move paths: Vec<str>, places: Vec<Place>, only_in: str) -> Load needs { Win } {
+    let folders: Vec<str> = []
+    let stuck = ""
+    let seen: Map<str, str> = Map.new()
+    for p in paths {
+        let folder = folder_of(p)
+        if seen.lookup(folder).is_none() {
+            let real = fenced(folder, only_in)
+            if !real.is_empty() { folders.push(real.clone()) }
+            seen.insert(folder.clone(), move real)
+        }
+        if !stuck.is_empty() { continue }
+        let real = (seen.lookup(folder) ?? "").clone()
+        if real.is_empty() {
+            stuck = "This isn't in the test folder, so it can only be copied."
+        } else if is_mark(join_path(real, name_of(p)), only_in) {
+            stuck = MARK_STAYS.clone()
+        }
+        for place in places {
+            if place.path.lower() == p.lower() { stuck = "${place.name} is one of Windows' own folders, so Grew leaves it alone." }
+        }
+    }
+    Load { paths: move paths, folders: move folders, stuck: move stuck }
+}
+
+/// What dropping the files in `folder` does with these keys held: move within the test folder and copy
+/// from elsewhere, unless Ctrl asks for a copy or Shift for a move. The text says why it does nothing.
+pub fn drop_work(load: Load, folder: str, keys: u32, can_move: bool, only_in: str) -> (Work, str) needs { Win } {
+    if load.paths.is_empty() || folder.is_empty() || keys & RIGHT_BUTTON != 0 { return (.Nothing, "") }
+    let (shift, ctrl) = (keys & SHIFT_HELD != 0, keys & CTRL_HELD != 0)
+    // Elsewhere these make a shortcut, which Grew can't.
+    if keys & ALT_HELD != 0 || (shift && ctrl) { return (.Nothing, "") }
+    let to = fenced(folder, only_in)
+    if to.is_empty() { return (.Nothing, "This isn't in the test folder, so nothing can be dropped here.") }
+    for p in load.paths {
+        // Links are followed only when it could be one of these: that takes a moment for each.
+        if to == p || to.starts_with("$p\\") || folder == p { return (.Nothing, "${shorten(name_of(p), 40)} can't go into itself.") }
+    }
+    if ctrl { return (.Copy, "") }
+    // A copy instead of the move that was meant would only be confusing.
+    if load.stuck == MARK_STAYS { return (.Nothing, load.stuck.clone()) }
+    if !shift && (!load.stuck.is_empty() || !can_move) { return (.Copy, "") }
+    if !load.stuck.is_empty() { return (.Nothing, load.stuck.clone()) }
+    if !can_move { return (.Nothing, "") }
+    // Dropped where it was: nothing to do, and nothing to explain.
+    if load.folders.len() == 1 && load.folders[0] == to { return (.Nothing, "") }
+    (.Move, "")
+}
+
+/// Which line, folder or part of the path is at a point of the window.
+pub fn State.target_at(s: State, a: Areas, x: f32, y: f32) -> Target {
+    for i in 0..a.side.len() { if a.side[i].contains(x, y) { return .Side(i.to_u32()) } }
+    for i in 0..a.crumbs.len() { if a.crumbs[i].contains(x, y) { return .Crumb(i.to_u32()) } }
+    if !a.list.contains(x, y) || !(s.anywhere() || s.tab == .Browse) { return .Nowhere }
+    let i = ((y - a.list.y + s.y) / s.line()).to_u64()
+    if i < s.things.len() && s.things[i].is_folder { return .Line(i.to_u32()) }
+    // Results and large files are from all over the drive, so between them there is no folder.
+    if s.anywhere() || s.closed { .Nowhere } else { .Here }
+}
+
+pub fn State.folder_at(s: State, target: Target) -> str {
+    match target {
+        .Nowhere => ""
+        .Here => s.place.clone()
+        .Line(i) => s.path_of(i.to_u64())
+        .Side(i) => s.places[i.to_u64()].path.clone()
+        .Crumb(i) => crumb_path(s.place, i.to_u64())
+    }
+}
+
+/// How far to scroll while files are held near the list's edges.
+pub fn edge_scroll(list: ui.Rect, x: f32, y: f32, line: f32) -> f32 {
+    if !list.contains(x, y) || list.h < 4.0 * EDGE { return 0.0 }
+    if y < list.y + EDGE { -line } else if y > list.bottom() - EDGE { line } else { 0.0 }
+}
+
+pub fn look_at_drag() -> Hover needs { Win } {
+    let f = Vec.filled<i32>(8, 0)
+    let dragging = Win.drop_look(mut f) != 0
+    Hover {
+        phase: f[0], x: f[1].to_f32() / 10.0, y: f[2].to_f32() / 10.0, keys: f[3].to_u32()
+        can_move: f[4] & MOVE_EFFECT != 0, own: f[5] != 0, visit: f[6], dragging
+    }
+}
+
+pub fn dragged_files() -> Vec<str> needs { Win } {
+    let none = Vec.filled<u16>(1, 0)
+    let need = Win.drop_files(mut none, 0)
+    if need == 0 { return [] }
+    let list = Vec.filled<u16>(need.to_u64(), 0)
+    let _ = Win.drop_files(mut list, need)
+    split_list(list, need.to_u64())
+}
+
+/// Tells Windows what a drop would do now, for the mouse pointer and the label next to it.
+pub fn answer_drag(work: Work, folder: str) needs { Win } {
+    let effect = match work { .Copy => COPY_EFFECT, .Move => MOVE_EFFECT, _ => 0 }
+    Win.drop_answer(effect, std.sys.utf8_to_utf16_nul(name_of(folder)))
+}
