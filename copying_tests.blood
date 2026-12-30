@@ -1,0 +1,208 @@
+/// Grew's own copying in the window: names that are taken, what failed, undo, and clearing up after a crash.
+/// Files change only in folders made for the test.
+namespace grew
+
+/// Goes on like the window's loop until the copy is done or asks something, for ten seconds at most.
+priv fn settle(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..1000 {
+        s.check_work()
+        if s.work == .Nothing || s.copier.waits() { return }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+priv fn tell_it(mut s: State, move msg: Msg) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let none = ui.Cmds.new<Msg>()
+    update(mut s, move msg, mut none)
+    settle(mut s)
+}
+
+/// A test folder where `new` has the same names as `to`, and one that is only in `new`.
+priv fn prepare(dir: str) -> State needs { std.sys.Fs, Win } fails { std.sys.IoError } {
+    for f in ["play\\new\\box", "play\\to\\box"] { std.sys.Fs.make_dir_all("$dir\\$f")? }
+    std.sys.write_text("$dir\\play\\$TEST_MARK", "")?
+    for f in ["a.txt", "b.txt", "c.txt", "box\\deep.txt"] {
+        std.sys.write_text("$dir\\play\\new\\$f", "new $f")?
+        std.sys.write_text("$dir\\play\\to\\$f", "old $f")?
+    }
+    std.sys.write_text("$dir\\play\\new\\only.txt", "new only.txt")?
+    let play = test_folder("$dir\\play")
+    State { only_in: play.clone(), place: "$play\\to", sort: .Name }
+}
+
+priv fn all_new(play: str) -> Vec<str> { ["$play\\new\\a.txt", "$play\\new\\b.txt", "$play\\new\\c.txt", "$play\\new\\box", "$play\\new\\only.txt"] }
+
+priv fn State.fate_of(mut s: State, name: str, fate: Fate) {
+    for i in 0..s.copier.clashes.len() { if name_of(s.copier.clashes[i].to) == name { s.decide(i, fate) } }
+}
+
+test "names that are taken get their own answer, and undo brings all back" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = prepare(t.path().replace("/", "\\"))?
+        let play = s.only_in.clone()
+        let to = "$play\\to"
+        s.put(Clip { paths: all_new(play) }, to.clone())
+        assert s.work == .Copy && !s.can_change()
+        settle(mut s)
+        // All but the taken names is there, and nothing old has changed yet.
+        assert s.copier.stage == .Asking && s.copier.clashes.len() == 4
+        assert std.sys.Fs.read_text("$to\\only.txt")? == "new only.txt"
+        for f in ["a.txt", "b.txt", "c.txt", "box\\deep.txt"] { assert std.sys.Fs.read_text("$to\\$f")? == "old $f" }
+        for c in s.copier.clashes { assert c.fate == .Skip && c.can_replace && c.size > 0 && !c.when.is_empty() && !c.old_when.is_empty() }
+
+        s.fate_of("a.txt", .Replace)
+        s.fate_of("deep.txt", .Replace)
+        s.fate_of("b.txt", .Both)
+        assert sum_of(s.copier) == "Replace 2, keep both of 1, skip 1."
+        tell_it(mut s, .GoOn)
+        assert s.work == .Nothing && s.copier.stage == .Off && s.problem.is_empty()
+        assert std.sys.Fs.read_text("$to\\a.txt")? == "new a.txt" && std.sys.Fs.read_text("$to\\box\\deep.txt")? == "new box\\deep.txt"
+        assert std.sys.Fs.read_text("$to\\b.txt")? == "old b.txt" && std.sys.Fs.read_text("$to\\b - Copy.txt")? == "new b.txt"
+        assert std.sys.Fs.read_text("$to\\c.txt")? == "old c.txt" && !is_there("$to\\c - Copy.txt")
+        assert s.done.contains("2 replaced") && s.done.contains("1 skipped")
+        // No temporary files are left.
+        assert (read_folder(to, true) ?? []).len() == 6 && (read_folder("$to\\box", true) ?? []).len() == 1
+
+        assert s.steps.len() == 1 && s.steps[0].replaced.len() == 2
+        tell_it(mut s, .Undo)
+        assert s.problem.is_empty() && s.work == .Nothing
+        for f in ["a.txt", "b.txt", "c.txt", "box\\deep.txt"] { assert std.sys.Fs.read_text("$to\\$f")? == "old $f" }
+        assert !is_there("$to\\only.txt") && !is_there("$to\\b - Copy.txt") && (read_folder(to, true) ?? []).len() == 4
+        for p in all_new(play) { assert is_there(p) }
+    }
+}
+
+test "skipping everything leaves all as it was" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = prepare(t.path().replace("/", "\\"))?
+        let play = s.only_in.clone()
+        s.put(Clip { paths: ["$play\\new\\a.txt", "$play\\new\\b.txt"] }, "$play\\to")
+        settle(mut s)
+        s.decide_all(.Replace)
+        assert sum_of(s.copier) == "Replace 2."
+        tell_it(mut s, .LeaveOut)
+        assert s.work == .Nothing && s.done == "Nothing was copied." && s.steps.is_empty()
+        assert std.sys.Fs.read_text("$play\\to\\a.txt")? == "old a.txt" && (read_folder("$play\\to", true) ?? []).len() == 4
+    }
+}
+
+test "a folder and the mark of the test folder are never replaced" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = prepare(t.path().replace("/", "\\"))?
+        let play = s.only_in.clone()
+        std.sys.write_text("$play\\new\\$TEST_MARK", "other")?
+        std.sys.write_text("$play\\new\\to", "a file called like the folder")?
+        s.put(Clip { paths: ["$play\\new\\$TEST_MARK", "$play\\new\\to"] }, play.clone())
+        settle(mut s)
+        assert s.copier.stage == .Asking && s.copier.clashes.len() == 2
+        for i in 0..2 {
+            assert !s.copier.clashes[i].can_replace
+            s.decide(i, .Replace)
+            assert s.copier.clashes[i].fate == .Skip
+        }
+        // For all of them that means both stay.
+        tell_it(mut s, .DecideAll(.Replace))
+        tell_it(mut s, .GoOn)
+        assert s.work == .Nothing && std.sys.Fs.read_text("$play\\$TEST_MARK")? == "" && is_there("$play\\to\\a.txt")
+        assert std.sys.Fs.read_text("$play\\to - Copy")? == "a file called like the folder" && is_there("$play\\grew-test-folder - Copy.txt")
+    }
+}
+
+test "what failed is shown and can be tried again" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = prepare(t.path().replace("/", "\\"))?
+        let play = s.only_in.clone()
+        std.sys.Fs.make_dir_all("$play\\empty")?
+        // Opened so that nobody else can read it.
+        let locked = Win.create_file(wide_path("$play\\new\\box\\deep.txt"), 0x8000_0000, 0, .None, 3, 0, 0)
+        s.put(Clip { paths: ["$play\\new"] }, "$play\\empty")
+        settle(mut s)
+        assert s.copier.stage == .Failing && s.copier.failed.len() == 1 && why_not(s.copier.failed[0].error).contains("open")
+        assert is_there("$play\\empty\\new\\only.txt") && !is_there("$play\\empty\\new\\box\\deep.txt")
+        tell_it(mut s, .TryAgain)
+        assert s.copier.stage == .Failing && s.copier.failed.len() == 1
+        let _ = Win.close(locked)
+        tell_it(mut s, .TryAgain)
+        assert s.work == .Nothing && s.problem.is_empty() && std.sys.Fs.read_text("$play\\empty\\new\\box\\deep.txt")? == "new box\\deep.txt"
+        tell_it(mut s, .Undo)
+        assert !is_there("$play\\empty\\new") && is_there("$play\\new\\box\\deep.txt")
+    }
+}
+
+test "a waiting copy can't become anything but what it was made for" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        std.sys.Fs.make_dir_all("$dir\\sub")?
+        for f in ["mine.txt", "~grew-1-1.tmp", "old.txt"] { std.sys.write_text("$dir\\$f", f)? }
+        assert settle_copy("$dir\\mine.txt", "") != 0 && settle_copy("$dir\\mine.txt", "$dir\\other.txt") != 0
+        assert settle_copy("$dir\\~grew-1-1.tmp", "$dir\\sub\\x.txt") != 0
+        assert std.sys.Fs.read_text("$dir\\mine.txt")? == "mine.txt" && is_there("$dir\\~grew-1-1.tmp")
+        // What has the name stays, and the copy goes.
+        assert settle_copy("$dir\\~grew-1-1.tmp", "$dir\\old.txt") != 0
+        assert std.sys.Fs.read_text("$dir\\old.txt")? == "old.txt" && !is_there("$dir\\~grew-1-1.tmp")
+    }
+}
+
+test "progress is told without guessing" {
+    let c = Copying { files: 5, all_files: 10, bytes: 50, all_bytes: 100 }
+    assert done_part(c) == 0.0
+    c.counted = true
+    assert std.f32.abs(done_part(c) - 0.5) < 0.01
+    c.bytes = 1_000_000_000
+    assert done_part(c) == 1.0
+    assert time_left(0.01, 9_000_000_000).is_empty() && time_left(0.5, 500_000_000).is_empty()
+    assert time_left(0.5, 10_000_000_000) == "11 s left" && time_left(0.5, 300_000_000_000) == "5 min left"
+}
+
+priv fn see_it(mut w: ui.Scene<Msg>, s: State) {
+    let sh = ui.FakeShell {}
+    for _ in 0..2 {
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+    }
+}
+
+test "the question about names fits the window however many there are" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = prepare(t.path().replace("/", "\\"))?
+        let play = s.only_in.clone()
+        for i in 0..40 { for f in ["new", "to"] { std.sys.write_text("$play\\$f\\more $i.txt", f)? } }
+        let paths: Vec<str> = []
+        for i in 0..40 { paths.push("$play\\new\\more $i.txt") }
+        s.put(Clip { paths }, "$play\\to")
+        settle(mut s)
+        assert s.copier.clashes.len() == 40
+        for width in [1200.0f32, 760.0] {
+            let w = ui.Scene.open<Msg>(2048, width, 700.0)
+            defer w.close()
+            see_it(mut w, s)
+            let panel = ui.key("window").child("clashes").child("center").child("panel")
+            let r = w.rect_of(panel) ?? ui.Rect.zero()
+            assert r.w > 600.0 && r.x >= 0.0 && r.right() <= width && r.h < 560.0 && r.y > 0.0
+            let yes = w.rect_of(panel.child("answers").child("yes")) ?? ui.Rect.zero()
+            assert yes.w > 40.0 && yes.right() <= r.right() && yes.bottom() <= r.bottom()
+            let first = w.rect_of(panel.child("list").index(0).child("fate")) ?? ui.Rect.zero()
+            assert first.w > 150.0 && first.right() <= r.right() - 19.0
+        }
+        s.scroll_clashes(1000)
+        assert s.copier.top == 34
+        s.scroll_clashes(-1000)
+        assert s.copier.top == 0
+        tell_it(mut s, .DecideAll(.Both))
+        tell_it(mut s, .GoOn)
+        assert s.work == .Nothing && (read_folder("$play\\to", true) ?? []).len() == 4 + 80
+        assert std.sys.Fs.read_text("$play\\to\\more 7.txt")? == "to" && std.sys.Fs.read_text("$play\\to\\more 7 - Copy.txt")? == "new"
+    }
+}

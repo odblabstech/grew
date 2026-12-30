@@ -56,6 +56,8 @@ pub shareable extern service Win {
     fn drag_stop() -> () = "grew_drag_stop"
     /// Makes previews until the window that started this copy is done with it. See `preview.c`.
     fn preview_serve() -> i32 = "grew_preview_serve"
+    /// Attributes, size and date; see `file_facts`.
+    fn file_facts(@ptr path: [u16], @ptr mut out: [u64]) -> i32 = "grew_copy_facts"
     fn drives() -> u32 = "GetLogicalDrives"
     fn free_space(@ptr folder: [u16], mut free: u64, mut whole: u64, mut unused: u64) -> i32 = "GetDiskFreeSpaceExW"
     /// The same as `shell`, starting in a folder.

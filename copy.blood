@@ -1,25 +1,34 @@
-/// Grew's own copying, several files at a time; see `copy.c`. The window doesn't use it yet: it still
-/// copies with Windows' engine, through `start_paste`.
+/// Grew's own copying, several files at a time; see `copy.c`. For now only a test folder gets it: everywhere
+/// else Windows' engine still copies, through `start_paste`.
 namespace grew
 
 /// Give copies another name when theirs is taken.
 priv const OTHER_NAMES: i32 = 1
 /// How many files at once. 8 was no faster and took more processor time.
 priv const THREADS: i32 = 4
+priv const IS_FOLDER: u64 = 0x10
 
 /// How a copy is going. The totals still grow until `counted`.
 @derive(Copy)
 pub struct Copying {
-    ended: bool, files: u64, all_files: u64, bytes: u64, all_bytes: u64, counted: bool
-    clashes: u64, failures: u64, refused: u64, stopped: bool, full: bool
+    ended: bool = false, files: u64 = 0, all_files: u64 = 0, bytes: u64 = 0, all_bytes: u64 = 0, counted: bool = false
+    clashes: u64 = 0, failures: u64 = 0, refused: u64 = 0, stopped: bool = false, full: bool = false
 }
 
 /// Something that wasn't copied. `error` is Windows' number.
 pub struct Left { from: str, to: str, error: u64 }
 
 /// What a copy did: what it made, what has a name that was taken, and what didn't work. A folder it made
-/// counts once, without what is in it.
-pub struct Copied { made: Vec<Trip> = [], clashes: Vec<Trip> = [], failed: Vec<Left> = [] }
+/// counts once, without what is in it. `held` are complete copies next to what they are to replace: `from` is
+/// where one waits and `to` where it goes, with `settle_copy`.
+pub struct Copied { made: Vec<Trip> = [], clashes: Vec<Trip> = [], failed: Vec<Left> = [], held: Vec<Trip> = [] }
+
+/// What to do with something whose name is taken.
+@derive(Copy, Eq)
+pub enum Fate { Skip, Both, Replace }
+
+/// Something to copy in a second go. `Skip` is for what just failed: it gets no other name and replaces nothing.
+pub struct Again { from: str, to: str, fate: Fate }
 
 /// Starts copying into `folder`. Returns why it couldn't, or empty. It never replaces anything.
 pub fn start_copy(paths: Vec<str>, folder: str, only_in: str) -> str needs { Win, Writer } {
@@ -27,17 +36,38 @@ pub fn start_copy(paths: Vec<str>, folder: str, only_in: str) -> str needs { Win
     if to.is_empty() { return refused(only_in) }
     if paths.is_empty() { return "There are no files here to copy." }
     let beside = false
+    // Many files mostly come from one folder.
+    let (above, in_real) = ("", "")
     for p in paths {
-        if !is_there(p) { return "${name_of(p)} isn't there any more." }
-        beside = beside || real_path(folder_of(p)) == to
+        let a = Win.attributes(wide_path(p))
+        if a == 0xFFFF_FFFF { return "${name_of(p)} isn't there any more." }
+        if in_real.is_empty() || above != folder_of(p) {
+            above = folder_of(p)
+            in_real = real_path(above)
+        }
+        beside = beside || in_real == to
+        if a & 0x10 == 0 { continue }
         let real = real_path(p)
         if !real.is_empty() && (to == real || to.starts_with("$real\\")) { return "${name_of(p)} can't go into itself." }
     }
-    let list = path_list(paths)
+    if begin_copy(path_list(paths), to, only_in, if beside { OTHER_NAMES } else { 0 }) { "" } else { "Copying couldn't start." }
+}
+
+/// Copies what was left out the first time, each with its own answer.
+pub fn copy_again(list: Vec<Again>, only_in: str) -> bool needs { Writer } {
+    let texts: Vec<str> = []
+    for a in list {
+        texts.push(match a.fate { .Skip => "T", .Both => "K", .Replace => "R" })
+        texts.push(a.from.clone())
+        texts.push(a.to.clone())
+    }
+    begin_copy(path_list(texts), "", only_in, 0)
+}
+
+priv fn begin_copy(list: Vec<u16>, to: str, only_in: str, options: i32) -> bool needs { Writer } {
     let dest = std.sys.utf8_to_utf16_nul(to)
     let fence = std.sys.utf8_to_utf16_nul(only_in)
-    let started = Writer.copy_start(list, list.len().to_u32(), dest, (dest.len() - 1).to_u32(), fence, (fence.len() - 1).to_u32(), if beside { OTHER_NAMES } else { 0 }, THREADS)
-    if started != 0 { "" } else { "Copying couldn't start." }
+    Writer.copy_start(list, list.len().to_u32(), dest, (dest.len() - 1).to_u32(), fence, (fence.len() - 1).to_u32(), options, THREADS) != 0
 }
 
 /// How the copy is going. Its end is told only once.
@@ -67,9 +97,51 @@ pub fn copy_result() -> Copied needs { Writer } {
             out.made.push(Trip { from: move from, to: move to })
         } else if what.starts_with("C") {
             out.clashes.push(Trip { from: move from, to: move to })
+        } else if what.starts_with("H") {
+            out.held.push(Trip { from: move from, to: move to })
         } else {
             out.failed.push(Left { from: move from, to: move to, error: std.num.parse_u64(what[1..]) ?? 0 })
         }
     }
     move out
+}
+
+/// Gives a waiting copy its name, or takes it away again when `to` is empty. Returns Windows' error number.
+/// It replaces nothing either: what had the name has to be gone.
+pub fn settle_copy(waiting: str, to: str) -> u32 needs { Writer } {
+    Writer.copy_settle(std.sys.utf8_to_utf16_nul(waiting), std.sys.utf8_to_utf16_nul(to))
+}
+
+/// Attributes, size, and date in seconds since 1970. All 0 when there is nothing.
+pub fn file_facts(path: str) -> (u64, u64, u32) needs { Win } {
+    let n = Vec.filled<u64>(3, 0)
+    if Win.file_facts(wide_path(path), mut n) == 0 { (0, 0, 0) } else { (n[0], n[1], unix_seconds(n[2])) }
+}
+
+pub fn facts_say_folder(attributes: u64) -> bool { attributes & IS_FOLDER != 0 }
+
+/// Files that a copy left half done when Grew was cut off.
+pub fn copy_leftovers() -> Vec<str> needs { Writer } {
+    let none = Vec.filled<u16>(1, 0)
+    let need = Writer.copy_leftovers(mut none, 0)
+    if need == 0 { return [] }
+    let list = Vec.filled<u16>(need.to_u64(), 0)
+    // It may have changed in between; then the next start gets it right.
+    if Writer.copy_leftovers(mut list, need) != need { return [] }
+    split_list(list, need.to_u64())
+}
+
+/// What Windows' error number means for a file, for people.
+pub fn why_not(error: u64) -> str {
+    match error {
+        2 | 3 => "It isn't there any more."
+        5 => "Windows doesn't allow it."
+        32 | 33 => "It is open in another app."
+        19 => "The drive can't be written to."
+        39 | 112 => "The drive is full."
+        111 | 206 => "Its path is too long."
+        161 => "It can't go into or over itself."
+        1314 => "Making links needs administrator rights."
+        _ => "Windows' error $error."
+    }
 }

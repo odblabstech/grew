@@ -45,6 +45,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         if s.previewing() { draw_preview(s, l, s.picture, mut v) }
                     }
                 }
+                draw_copying(s, l, mut v)
                 draw_status(s, l, mut v)
             }
         }
@@ -52,6 +53,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         draw_menu(s, l, mut v)
         draw_wrong(s, l, mut v)
         draw_delete(s, l, mut v)
+        draw_copy_questions(s, l, mut v)
     }
     let none = ui.Mods {}
     if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.is_naming() { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }

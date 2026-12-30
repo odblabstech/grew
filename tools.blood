@@ -158,9 +158,10 @@ pub fn message(s: State) -> str {
     if s.drag.over { return drag_text(s) }
     match s.work {
         .Delete => "Moving to the Recycle Bin…"
-        .Copy => "Copying…"
+        .Copy => if s.copier.waits() || s.copier.shown { "" } else { "Copying…" }
         .Move => "Moving…"
         .Uncopy | .PutBack => "Undoing…"
+        .Tidy => "Clearing up after a copy that was cut off…"
         .Nothing => if !s.done.is_empty() {
             s.done.clone()
         } else if !s.only_in.is_empty() && is_test(s.only_in) {

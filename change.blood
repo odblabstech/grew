@@ -25,6 +25,13 @@ pub shareable extern service Writer {
     fn copy_pause(on: i32) -> () = "grew_copy_pause"
     fn copy_stop() -> () = "grew_copy_stop"
     fn copy_report(@ptr mut out: [u16], room: u32) -> u32 = "grew_copy_report"
+    fn copy_settle(@ptr waiting: [u16], @ptr to: [u16]) -> u32 = "grew_copy_settle"
+    /// Where it writes down what it is copying, so what is cut off can be cleared away later.
+    fn copy_notes(@ptr folder: [u16]) -> () = "grew_copy_notes"
+    fn copy_leftovers(@ptr mut out: [u16], room: u32) -> u32 = "grew_copy_leftovers"
+    fn copy_forget() -> () = "grew_copy_forget"
+    /// Waits for a copy to end once the window is closed.
+    fn copy_finish() -> () = "grew_copy_finish"
     /// Works only on an empty folder.
     fn remove_folder(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
     /// Erases a file for good. Only `forget_in_bin` may use it.
@@ -49,7 +56,11 @@ priv const OTHER_DRIVE: u32 = 17
 priv const LONGEST_PATH: u64 = 259
 
 @derive(Copy, Eq)
-pub enum Work { Nothing, Delete, Copy, Move, Uncopy, PutBack }
+pub enum Work {
+    Nothing, Delete, Copy, Move, Uncopy, PutBack
+    /// Clearing away what a copy left half done when it was cut off.
+    Tidy
+}
 
 @derive(Copy, Eq)
 pub enum Did { MakeFolder, Rename, Copy, Move, Delete }
@@ -58,7 +69,11 @@ pub enum Did { MakeFolder, Rename, Copy, Move, Delete }
 pub struct Trip { from: str, to: str }
 
 /// Something the user did here that can be undone.
-pub struct Step { did: Did, trips: Vec<Trip> }
+pub struct Step {
+    did: Did, trips: Vec<Trip>
+    /// What a copy replaced, now in the Recycle Bin.
+    replaced: Vec<Trip> = []
+}
 
 /// What happened to the files, once Windows is done with them.
 @derive(Copy)

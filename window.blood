@@ -71,6 +71,8 @@ pub enum Msg {
     Preview, PreviewWheel(f32)
     /// The mouse came to a tool, rested there, and left.
     Point(str, str, ui.Rect), HintDue(u64), PointAway
+    /// About a copy that is running, and the names that were taken.
+    PauseCopy, StopCopy, Decide(u64, Fate), DecideAll(Fate), GoOn, LeaveOut, TryAgain, ScrollClashes(i64)
 }
 
 @derive(Copy)
@@ -194,6 +196,10 @@ pub struct State {
     /// What Windows is doing now, and with what.
     work: Work = .Nothing
     working_on: Vec<str> = []
+    /// A copy that Grew makes itself.
+    copier: Copier = Copier {}
+    /// What goes back once the copies that replaced it are gone.
+    back_after: Vec<Trip> = []
     /// What can be undone, the last thing at the end. It is forgotten when the window closes.
     steps: Vec<Step> = []
     /// Where it is pasting, and what was there before.
@@ -444,7 +450,7 @@ pub fn time_text(seconds: i64) -> str {
 }
 
 /// A moment in the PC's time zone.
-priv fn local_time(taken: u64) -> str needs { std.sys.Clock } {
+pub fn local_time(taken: u64) -> str needs { std.sys.Clock } {
     let shift = std.sys.Clock.zone_offset(std.time.Timestamp { ns: taken.to_i64() * 1_000_000_000 }) ?? 0
     time_text(taken.to_i64() + shift)
 }
@@ -925,8 +931,8 @@ priv fn State.paste(mut s: State) needs { Win, Writer } {
 }
 
 /// Starts copying or moving things into a folder.
-priv fn State.put(mut s: State, clip: Clip, move folder: str) needs { Win, Writer } {
-    s.problem = start_paste(clip, folder, s.only_in)
+pub fn State.put(mut s: State, clip: Clip, move folder: str) needs { Win, Writer } {
+    s.problem = if s.copies_itself() && !clip.cut { s.begin_own(clip.paths, folder) } else { start_paste(clip, folder, s.only_in) }
     if !s.problem.is_empty() { return }
     s.work = if clip.cut { .Move } else { .Copy }
     s.before = Map.new()
@@ -1111,14 +1117,18 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
             // Copies go to the Recycle Bin, in case the user has worked on them since.
             let paths: Vec<str> = []
             for t in step.trips { if is_there(t.to) { paths.push(t.to.clone()) } }
+            for t in step.replaced { s.back_after.push(Trip { from: t.from.clone(), to: t.to.clone() }) }
             if paths.is_empty() {
                 s.problem = "The copies aren't there any more."
+                s.bring_back()
                 return
             }
             s.problem = start_delete(paths, s.only_in)
             if s.problem.is_empty() {
                 s.work = .Uncopy
                 s.working_on = move paths
+            } else {
+                s.back_after = []
             }
             return
         }
@@ -1168,9 +1178,47 @@ priv fn State.pick_paths(mut s: State, paths: Vec<str>) {
     }
 }
 
+/// Puts back what copies had replaced, now that those are gone.
+priv fn State.bring_back(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let trips = std.mem.take(mut s.back_after)
+    if trips.is_empty() { return }
+    let r = put_back(trips, s.only_in)
+    if !r.problem.is_empty() {
+        s.problem = r.problem.clone()
+    } else if s.problem.is_empty() {
+        s.done = "Undone: what was replaced is back, and the copies are in the Recycle Bin."
+    }
+    s.known = Map.new()
+    s.refresh_kept()
+}
+
+/// Tells how Grew's own copy went, once nothing is left to do or to ask.
+priv fn State.end_copy(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let c = std.mem.replace(mut s.copier, Copier {})
+    let paths = std.mem.take(mut s.working_on)
+    s.work = .Nothing
+    s.news = true
+    s.menu = Menu {}
+    let here = if s.pasting_in == s.place && s.tab == .Browse && !s.searching { "here" } else { "to ${shorten(name_of(s.pasting_in), 30)}" }
+    let (done, problem) = copy_words(c, paths, here, is_test(s.only_in))
+    s.done = move done
+    s.problem = move problem
+    if !c.made.is_empty() {
+        s.remember(.Copy, c.made)
+        let last = s.steps.len()
+        s.steps[last - 1].replaced = c.replaced
+    }
+    s.known = Map.new()
+    s.show_pasted()
+}
+
 /// Tells how it went, once Windows is done copying, moving or deleting.
-priv fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if s.work == .Nothing { return }
+    if s.work == .Copy && s.copies_itself() {
+        if s.copier.stage == .Off || s.follow_copy() { s.end_copy() }
+        return
+    }
     let .Some(end) = work_end() else { return }
     let work = s.work
     let paths = std.mem.take(mut s.working_on)
@@ -1187,7 +1235,20 @@ priv fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.
         s.pick_paths(paths)
         return
     }
-    if work == .Delete || work == .Uncopy || s.place != s.pasting_in || s.tab != .Browse || s.searching {
+    if work == .Uncopy && !s.back_after.is_empty() {
+        s.bring_back()
+        return
+    }
+    if work != .Copy && work != .Move {
+        s.refresh_kept()
+        return
+    }
+    s.show_pasted()
+}
+
+/// Lists again, and picks what was just pasted here.
+priv fn State.show_pasted(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if s.place != s.pasting_in || s.tab != .Browse || s.searching {
         s.refresh_kept()
         return
     }
@@ -1215,6 +1276,12 @@ priv fn State.tell(mut s: State, work: Work, end: Outcome, paths: Vec<str>) need
         s.problem = if is_test(s.only_in) { "Stopped: something would have changed outside the test folder." } else { "Stopped: something would have changed in a folder that Grew leaves alone." }
     } else if work == .PutBack {
         if left == paths.len() { s.done = "Undone: $all $is back." } else { s.problem = "Only $left of ${paths.len()} could be moved back to the other drive." }
+    } else if work == .Tidy {
+        if left == 0 {
+            s.done = "A copy was cut off earlier. $all $is incomplete and now in the Recycle Bin."
+        } else {
+            s.problem = "A copy was cut off earlier, and $all may be incomplete."
+        }
     } else if work == .Uncopy {
         if left == 0 {
             s.done = "Undone: ${if paths.len() == 1 { "the copy is" } else { "the copies are" }} in the Recycle Bin."
@@ -1419,6 +1486,14 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             let ok = if n == 0 { open_file(path, path) } else { Win.show_in_explorer(std.sys.utf8_to_utf16_nul(path)) != 0 }
             s.problem = if ok { "" } else { "Windows Explorer couldn't show this." }
         }
+        .PauseCopy => s.pause_copy()
+        .StopCopy => s.stop_copy()
+        .Decide(i, fate) => s.decide(i, fate)
+        .DecideAll(fate) => s.decide_all(fate)
+        .GoOn => s.answer_clashes(false)
+        .TryAgain => s.answer_failed(true)
+        .LeaveOut => if s.copier.stage == .Asking { s.answer_clashes(true) } else { s.answer_failed(false) }
+        .ScrollClashes(by) => s.scroll_clashes(by)
         .Properties => {
             let ok = Win.show_properties(std.sys.utf8_to_utf16_nul(s.targets()[0])) != 0
             s.problem = if ok { "" } else { "Windows couldn't show the properties." }
@@ -1674,6 +1749,9 @@ pub fn run_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer, 
     let code = show_window(folder, only_in)
     // Leaving now would break off a copy halfway. Windows shows how far it is in a window of its own.
     while work_end().is_none() { std.time.sleep(std.time.millis(50)) }
+    // Grew's own copying gets a small window with its progress. Copies that wait to replace something go.
+    Writer.copy_finish()
+    for t in copy_result().held { let _ = settle_copy(t.from, "") }
     code
 }
 
@@ -1688,12 +1766,17 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     let s = State { dir: history_dir(), user: account(), ready: scanner_ready(), daily: daily_on(), free, whole, places: move places, place: move place, only_in: only_in.clone() }
     s.preview = preview_wanted(s.dir)
     s.load_last()
+    if !only_in.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(s.dir)
+        Writer.copy_notes(std.sys.utf8_to_utf16_nul(s.dir))
+        s.clear_leftovers()
+    }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let looked: u64 = 0
     let host: u64 = 0
     loop {
-        r.set_idle_wait_ms(if s.busy { 1 } else if s.asked.question != 0 { 8 } else if s.drag.over || s.drag.going { 30 } else if s.work != .Nothing { 50 } else { 1000 })
+        r.set_idle_wait_ms(if s.busy { 1 } else if s.asked.question != 0 { 8 } else if s.drag.over || s.drag.going { 30 } else if s.work != .Nothing && !s.copier.waits() { 50 } else { 1000 })
         let more = r.next(mut s, { s, mut shell =>
             shell.window(ui.app.MAIN, "Grew", 1200.0, 700.0)
             if s.phase != .Idle { shell.every("tick", std.time.millis(100), .Tick) }

@@ -1,0 +1,506 @@
+/// Grew's own copying in the window: how far it is, what to do with names that are taken, and what didn't work.
+namespace grew
+
+/// A copy shorter than this shows no progress, so nothing flickers.
+priv const SHOW_AFTER_NS: u64 = 400_000_000
+/// The time between two looks at the progress on screen. Each draws the window anew.
+priv const LOOK_NS: u64 = 500_000_000
+/// How many lines the list of names shows at once.
+pub const CLASH_ROWS: u64 = 6
+priv const CLASH_LINE: f32 = 46.0
+priv const PANEL_WIDTH: f32 = 700.0
+priv const FACT_WIDTH: f32 = 112.0
+priv const FATE_WIDTH: f32 = 228.0
+priv const PROGRESS_HEIGHT: f32 = 58.0
+/// A small file takes about as long as this many bytes of a large one.
+priv const FILE_COST: u64 = 524_288
+priv const LONGEST_FOR_BIN: u64 = 259
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Off, Running
+    /// Asks what to do with names that are taken.
+    Asking
+    /// The copies that replace something are made; Windows moves what they replace to the Recycle Bin.
+    Swapping
+    /// Shows what couldn't be copied.
+    Failing
+}
+
+/// Something that has the name a copy would get.
+pub struct Clash {
+    from: str, to: str
+    is_folder: bool, size: u64, changed: u32, when: str
+    old_is_folder: bool, old_size: u64, old_changed: u32, old_when: str
+    can_replace: bool
+    fate: Fate = .Skip
+}
+
+/// A copy from its start until nothing is left to ask about it. It may take several goes.
+pub struct Copier {
+    stage: Stage = .Off
+    now: Copying = Copying {}
+    /// The folder it goes to.
+    to: str = ""
+    began: u64 = 0
+    looked: u64 = 0
+    /// Since when it is paused, or 0, and how long it was before.
+    paused: u64 = 0
+    rested: u64 = 0
+    shown: bool = false
+    /// What all goes so far did.
+    files: u64 = 0
+    made: Vec<Trip> = []
+    held: Vec<Trip> = []
+    failed: Vec<Left> = []
+    clashes: Vec<Clash> = []
+    /// Where what was replaced went.
+    replaced: Vec<Trip> = []
+    skipped: u64 = 0
+    refused: bool = false
+    stopped: bool = false
+    full: bool = false
+    erased: bool = false
+    /// The first line that shows.
+    top: u64 = 0
+}
+
+pub fn Copier.waits(c: Copier) -> bool { c.stage == .Asking || c.stage == .Failing }
+
+/// How far it is, from 0 to 1. Until all is counted that isn't known.
+pub fn done_part(c: Copying) -> f32 {
+    let all = c.all_bytes + c.all_files * FILE_COST
+    if !c.counted || all == 0 { return 0.0 }
+    // What is attached to a file isn't in the total, so it can come out a little over.
+    std.num.min((c.bytes + c.files * FILE_COST).to_f32() / all.to_f32(), 1.0)
+}
+
+/// How long it still takes, for people, or empty while that is a guess.
+pub fn time_left(part: f32, spent_ns: u64) -> str {
+    if part < 0.02 || spent_ns < 1_000_000_000 { return "" }
+    let left = (spent_ns.to_f64() / 1_000_000_000.0 * (1.0 - part.to_f64()) / part.to_f64()).to_u64() + 1
+    if left < 60 { "$left s left" } else if left < 5400 { "${(left + 30) / 60} min left" } else { "${(left + 1800) / 3600} h left" }
+}
+
+/// Whether this copy is Grew's own work.
+pub fn State.copies_itself(s: State) -> bool { is_test(s.only_in) }
+
+/// Starts copying into a folder. Returns why it couldn't, or empty.
+pub fn State.begin_own(mut s: State, paths: Vec<str>, folder: str) -> str needs { Win, Writer } {
+    let problem = start_copy(paths, folder, s.only_in)
+    if problem.is_empty() { s.copier = Copier { stage: .Running, to: folder.clone(), began: std.perf.now_ns() } }
+    move problem
+}
+
+/// Keeps up with a copy, from the window's loop. True once nothing is left to do.
+pub fn State.follow_copy(mut s: State) -> bool needs { Win, Writer, std.sys.Clock } {
+    match s.copier.stage {
+        .Running => {
+            let now = look_at_copy()
+            s.copier.now = now
+            if !now.ended {
+                let t = std.perf.now_ns()
+                if s.copier.paused == 0 && t - s.copier.began > SHOW_AFTER_NS && t - s.copier.looked > LOOK_NS {
+                    s.copier.looked = t
+                    s.copier.shown = true
+                    s.news = true
+                }
+                return false
+            }
+            s.copier.take_in(now, copy_result())
+            s.date_clashes()
+            if !s.copier.held.is_empty() { return s.start_swap() }
+        }
+        .Swapping => {
+            let .Some(end) = work_end() else { return false }
+            s.copier.erased = s.copier.erased || end.erased > 0
+            s.copier.swap(work_story(), s.only_in)
+        }
+        _ => return false
+    }
+    s.next_stage()
+}
+
+/// Adds up what one go did.
+pub fn Copier.take_in(mut c: Copier, now: Copying, move did: Copied) {
+    c.files += now.files
+    c.refused = c.refused || now.refused > 0
+    c.stopped = c.stopped || now.stopped
+    c.full = c.full || now.full
+    for t in did.made { c.made.push(Trip { from: t.from.clone(), to: t.to.clone() }) }
+    for t in did.held { c.held.push(Trip { from: t.from.clone(), to: t.to.clone() }) }
+    for f in did.failed { c.failed.push(Left { from: f.from.clone(), to: f.to.clone(), error: f.error }) }
+    for t in did.clashes {
+        c.clashes.push(Clash {
+            from: t.from.clone(), to: t.to.clone(), is_folder: false, size: 0, changed: 0, when: ""
+            old_is_folder: false, old_size: 0, old_changed: 0, old_when: "", can_replace: false
+        })
+    }
+    // Several files are copied at once, so they come in any order.
+    c.clashes.sort_by { a, b => a.to.lower().cmp(b.to.lower()) }
+    c.failed.sort_by { a, b => a.from.lower().cmp(b.from.lower()) }
+}
+
+/// Finds out what there is to say about each name that is taken.
+priv fn State.date_clashes(mut s: State) needs { Win, std.sys.Clock } {
+    for c in mut s.copier.clashes {
+        let (a, size, changed) = file_facts(c.from)
+        let (b, old_size, old_changed) = file_facts(c.to)
+        c.is_folder = facts_say_folder(a)
+        c.old_is_folder = facts_say_folder(b)
+        c.size = size
+        c.old_size = old_size
+        c.changed = changed
+        c.old_changed = old_changed
+        c.when = if changed == 0 { "" } else { local_time(changed.to_u64()) }
+        c.old_when = if old_changed == 0 { "" } else { local_time(old_changed.to_u64()) }
+        // What is replaced goes to the Recycle Bin, so it has to fit there.
+        let fits = std.sys.utf8_to_utf16_nul(c.to).len() - 1 <= LONGEST_FOR_BIN
+        c.can_replace = !c.is_folder && !c.old_is_folder && fits && stays(c.to, s.only_in).is_empty()
+    }
+}
+
+/// Moves what is to be replaced to the Recycle Bin, now that its replacements are there and complete.
+priv fn State.start_swap(mut s: State) -> bool needs { Win, Writer } {
+    let old: Vec<str> = []
+    // After Stop nothing is replaced any more.
+    if !s.copier.stopped { for t in s.copier.held { if is_there(t.to) { old.push(t.to.clone()) } } }
+    let problem = if old.is_empty() { "" } else { start_delete(old, s.only_in) }
+    if !old.is_empty() && problem.is_empty() {
+        s.copier.stage = .Swapping
+        return false
+    }
+    s.copier.swap([], s.only_in)
+    s.next_stage()
+}
+
+/// Puts the waiting copies in the place of what is gone now. `trips` says where that went.
+pub fn Copier.swap(mut c: Copier, trips: Vec<Trip>, only_in: str) needs { Win, Writer } {
+    let gone: Map<str, u64> = Map.new()
+    for i in 0..trips.len() { gone.insert(trips[i].from.lower(), i) }
+    for t in std.mem.take(mut c.held) {
+        if c.stopped || is_there(t.to) {
+            // The old one is still there, because the user or Windows said no.
+            let _ = settle_copy(t.from, "")
+            c.skipped += 1
+            continue
+        }
+        let error = settle_copy(t.from, t.to)
+        let old = gone.lookup(t.to.lower())
+        if error == 0 {
+            c.made.push(Trip { from: t.to.clone(), to: t.to.clone() })
+            if old is .Some(i) { c.replaced.push(Trip { from: trips[i].from.clone(), to: trips[i].to.clone() }) }
+        } else {
+            // Without its replacement the old one comes back.
+            c.failed.push(Left { from: t.to.clone(), to: t.to.clone(), error: error.to_u64() })
+            if old is .Some(i) { let _ = put_back([Trip { from: trips[i].from.clone(), to: trips[i].to.clone() }], only_in) }
+        }
+    }
+}
+
+/// Asks what there is to ask. True when there is nothing.
+priv fn State.next_stage(mut s: State) -> bool {
+    s.news = true
+    s.copier.top = 0
+    if !s.copier.stopped && !s.copier.refused {
+        if !s.copier.clashes.is_empty() {
+            s.copier.stage = .Asking
+            return false
+        }
+        if !s.copier.failed.is_empty() {
+            s.copier.stage = .Failing
+            return false
+        }
+    }
+    true
+}
+
+/// Goes on after an answer: copies what is still wanted.
+priv fn State.next_go(mut s: State, list: Vec<Again>) needs { Win, Writer } {
+    if !list.is_empty() && copy_again(list, s.only_in) {
+        s.copier.stage = .Running
+        s.copier.began = std.perf.now_ns()
+        s.copier.rested = 0
+        s.copier.shown = false
+    } else if s.next_stage() {
+        // The loop sees that nothing runs any more and tells how it went.
+        s.copier.stage = .Off
+    }
+}
+
+/// Does what the user said about the names that are taken. `none` leaves them all out.
+pub fn State.answer_clashes(mut s: State, none: bool) needs { Win, Writer } {
+    if s.copier.stage != .Asking { return }
+    let list: Vec<Again> = []
+    for c in std.mem.take(mut s.copier.clashes) {
+        if none || c.fate == .Skip { s.copier.skipped += 1 } else { list.push(Again { from: c.from.clone(), to: c.to.clone(), fate: c.fate }) }
+    }
+    s.next_go(list)
+}
+
+/// Tries what failed once more, or leaves it.
+pub fn State.answer_failed(mut s: State, again: bool) needs { Win, Writer } {
+    if s.copier.stage != .Failing { return }
+    if !again {
+        s.copier.stage = .Off
+        return
+    }
+    let list: Vec<Again> = []
+    for f in std.mem.take(mut s.copier.failed) {
+        // Without a place to go it never got that far.
+        let to = if f.to.is_empty() { join_path(s.copier.to, name_of(f.from)) } else { f.to.clone() }
+        list.push(Again { from: f.from.clone(), to: move to, fate: .Skip })
+    }
+    s.next_go(list)
+}
+
+pub fn State.decide(mut s: State, i: u64, fate: Fate) {
+    if i < s.copier.clashes.len() && (fate != .Replace || s.copier.clashes[i].can_replace) { s.copier.clashes[i].fate = fate }
+}
+
+/// The same answer for all of them. What can't be replaced keeps both.
+pub fn State.decide_all(mut s: State, fate: Fate) {
+    for c in mut s.copier.clashes { c.fate = if fate == .Replace && !c.can_replace { .Both } else { fate } }
+}
+
+pub fn State.scroll_clashes(mut s: State, by: i64) {
+    let n = if s.copier.stage == .Asking { s.copier.clashes.len() } else { s.copier.failed.len() }
+    let last = if n > CLASH_ROWS { n - CLASH_ROWS } else { 0 }
+    s.copier.top = std.num.clamp(s.copier.top.to_i64() + by, 0, last.to_i64()).to_u64()
+}
+
+pub fn State.pause_copy(mut s: State) needs { Writer } {
+    if s.copier.stage != .Running { return }
+    let now = std.perf.now_ns()
+    if s.copier.paused == 0 {
+        s.copier.paused = now
+        Writer.copy_pause(1)
+    } else {
+        s.copier.rested += now - s.copier.paused
+        s.copier.paused = 0
+        Writer.copy_pause(0)
+    }
+}
+
+pub fn State.stop_copy(mut s: State) needs { Writer } {
+    if s.copier.stage != .Running { return }
+    s.copier.paused = 0
+    Writer.copy_stop()
+}
+
+/// How the whole copy went: what was done, or what the problem is.
+pub fn copy_words(c: Copier, paths: Vec<str>, here: str, in_test: bool) -> (str, str) {
+    let some = !c.made.is_empty()
+    let back = if some { " Ctrl+Z takes back what was." } else { "" }
+    if c.refused { return ("", if in_test { "Stopped: something would have changed outside the test folder." } else { "Stopped: something would have changed in a folder that Grew leaves alone." }) }
+    if c.full { return ("", "The drive is full, so not everything was copied.$back") }
+    if c.stopped { return ("", "Stopped before everything was copied.$back") }
+    if !c.failed.is_empty() { return ("", "${grouped(c.failed.len())} couldn't be copied.") }
+    if c.erased { return ("", "Copied. What was too large for the Recycle Bin is gone for good, as you told Windows.") }
+    if !some { return ("Nothing was copied.", "") }
+    let extra = ""
+    if !c.replaced.is_empty() { extra.push(" ${grouped(c.replaced.len())} replaced; Ctrl+Z brings the old ${if c.replaced.len() == 1 { "one" } else { "ones" }} back.") }
+    if c.skipped > 0 { extra.push(" ${grouped(c.skipped)} skipped.") }
+    ("Copied ${what(paths)} $here.$extra", "")
+}
+
+/// How far a copy is, above the last line of the window.
+pub fn draw_copying(s: State, l: Look, mut v: ui.View<Msg>) {
+    let c = s.copier
+    if c.stage != .Running || !c.shown { return }
+    let part = done_part(c.now)
+    let paused = c.paused > 0
+    let until = if paused { c.paused } else { std.perf.now_ns() }
+    let spent = until - c.began - c.rested
+    let room = std.num.max(v.width() - 190.0 - 16.0 * 3.0, 200.0)
+    v.row("copying", ui.Box { h: .Fixed(PROGRESS_HEIGHT), align: .Center, gap: 12.0, style: v.style(ui.Style { bg: .Some(l.t.surface), radius: 10.0, border_w: 1.0, border: .Some(l.t.border), pad: ui.Insets.xy(14.0, 8.0) }) }) { mut v =>
+        v.col("info", ui.Box { gap: 8.0 }) { mut v =>
+            v.row("words", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                let count = if c.now.counted { "${grouped(c.now.files)} of ${grouped(c.now.all_files)}" } else { "${grouped(c.now.files)}" }
+                v.text_box("what", "${if paused { "Paused" } else { "Copying" }}  ·  $count files to ${shorten(name_of(c.to), 30)}", .Fill, .Hug, l.file)
+                let rate = if spent > 1_000_000_000 { "  ·  ${file_size((c.now.bytes.to_f64() * 1_000_000_000.0 / spent.to_f64()).to_u64())}/s" } else { "" }
+                let left = time_left(part, spent)
+                let more = if paused { "" } else if left.is_empty() { move rate } else { "$rate  ·  $left" }
+                v.text("much", "${file_size(c.now.bytes)}${if c.now.counted { " of ${file_size(c.now.all_bytes)}" } else { "" }}$more", l.muted)
+            }
+            bar(mut v, l, room - 28.0 - 24.0 - 2.0 * TOOL - 4.0, part, if paused { l.t.muted } else { l.t.accent })
+        }
+        v.row("tools", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            tool(s, l, mut v, "pause", Tool { label: if paused { "Go on" } else { "Pause" }, icon: if paused { "play.fill" } else { "pause.fill" } }, .PauseCopy)
+            tool(s, l, mut v, "stop", Tool { label: "Stop. What is copied stays.", icon: "stop.fill" }, .StopCopy)
+        }
+    }
+}
+
+/// A question in the middle of the window, wider than the library's. Nothing behind it works meanwhile.
+priv fn draw_panel(l: Look, mut v: ui.View<Msg>, key: str, title: str, move no: Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.56)) }) }) { mut v =>
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(l.t.surface), border_w: 1.0, border: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.18)), radius: 10.0, pad: ui.Insets.all(20.0) })
+            v.col("panel", ui.Box { w: .Fixed(std.num.min(PANEL_WIDTH, v.width() - 32.0)), gap: 14.0, style: look }) { mut v =>
+                v.describe_dialog()
+                let none = ui.Mods {}
+                v.key(.Escape, none, no.clone())
+                v.key(.Up, none, .ScrollClashes(-1))
+                v.key(.Down, none, .ScrollClashes(1))
+                v.key(.PageUp, none, .ScrollClashes(-CLASH_ROWS.to_i64()))
+                v.key(.PageDown, none, .ScrollClashes(CLASH_ROWS.to_i64()))
+                v.text("title", title, v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Where the lines of a long list are.
+priv fn draw_part(l: Look, mut v: ui.View<Msg>, top: u64, n: u64) {
+    if n > CLASH_ROWS { v.text("part", "${grouped(top + 1)} to ${grouped(std.num.min(top + CLASH_ROWS, n))} of ${grouped(n)}. Scroll for the rest.", l.small) }
+}
+
+priv fn on_wheel(mut v: ui.View<Msg>) {
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.ScrollClashes(if dy > 0.0 { 1 } else { -1 })) }
+        _ => .Pass
+    } }
+}
+
+/// The size and date of one of two files. The newer one stands out.
+priv fn draw_side_of(l: Look, mut v: ui.View<Msg>, key: str, is_folder: bool, size: u64, when: str, newer: bool) {
+    v.col(key, ui.Box { w: .Fixed(FACT_WIDTH), gap: 2.0 }) { mut v =>
+        v.text("size", if is_folder { "Folder" } else { file_size(size) }, if newer { l.file } else { l.muted })
+        v.text("when", when, if newer { l.fresh } else { l.small })
+    }
+}
+
+/// Which folder below the one copied to something is in, or empty.
+priv fn place_in(path: str, to: str) -> str {
+    let folder = folder_of(path)
+    if folder.len() > to.len() + 1 && folder.lower().starts_with("${to.lower()}\\") { folder[to.len() + 1..].clone() } else { "" }
+}
+
+priv fn draw_name(l: Look, mut v: ui.View<Msg>, path: str, is_folder: bool, note: str, room: u64) {
+    draw_icon(l, Thing { name: name_of(path), is_folder }, false, mut v)
+    v.col("name", ui.Box { gap: 2.0 }) { mut v =>
+        v.text("n", shorten(name_of(path), room), l.file)
+        if !note.is_empty() { v.text("p", shorten(note, room * 5 / 4), l.small) }
+    }
+}
+
+/// Everything about the running copy that needs an answer.
+pub fn draw_copy_questions(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.copier.stage == .Asking { draw_clashes(s.copier, l, mut v) }
+    if s.copier.stage == .Failing { draw_failed(s.copier, l, mut v) }
+}
+
+priv fn draw_clashes(c: Copier, l: Look, mut v: ui.View<Msg>) {
+    let n = c.clashes.len()
+    let to = shorten(name_of(c.to), 30)
+    draw_panel(l, mut v, "clashes", if n == 1 { "One name is already taken in $to" } else { "${grouped(n)} names are already taken in $to" }, .LeaveOut) { mut v =>
+        v.text("rest", "Everything else is copied. What you replace goes to the Recycle Bin.", l.muted)
+        v.row("heads", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("name", "", .Fill, .Hug, l.small)
+            v.text_box("new", "New", .Fixed(FACT_WIDTH), .Hug, l.small)
+            v.text_box("old", "Already there", .Fixed(FACT_WIDTH), .Hug, l.small)
+            if n > 1 {
+                choices(mut v, l, "all", ["Skip all", "Keep both", "Replace"], same_fate(c), FATE_WIDTH) { i => .DecideAll(fate_at(i)) }
+            } else {
+                v.spacer("all", .Fixed(FATE_WIDTH), .Fixed(1.0))
+            }
+        }
+        v.col("list", ui.Box { gap: 0.0 }) { mut v =>
+            for i in c.top..std.num.min(c.top + CLASH_ROWS, n) {
+                let k = c.clashes[i]
+                v.row_ix(i, ui.Box { h: .Fixed(CLASH_LINE), align: .Center, gap: 12.0 }) { mut v =>
+                    draw_name(l, mut v, k.to, k.is_folder, place_in(k.to, c.to), 26)
+                    draw_side_of(l, mut v, "new", k.is_folder, k.size, k.when, k.changed > k.old_changed)
+                    draw_side_of(l, mut v, "old", k.old_is_folder, k.old_size, k.old_when, k.old_changed > k.changed)
+                    let at: u64 = match k.fate { .Skip => 0, .Both => 1, .Replace => 2 }
+                    if k.can_replace {
+                        choices(mut v, l, "fate", ["Skip", "Keep both", "Replace"], at, FATE_WIDTH) { f => .Decide(i, fate_at(f)) }
+                    } else {
+                        choices(mut v, l, "fate", ["Skip", "Keep both"], at, FATE_WIDTH) { f => .Decide(i, fate_at(f)) }
+                    }
+                }
+            }
+        }
+        on_wheel(mut v)
+        draw_part(l, mut v, c.top, n)
+        v.row("answers", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("sum", sum_of(c), .Fill, .Hug, l.muted)
+            push(mut v, l, "no", "Skip all", false, .LeaveOut)
+            push(mut v, l, "yes", "Continue", true, .GoOn)
+        }
+    }
+}
+
+priv fn fate_at(i: u64) -> Fate { if i == 0 { .Skip } else if i == 1 { .Both } else { .Replace } }
+
+/// The answer all of them have, or none of the three.
+priv fn same_fate(c: Copier) -> u64 {
+    let (skip, both, replace) = count_fates(c)
+    let n = c.clashes.len()
+    if skip == n { 0 } else if both == n { 1 } else if replace == n { 2 } else { 9 }
+}
+
+priv fn count_fates(c: Copier) -> (u64, u64, u64) {
+    let (skip, both, replace): (u64, u64, u64) = (0, 0, 0)
+    for k in c.clashes { match k.fate { .Skip => skip += 1, .Both => both += 1, .Replace => replace += 1 } }
+    (skip, both, replace)
+}
+
+/// What Continue will do.
+pub fn sum_of(c: Copier) -> str {
+    let (skip, both, replace) = count_fates(c)
+    let parts: Vec<str> = []
+    if replace > 0 { parts.push("replace ${grouped(replace)}") }
+    if both > 0 { parts.push("keep both of ${grouped(both)}") }
+    if skip > 0 { parts.push("skip ${grouped(skip)}") }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(", ") }
+        out.push(parts[i])
+    }
+    "${out[0..1].upper()}${out[1..]}."
+}
+
+priv fn draw_failed(c: Copier, l: Look, mut v: ui.View<Msg>) {
+    let n = c.failed.len()
+    draw_panel(l, mut v, "failed", if n == 1 { "One thing couldn't be copied" } else { "${grouped(n)} things couldn't be copied" }, .LeaveOut) { mut v =>
+        v.text("rest", "Everything else is copied.", l.muted)
+        v.col("list", ui.Box { gap: 0.0 }) { mut v =>
+            for i in c.top..std.num.min(c.top + CLASH_ROWS, n) {
+                let f = c.failed[i]
+                v.row_ix(i, ui.Box { h: .Fixed(CLASH_LINE), align: .Center, gap: 12.0 }) { mut v =>
+                    draw_name(l, mut v, f.from, false, folder_of(f.from), 42)
+                    v.text("why", why_not(f.error), l.warn)
+                }
+            }
+        }
+        on_wheel(mut v)
+        draw_part(l, mut v, c.top, n)
+        v.row("answers", ui.Box { gap: 8.0 }) { mut v =>
+            v.spacer("space", .Fill, .Fixed(1.0))
+            push(mut v, l, "no", "Close", false, .LeaveOut)
+            push(mut v, l, "yes", "Try again", true, .TryAgain)
+        }
+    }
+}
+
+/// Moves what an interrupted copy left half done to the Recycle Bin, when Grew opens.
+pub fn State.clear_leftovers(mut s: State) needs { Win, Writer } {
+    let all = copy_leftovers()
+    let mine: Vec<str> = []
+    for p in all { if !fenced(folder_of(p), s.only_in).is_empty() { mine.push(p.clone()) } }
+    // Others are left for a window that may change them.
+    if !all.is_empty() && mine.len() < all.len() { return }
+    if !mine.is_empty() {
+        let problem = start_delete(mine, s.only_in)
+        if !problem.is_empty() {
+            s.problem = "An earlier copy was cut off, and ${what(mine)} may be incomplete. $problem"
+        } else {
+            s.work = .Tidy
+            s.working_on = move mine
+        }
+    }
+    Writer.copy_forget()
+}

@@ -12,6 +12,8 @@ pub struct Look {
     faded: ui.StyleId
     muted: ui.StyleId
     small: ui.StyleId
+    /// Small, but not grey.
+    fresh: ui.StyleId
     warn: ui.StyleId
     number: ui.StyleId
     list: ui.StyleId
@@ -48,6 +50,7 @@ pub fn look(mut v: ui.View<Msg>) -> Look {
         faded: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.5, 0) })
         muted: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.5, 0) })
         small: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0) })
+        fresh: v.style(ui.Style { font: ui.Font.sized(11.0, 0) })
         warn: v.style(ui.Style { color: .Some(amber), font: ui.Font.sized(12.5, 0) })
         number: v.style(ui.Style { font: ui.Font.aligned(13.0, 0, .Right) })
         list: v.style(ui.Style { bg: .Some(t.surface), radius: 10.0, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(6.0) })

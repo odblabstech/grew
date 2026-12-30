@@ -1,14 +1,18 @@
 // Grew's own copying. Windows still copies each file (CopyFileExW, which keeps dates, attributes and
 // what is attached to a file), but several at a time, and Grew decides everything around it.
 //
-// Three rules keep files safe:
+// These rules keep files safe:
 // - Nothing is ever replaced. What has a taken name is left out and reported.
 // - A file of 1 MB or more has a temporary name until it is complete, so half a file doesn't look like a
 //   whole one. Smaller ones don't: they take about a millisecond, and renaming doubled the time.
+// - What is being copied is written down in a small file (see `Slot`), so that the next start of Grew can clear
+//   away what was only half done when it was cut off.
+// - A copy that is to replace something is made next to it first, and waits there (see `hold`).
 // - Every folder is checked against the fence (see guard.c) before anything goes into it.
 #include "guard.h"
 #include <windows.h>
 #include <winioctl.h>
+#include <shlobj.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +25,9 @@ enum { KEEP_BOTH = 1 };
 // Where `grew_copy_look` puts its numbers. COUNTED is 1 once the totals are final.
 enum { FILES, FILES_ALL, BYTES, BYTES_ALL, COUNTED, CLASHES, FAILURES, REFUSED, STOPPED, FULL, NUMBERS };
 // What a line of the report is about.
-enum { MADE = L'M', CLASH = L'C', FAILED = L'F' };
+enum { MADE = L'M', CLASH = L'C', FAILED = L'F', HELD = L'H' };
+// What `grew_copy_again` does with something.
+enum { BOTH = L'K', REPLACE = L'R' };
 
 // A folder being copied. It goes once everything in it is done; only then its date is set, because
 // each file put in it changes that.
@@ -42,6 +48,7 @@ typedef struct Job {
     DWORD attributes, tag;
     FILETIME written;
     WCHAR *as;  // Another name for the copy, or NULL.
+    BOOL hold;  // Leave the copy under its temporary name, next to what it is to replace.
     WCHAR name[];
 } Job;
 
@@ -60,6 +67,76 @@ static size_t report_units, report_room;
 static BOOL stop;  // CopyFileExW watches this one too.
 static HANDLE go;  // Not signalled while paused.
 static volatile LONG temp_number;
+
+// What a thread is copying right now. The slots are in a file that is mapped into memory, so they are still
+// there when Grew is killed, and cost next to nothing. Behind them come the paths of copies on hold.
+typedef struct {
+    volatile LONG busy;
+    FILETIME began, written;  // When this copy began, and the date the file has once it is complete.
+    WCHAR path[LONGEST];
+} Slot;
+
+static WCHAR *notes_folder;
+static HANDLE notes = INVALID_HANDLE_VALUE;
+static Slot *slots;
+static uint64_t notes_end;
+static volatile LONG on_hold;
+static _Thread_local Slot *slot;
+
+static void close_notes(void) {
+    if (slots) UnmapViewOfFile(slots);
+    slots = NULL;
+    // It is made to go away when it is closed properly.
+    if (notes != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO gone = { TRUE };
+        SetFileInformationByHandle(notes, FileDispositionInfo, &gone, sizeof gone);
+        CloseHandle(notes);
+    }
+    notes = INVALID_HANDLE_VALUE;
+    on_hold = 0;
+}
+
+// Copying goes on without it when this fails.
+static void open_notes(int threads) {
+    close_notes();
+    if (!notes_folder) return;
+    size_t n = wcslen(notes_folder) + 64;
+    WCHAR *path = malloc(n * sizeof(WCHAR));
+    if (!path) return;
+    swprintf(path, n, L"%ls\\copying-%lx-%llx.note", notes_folder, GetCurrentProcessId(), GetTickCount64());
+    // Nobody else can open it as long as this program runs.
+    notes = CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(path);
+    if (notes == INVALID_HANDLE_VALUE) return;
+    notes_end = sizeof(Slot) * (uint64_t)threads;
+    HANDLE map = CreateFileMappingW(notes, NULL, PAGE_READWRITE, (DWORD)(notes_end >> 32), (DWORD)notes_end, NULL);
+    if (map) {
+        slots = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
+        CloseHandle(map);
+    }
+    if (!slots) close_notes();
+}
+
+static void note_start(const WCHAR *path, FILETIME written) {
+    size_t n = wcslen(path) + 1;
+    if (!slot || n > LONGEST) return;
+    memcpy(slot->path, path, n * sizeof(WCHAR));
+    slot->written = written;
+    GetSystemTimeAsFileTime(&slot->began);
+    InterlockedExchange(&slot->busy, 1);
+}
+
+static void note_end(void) { if (slot) InterlockedExchange(&slot->busy, 0); }
+
+static void note_held(const WCHAR *path) {
+    InterlockedIncrement(&on_hold);
+    if (notes == INVALID_HANDLE_VALUE) return;
+    DWORD bytes = (DWORD)((wcslen(path) + 1) * sizeof(WCHAR)), done;
+    AcquireSRWLockExclusive(&lock);
+    OVERLAPPED at = { .Offset = (DWORD)notes_end, .OffsetHigh = (DWORD)(notes_end >> 32) };
+    if (WriteFile(notes, path, bytes, &done, &at)) notes_end += bytes;
+    ReleaseSRWLockExclusive(&lock);
+}
 
 static WCHAR *join(const WCHAR *a, const WCHAR *b) {
     size_t n = wcslen(a), m = wcslen(b);
@@ -165,6 +242,7 @@ static Job *new_job(Dir *dir, const WIN32_FIND_DATAW *f) {
     j->tag = f->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? f->dwReserved0 : 0;
     j->written = f->ftLastWriteTime;
     j->as = NULL;
+    j->hold = FALSE;
     memcpy(j->name, f->cFileName, n * sizeof(WCHAR));
     return j;
 }
@@ -204,17 +282,20 @@ static void drop_temp(const WCHAR *temp) {
 static void copy_file(Job *j) {
     WCHAR *from = join(j->dir->from, j->name), *to = join(j->dir->to, j->as ? j->as : j->name), *temp = NULL;
     Share share = {0};
-    if (j->size >= CAREFUL_FROM) {
+    BOOL careful = j->hold || j->size >= CAREFUL_FROM;
+    if (careful) {
         WCHAR name[48];
         swprintf(name, 48, L"~grew-%lx-%lx.tmp", GetCurrentProcessId(), (DWORD)InterlockedIncrement(&temp_number));
         temp = join(j->dir->to, name);
     }
-    DWORD error = from && to && (temp || j->size < CAREFUL_FROM) ? 0 : ERROR_NOT_ENOUGH_MEMORY;
+    DWORD error = from && to && (temp || !careful) ? 0 : ERROR_NOT_ENOUGH_MEMORY;
     // Looked at first, so a large file isn't copied for nothing. `give_name` makes sure.
-    if (!error && !j->dir->fresh && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) error = ERROR_ALREADY_EXISTS;
+    if (!error && !j->hold && !j->dir->fresh && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) error = ERROR_ALREADY_EXISTS;
     if (!error) {
+        note_start(temp ? temp : to, j->written);
         if (CopyFileExW(from, temp ? temp : to, on_progress, &share, &stop, COPY_FILE_FAIL_IF_EXISTS)) {
-            if (temp && (error = give_name(temp, to))) drop_temp(temp);
+            if (j->hold) note_held(temp);
+            else if (temp && (error = give_name(temp, to))) drop_temp(temp);
         } else {
             // Windows takes away what it didn't finish. Never delete `to` here: it may be the user's own file.
             error = GetLastError();
@@ -222,10 +303,12 @@ static void copy_file(Job *j) {
             // Windows also says "access denied" when a folder has the name.
             if (!temp && error == ERROR_ACCESS_DENIED && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) error = ERROR_ALREADY_EXISTS;
         }
+        note_end();
     }
     if (!error) {
         InterlockedIncrement64(&numbers[FILES]);
-        if (!j->dir->fresh) tell(MADE, 0, from, to);
+        if (j->hold) tell(HELD, 0, temp, to);
+        else if (!j->dir->fresh) tell(MADE, 0, from, to);
     } else {
         InterlockedAdd64(&numbers[BYTES], -(LONG64)share.told);
         if (error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL) {
@@ -322,8 +405,8 @@ static void copy_folder(Job *j) {
     free(from); free(to); free(d);
 }
 
-static DWORD WINAPI work(void *unused) {
-    (void)unused;
+static DWORD WINAPI work(void *mine) {
+    slot = slots ? slots + (size_t)mine : NULL;
     AcquireSRWLockExclusive(&lock);
     for (;;) {
         // Folders first: the sooner all are listed, the sooner it is known how much there is to do.
@@ -389,8 +472,9 @@ static WCHAR *other_name(const WCHAR *dest, const WCHAR *name, BOOL folder) {
     return out;
 }
 
-// Puts one of the things the user picked in the queue.
-static void add_picked(const WCHAR *path, const WCHAR *dest, int32_t options) {
+// Puts something in the queue, to be copied into `dest`. `as` is the name it gets, or NULL for its own. With
+// BOTH it gets another one when that is taken, and with REPLACE it waits next to what has the name.
+static void add_one(const WCHAR *path, const WCHAR *dest, const WCHAR *as, WCHAR how) {
     WCHAR *from = lengthen(path), *to = _wcsdup(dest);
     WCHAR *cut = from ? wcsrchr(from, L'\\') : NULL;
     Dir *d = calloc(1, sizeof(Dir));
@@ -399,36 +483,62 @@ static void add_picked(const WCHAR *path, const WCHAR *dest, int32_t options) {
     DWORD error = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
     if (h != INVALID_HANDLE_VALUE) FindClose(h);
     Job *j = !error && d && to ? new_job(d, &f) : NULL;
-    if (j && (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !IsReparseTagNameSurrogate(j->tag) && holds(from, dest)) {
-        error = ERROR_BAD_PATHNAME;
-        free(j);
-        j = NULL;
-    }
+    BOOL folder = j && (j->attributes & FILE_ATTRIBUTE_DIRECTORY);
+    if (folder && !IsReparseTagNameSurrogate(j->tag) && holds(from, dest)) error = ERROR_BAD_PATHNAME;
+    WCHAR *goal = join(dest, as ? as : j ? j->name : L"");
+    // What it would replace may be gone by now.
+    if (how == REPLACE && goal && GetFileAttributesW(goal) == INVALID_FILE_ATTRIBUTES) how = 0;
+    // A file can't replace itself, whatever paths lead to it, and folders aren't replaced.
+    if (j && how == REPLACE && (folder || !goal || holds(from, goal))) error = ERROR_BAD_PATHNAME;
+    if (j && error) { free(j); j = NULL; }
     if (!j) {
-        tell(FAILED, error ? error : ERROR_NOT_ENOUGH_MEMORY, path, L"");
+        tell(FAILED, error ? error : ERROR_NOT_ENOUGH_MEMORY, path, goal && as ? goal : L"");
+        free(goal);
         free(from); free(to); free(d);
         return;
     }
     *cut = 0;
     *d = (Dir){ .from = from, .to = to, .left = 1 };
-    if (options & KEEP_BOTH) j->as = other_name(dest, j->name, (j->attributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    free(goal);
+    if (how == BOTH) j->as = other_name(dest, as ? as : j->name, folder);
+    if (as && !j->as) j->as = _wcsdup(as);
+    j->hold = how == REPLACE;
     add(j);
     leave(d);
 }
 
+// `dest` is NULL when `paths` has three texts for each thing: what to do, where it is, and where it goes.
 typedef struct { WCHAR *paths, *dest; int32_t options; } Order;
+
+static void add_again(const WCHAR *p) {
+    while (*p && !stop) {
+        WCHAR how = *p;
+        const WCHAR *from = p + wcslen(p) + 1, *to = from + wcslen(from) + 1;
+        p = to + wcslen(to) + 1;
+        WCHAR *dest = lengthen(to), *cut = dest ? wcsrchr(dest, L'\\') : NULL;
+        if (cut) *cut = 0;
+        if (cut && cut[1] && grew_place_ok(dest, fence)) add_one(from, dest, cut + 1, how);
+        else {
+            InterlockedIncrement64(&numbers[REFUSED]);
+            tell(FAILED, ERROR_ACCESS_DENIED, from, to);
+        }
+        free(dest);
+    }
+}
 
 static DWORD WINAPI run(void *mine) {
     Order *o = mine;
     HANDLE threads[MOST_THREADS];
     DWORD n = 0;
-    if (grew_place_ok(o->dest, fence)) {
+    if (!o->dest || grew_place_ok(o->dest, fence)) {
+        open_notes(thread_count + 1);
         // This counts as a job, so the threads don't leave before all is in the queue.
         AcquireSRWLockExclusive(&lock);
         waiting++; listing++;
         ReleaseSRWLockExclusive(&lock);
-        for (; n < (DWORD)thread_count; n++) if (!(threads[n] = CreateThread(NULL, 0, work, NULL, 0, NULL))) break;
-        for (const WCHAR *p = o->paths; *p && !stop; p += wcslen(p) + 1) add_picked(p, o->dest, o->options);
+        for (; n < (DWORD)thread_count; n++) if (!(threads[n] = CreateThread(NULL, 0, work, (void *)(size_t)(n + 1), 0, NULL))) break;
+        if (!o->dest) add_again(o->paths);
+        else for (const WCHAR *p = o->paths; *p && !stop; p += wcslen(p) + 1) add_one(p, o->dest, NULL, o->options & KEEP_BOTH ? BOTH : 0);
         AcquireSRWLockExclusive(&lock);
         if (--listing == 0) InterlockedExchange64(&numbers[COUNTED], 1);
         if (--waiting == 0) WakeAllConditionVariable(&more);
@@ -436,6 +546,7 @@ static DWORD WINAPI run(void *mine) {
         work(NULL);
         if (n > 0) WaitForMultipleObjects(n, threads, TRUE, INFINITE);
         while (n > 0) CloseHandle(threads[--n]);
+        if (on_hold == 0) close_notes();
     } else {
         InterlockedIncrement64(&numbers[REFUSED]);
     }
@@ -455,10 +566,11 @@ static WCHAR *keep(const uint16_t *text, size_t units) {
 }
 
 // Starts copying `list`, paths with a NUL behind each, into the folder `to`. Lengths leave out the last
-// NUL. `threads` is how many files are copied at once. Returns 0 when it couldn't start.
+// NUL. `threads` is how many files are copied at once. Without `to` it is a second go; see `Order`.
+// Returns 0 when it couldn't start.
 int32_t grew_copy_start(const uint16_t *list, uint32_t list_units, const uint16_t *to, uint32_t to_units,
                         const uint16_t *only_in, uint32_t only_in_units, int32_t options, int32_t threads) {
-    if (only_in_units == 0 || list_units == 0 || to_units == 0) return 0;
+    if (only_in_units == 0 || list_units == 0) return 0;
     if (InterlockedCompareExchange(&state, WORKING, IDLE) != IDLE) return 0;
     for (int i = 0; i < NUMBERS; i++) numbers[i] = 0;
     free(report);
@@ -469,12 +581,12 @@ int32_t grew_copy_start(const uint16_t *list, uint32_t list_units, const uint16_
     thread_count = threads < 1 ? 0 : threads > MOST_THREADS ? MOST_THREADS - 1 : threads - 1;
     if (!go) go = CreateEventW(NULL, TRUE, TRUE, NULL); else SetEvent(go);
     Order *o = calloc(1, sizeof(Order));
-    WCHAR *dest = keep(to, to_units);
+    WCHAR *dest = to_units ? keep(to, to_units) : NULL;
     fence = keep(only_in, only_in_units);
     HANDLE t = NULL;
-    if (o && dest && fence && go) {
-        *o = (Order){ .paths = keep(list, list_units), .dest = lengthen(dest), .options = options };
-        if (o->paths && o->dest) t = CreateThread(NULL, 0, run, o, 0, NULL);
+    if (o && (dest || !to_units) && fence && go) {
+        *o = (Order){ .paths = keep(list, list_units), .dest = dest ? lengthen(dest) : NULL, .options = options };
+        if (o->paths && (o->dest || !to_units)) t = CreateThread(NULL, 0, run, o, 0, NULL);
     }
     free(dest);
     if (!t) {
@@ -513,6 +625,163 @@ uint32_t grew_copy_report(uint16_t *out, uint32_t room) {
     return n;
 }
 
+static BOOL is_temp(const WCHAR *path) {
+    const WCHAR *name = wcsrchr(path, L'\\'), *end = wcsrchr(path, L'.');
+    return name && end && wcsncmp(name, L"\\~grew-", 7) == 0 && wcscmp(end, L".tmp") == 0;
+}
+
+// Ends the wait of a copy that is to replace something, once that is out of the way. Without `to` the copy
+// goes instead. Returns Windows' error number, or 0.
+uint32_t grew_copy_settle(const uint16_t *temp, const uint16_t *to) {
+    const WCHAR *name = wcsrchr((const WCHAR *)temp, L'\\');
+    // Nothing but the temporary files made here can be moved or erased with this.
+    if (!is_temp((const WCHAR *)temp)) return ERROR_INVALID_PARAMETER;
+    size_t n = (size_t)(name - (const WCHAR *)temp) + 1;
+    if (to[0] && (wcsncmp((const WCHAR *)temp, (const WCHAR *)to, n) != 0 || wcschr((const WCHAR *)to + n, L'\\'))) return ERROR_INVALID_PARAMETER;
+    WCHAR *from = lengthen((const WCHAR *)temp), *goal = lengthen((const WCHAR *)to);
+    DWORD error = from && goal ? 0 : ERROR_NOT_ENOUGH_MEMORY;
+    if (!error && to[0]) error = give_name(from, goal);
+    if (from && (error || !to[0])) drop_temp(from);
+    free(from); free(goal);
+    if (InterlockedDecrement(&on_hold) <= 0) close_notes();
+    return error;
+}
+
+// Attributes, size and date of a file, without opening it. Returns 0 when there is none.
+int32_t grew_copy_facts(const uint16_t *path, uint64_t *out) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW((const WCHAR *)path, GetFileExInfoStandard, &a)) return 0;
+    out[0] = a.dwFileAttributes;
+    out[1] = (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+    out[2] = (uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+    return 1;
+}
+
+// Says in which folder to write down what is being copied.
+void grew_copy_notes(const uint16_t *folder) {
+    free(notes_folder);
+    notes_folder = _wcsdup((const WCHAR *)folder);
+}
+
+// Whether the file in a slot was cut off. One that was already there is older than the copy, and a complete
+// one has the date of its original.
+static BOOL is_half(const Slot *s) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(s->path, GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+    return is_temp(s->path) || (CompareFileTime(&a.ftCreationTime, &s->began) >= 0 && CompareFileTime(&a.ftLastWriteTime, &s->written) != 0);
+}
+
+typedef struct { WCHAR *text; size_t units, room; } List;
+
+static void add_text(List *l, const WCHAR *path) {
+    size_t need = l->units + wcslen(path) + 2;
+    if (need > l->room) {
+        WCHAR *bigger = realloc(l->text, need * 2 * sizeof(WCHAR));
+        if (!bigger) return;
+        l->text = bigger;
+        l->room = need * 2;
+    }
+    l->units += put_text(l->text + l->units, path);
+}
+
+// Goes through what copies that were cut off left behind. The notes of a Grew that still runs can't be opened.
+static void read_notes(List *out, BOOL forget) {
+    WCHAR *all = notes_folder ? join(notes_folder, L"copying-*.note") : NULL;
+    WIN32_FIND_DATAW f;
+    HANDLE find = all ? FindFirstFileW(all, &f) : INVALID_HANDLE_VALUE;
+    free(all);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        WCHAR *path = join(notes_folder, f.cFileName);
+        HANDLE h = path ? CreateFileW(path, GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING, 0, NULL) : INVALID_HANDLE_VALUE;
+        free(path);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        if (forget) {
+            FILE_DISPOSITION_INFO gone = { TRUE };
+            SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof gone);
+        } else {
+            DWORD size = GetFileSize(h, NULL), got = 0;
+            // One more letter, so the last text always ends.
+            BYTE *data = size < (1u << 28) ? calloc(1, (size_t)size + sizeof(WCHAR)) : NULL;
+            if (data && ReadFile(h, data, size, &got, NULL) && got == size) {
+                // The slots come first, as many as there were threads; a path on hold can't look like one.
+                size_t at = 0;
+                for (; at + sizeof(Slot) <= size && (((Slot *)(data + at))->busy | 1) == 1; at += sizeof(Slot)) {
+                    Slot *s = (Slot *)(data + at);
+                    s->path[LONGEST - 1] = 0;
+                    if (s->busy == 1 && is_half(s)) add_text(out, s->path);
+                }
+                for (const WCHAR *p = (WCHAR *)(data + at); (BYTE *)p < data + size; p += wcslen(p) + 1) {
+                    if (is_temp(p) && GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) add_text(out, p);
+                }
+            }
+            free(data);
+        }
+        CloseHandle(h);
+    } while (FindNextFileW(find, &f));
+    FindClose(find);
+}
+
+// The files that copies left half done when they were cut off. Returns how many units their paths take, and
+// hands them over when that fits.
+uint32_t grew_copy_leftovers(uint16_t *out, uint32_t room) {
+    List l = {0};
+    read_notes(&l, FALSE);
+    uint32_t n = l.units > UINT32_MAX ? 0 : (uint32_t)l.units;
+    if (n > 0 && n <= room) memcpy(out, l.text, n * sizeof(WCHAR));
+    free(l.text);
+    return n;
+}
+
+void grew_copy_forget(void) { read_notes(NULL, TRUE); }
+
+// Windows' header leaves the first three out in C, which would make every call land on the wrong one.
+typedef struct Progress Progress;
+struct Progress {
+    const struct {
+        HRESULT (STDMETHODCALLTYPE *QueryInterface)(Progress *, REFIID, void **);
+        ULONG (STDMETHODCALLTYPE *AddRef)(Progress *);
+        ULONG (STDMETHODCALLTYPE *Release)(Progress *);
+        HRESULT (STDMETHODCALLTYPE *StartProgressDialog)(Progress *, HWND, IUnknown *, DWORD, const void *);
+        HRESULT (STDMETHODCALLTYPE *StopProgressDialog)(Progress *);
+        HRESULT (STDMETHODCALLTYPE *SetTitle)(Progress *, const WCHAR *);
+        HRESULT (STDMETHODCALLTYPE *SetAnimation)(Progress *, HINSTANCE, UINT);
+        BOOL (STDMETHODCALLTYPE *HasUserCancelled)(Progress *);
+        HRESULT (STDMETHODCALLTYPE *SetProgress)(Progress *, DWORD, DWORD);
+        HRESULT (STDMETHODCALLTYPE *SetProgress64)(Progress *, ULONGLONG, ULONGLONG);
+        HRESULT (STDMETHODCALLTYPE *SetLine)(Progress *, DWORD, const WCHAR *, BOOL, const void *);
+    } *lpVtbl;
+};
+
+// Waits for a copy to end after Grew's window is closed, with a small window of Windows' own that shows how
+// far it is and can stop it. The report stays for `grew_copy_report`.
+void grew_copy_finish(void) {
+    if (InterlockedCompareExchange(&state, 0, 0) == IDLE) return;
+    uint64_t n[NUMBERS];
+    Progress *d = NULL;
+    BOOL com = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+    grew_copy_pause(FALSE);
+    if (SUCCEEDED(CoCreateInstance(&CLSID_ProgressDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IProgressDialog, (void **)&d))) {
+        d->lpVtbl->SetTitle(d, L"Grew");
+        d->lpVtbl->SetLine(d, 1, L"Still copying. Cancel keeps what is already copied.", FALSE, NULL);
+        d->lpVtbl->StartProgressDialog(d, NULL, NULL, PROGDLG_AUTOTIME, NULL);
+    }
+    while (grew_copy_look(n) != ENDED) {
+        if (d) {
+            d->lpVtbl->SetProgress64(d, n[COUNTED] ? n[BYTES] : 0, n[BYTES_ALL] ? n[BYTES_ALL] : 1);
+            if (d->lpVtbl->HasUserCancelled(d)) grew_copy_stop();
+        }
+        Sleep(50);
+    }
+    if (d) { d->lpVtbl->StopProgressDialog(d); d->lpVtbl->Release(d); }
+    if (com) CoUninitialize();
+    if (!n[STOPPED] && n[CLASHES] + n[FAILURES] > 0) {
+        WCHAR text[200];
+        swprintf(text, 200, L"Copied, except for %llu whose names are taken and %llu that couldn't be copied.", n[CLASHES], n[FAILURES]);
+        MessageBoxW(NULL, text, L"Grew", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    }
+}
+
 #ifdef TRY
 #include <stdio.h>
 // try THREADS OPTIONS STOP_AFTER_MS FENCE DEST PATH... : copies and tells how it went.
@@ -522,6 +791,13 @@ int wmain(int c, WCHAR **a) {
     uint32_t units = 0;
     uint64_t n[NUMBERS];
     for (int i = 6; i < c; i++) { wcscpy(list + units, a[i]); units += (uint32_t)wcslen(a[i]) + 1; }
+    if (_wgetenv(L"NOTES")) grew_copy_notes((uint16_t *)_wgetenv(L"NOTES"));
+    if (c == 2) {
+        uint32_t left = grew_copy_leftovers(text, 1 << 20);
+        for (uint32_t i = 0; i < left; i += (uint32_t)wcslen(text + i) + 1) printf("%ls\n", (WCHAR *)text + i);
+        if (a[1][0] == L'f') grew_copy_forget();
+        return 0;
+    }
     ULONGLONG start = GetTickCount64(), limit = (ULONGLONG)_wtoi(a[3]);
     if (!grew_copy_start(list, units, a[5], (uint32_t)wcslen(a[5]), a[4], (uint32_t)wcslen(a[4]), _wtoi(a[2]), _wtoi(a[1]))) { printf("didn't start\n"); return 1; }
     while (grew_copy_look(n) != ENDED) {
