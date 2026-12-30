@@ -49,6 +49,38 @@ test "changing between lines and icons keeps the same things in sight" {
     assert s.tiled() && s.rows_shown().0 <= 21 && s.rows_shown().1 > 21
 }
 
+test "the wheel goes through the sizes and back to where it was" {
+    let s = sample_tiles()
+    for i in 20..400 { s.things.push(Thing { name: "$i.jpg" }) }
+    s.tiles = false
+    s.scroll_to(103.0 * s.line())
+    let before = s.y
+    // Up is larger. Each size has fewer next to each other, and the same thing stays in sight.
+    let across: Vec<u64> = []
+    for _ in 0..4 {
+        assert s.turn_wheel(-24.0, 24.0)
+        across.push(s.across())
+        let (from, until) = s.rows_shown()
+        assert s.tiled() && from * s.across() <= 103 && until * s.across() > 103
+    }
+    assert across == [6, 5, 3, 2] && !s.turn_wheel(-24.0, 24.0)
+    for _ in 0..4 { assert s.turn_wheel(24.0, 24.0) }
+    assert !s.tiled() && s.y == before && !s.turn_wheel(24.0, 24.0)
+
+    // Finer wheels add up, and turning back starts anew.
+    s.zoom = Zoom {}
+    assert !s.turn_wheel(-10.0, 24.0) && !s.turn_wheel(-10.0, 24.0) && s.turn_wheel(-10.0, 24.0) && s.tile_size == 0
+    assert !s.turn_wheel(-15.0, 24.0) && !s.turn_wheel(23.0, 24.0) && s.tiled()
+    // Three notches at once are three steps, and one that scrolls whole pages is one.
+    s.zoom = Zoom {}
+    assert s.turn_wheel(-48.0, 24.0) && s.tile_size == 2
+    assert s.turn_wheel(700.0, 0.0) && s.tile_size == 1
+    // The button brings back the size used last.
+    s.switch_tiles()
+    s.switch_tiles()
+    assert s.tiled() && s.tile_size == 1
+}
+
 test "long names take two lines at most" {
     assert tile_lines("short.txt", 106.0) == ["short.txt"] && tile_lines("", 106.0) == [""]
     assert tile_lines("grew-test-folder.txt", 106.0) == ["grew-test-", "folder.txt"]
@@ -119,7 +151,12 @@ test "keys, clicks and typing a name work among icons" {
         defer w.close()
         show_board(mut w, mut a)
         hit(mut w, mut a, .Char { ch: 'i' }, ui.Mods { opt: true })
-        assert a.s.tiled() && tiles_wanted(a.s.dir)
+        assert a.s.tiled() && tiles_wanted(a.s.dir) && tile_size_wanted(a.s.dir) == MEDIUM
+        for size in [MEDIUM + 1, MEDIUM] {
+            a.got.push(.Zoom(if size > MEDIUM { -wheel_notch() } else { wheel_notch() }))
+            give(mut w, mut a, .Move { x: 1.0, y: 1.0 })
+            assert a.s.tile_size == size && tile_size_wanted(a.s.dir) == size
+        }
 
         // Twenty files and the mark.
         let across = a.s.across()
@@ -161,7 +198,7 @@ test "keys, clicks and typing a name work among icons" {
         let f = w.rect_of(field) ?? ui.Rect.zero()
         let (x, y) = a.s.corner(i)
         assert f.w > 80.0 && w.focused() == field
-        assert f.x >= a.s.area.x + x && std.f32.abs(f.bottom() - a.s.area.y - y - tile_field_end()) < 1.0
+        assert f.x >= a.s.area.x + x && std.f32.abs(f.bottom() - a.s.area.y - y - a.s.tile_field_end()) < 1.0
         give(mut w, mut a, .Commit { text: "13" })
         hit(mut w, mut a, .Enter)
         assert a.s.is_naming() && a.s.wrong.contains("already")
@@ -197,6 +234,13 @@ test "only what can have a picture is asked for, once" {
     // One that changed is asked for again, and shows the old picture until then.
     s.things[2].size = 99
     assert s.next_thumb() == .Some(2) && s.thumb_of(s.things[2]).is_some()
+
+    // In another size too, for the first that is seen.
+    s.things[2].size = 0
+    assert s.next_thumb().is_none()
+    s.tile_size = 3
+    assert s.next_thumb() == .Some(2) && s.thumb_of(s.things[2]).is_some()
+    s.tile_size = MEDIUM
 
     // What is out of sight goes.
     s.thumbs.place = s.place.clone()

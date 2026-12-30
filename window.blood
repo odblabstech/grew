@@ -69,8 +69,8 @@ pub enum Msg {
     Pull(u32), LetGo, StopDrag
     /// Shows or hides the preview, and scrolls its text.
     Preview, PreviewWheel(f32)
-    /// Changes between lines and icons.
-    Icons
+    /// Changes between lines and icons, or with the wheel to another size.
+    Icons, Zoom(f32)
     /// The mouse came to a tool, rested there, and left.
     Point(str, str, ui.Rect), HintDue(u64), PointAway
     /// About a copy that is running, and the names that were taken.
@@ -126,6 +126,9 @@ pub struct State {
     picture: ui.ImageId = ui.ImageId.none()
     /// Folders are shown as icons, and the small pictures there are.
     tiles: bool = false
+    /// Which of the sizes in `tiles.blood` they have, or had last.
+    tile_size: u64 = MEDIUM
+    zoom: Zoom = Zoom {}
     thumbs: Thumbs = Thumbs {}
     /// The scroll bar is being dragged.
     dragging: bool = false
@@ -1432,7 +1435,7 @@ priv fn keeps_menu(msg: Msg) -> bool {
 priv fn keeps_question(msg: Msg) -> bool {
     match msg {
         .Typed | .Yes | .No | .Tick | .Recheck | .Ask => true
-        .Wheel | .Fit | .Drop | .LetGo | .StopDrag | .PreviewWheel | .Point | .HintDue | .PointAway => true
+        .Wheel | .Zoom | .Fit | .Drop | .LetGo | .StopDrag | .PreviewWheel | .Point | .HintDue | .PointAway => true
         _ => false
     }
 }
@@ -1500,7 +1503,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
         .Icons => {
             if s.anywhere() || s.tab != .Browse { return }
             s.switch_tiles()
-            keep_tiles(s.dir, s.tiles)
+            keep_tiles(s.dir, s.tiles, s.tile_size)
+        }
+        .Zoom(dy) => {
+            if s.anywhere() || s.tab != .Browse || s.is_naming() { return }
+            if s.turn_wheel(dy, wheel_notch()) { keep_tiles(s.dir, s.tiles, s.tile_size) }
         }
         .MenuKey => s.open_menu_here()
         .MenuStep(down) => s.menu.step(down)
@@ -1798,6 +1805,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     let s = State { dir: history_dir(), user: account(), ready: scanner_ready(), daily: daily_on(), free, whole, places: move places, place: move place, only_in: only_in.clone() }
     s.preview = preview_wanted(s.dir)
     s.tiles = tiles_wanted(s.dir)
+    s.tile_size = tile_size_wanted(s.dir)
     s.load_last()
     if !only_in.is_empty() {
         let _ = try std.sys.Fs.make_dir_all(s.dir)

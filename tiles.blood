@@ -2,18 +2,32 @@
 /// for a folder: results and large files are from all over the drive, and their lines say where each is.
 namespace grew
 
-/// A tile with the space next to it is at least this wide. What is left over is shared, so they fill the list.
-priv const TILE_LEAST: f32 = 118.0
-priv const TILE_HEIGHT: f32 = 146.0
+/// How large icons are, in points.
+@derive(Copy)
+pub struct TileSize {
+    /// The most room a picture gets.
+    w: f32
+    h: f32
+    /// Whole times 16, so that our own icons stay sharp.
+    icon: f32
+    /// A tile with the space next to it is at least this wide. What is left over is shared, so they fill the list.
+    least: f32
+}
+/// From small to extra large, like in Windows.
+priv const SIZES: [TileSize; 4] = [
+    TileSize { w: 76.0, h: 54.0, icon: 32.0, least: 92.0 }
+    TileSize { w: 104.0, h: 80.0, icon: 48.0, least: 118.0 }
+    TileSize { w: 176.0, h: 134.0, icon: 80.0, least: 190.0 }
+    TileSize { w: 256.0, h: 192.0, icon: 96.0, least: 270.0 }
+]
+pub const MEDIUM: u64 = 1
+/// What a tile needs besides the picture: its edges and two lines for the name and one for the size.
+priv const TILE_WORDS: f32 = 66.0
 priv const TILE_GAP: f32 = 4.0
 priv const TILE_PAD: f32 = 8.0
 /// The space between a picture and its name.
 priv const FACE_GAP: f32 = 5.0
-/// The most room a picture gets, in points.
-priv const THUMB_W: f32 = 104.0
-priv const THUMB_H: f32 = 80.0
-priv const ICON_SIDE: f32 = 48.0
-/// With this many pictures those out of sight go, and with the second number there are no more: the library
+/// With this many pictures of medium size, or as much of other sizes, those out of sight go, and with the second number there are no more: the library
 /// has room for 256.
 priv const MANY_THUMBS: u64 = 120
 priv const MOST_THUMBS: u64 = 240
@@ -21,9 +35,16 @@ priv const MOST_THUMBS: u64 = 240
 priv const SHOW_NS: u64 = 100_000_000
 /// Its presence means the user wants to see icons.
 priv const TILES_ON: str = "icons.on"
+/// Holds the number of the size used last.
+priv const TILES_SIZE: str = "icons.size"
+/// Windows' number for asking how many lines one notch of the wheel goes, and its answer for a whole page.
+priv const WHEEL_LINES: u32 = 0x68
+priv const WHOLE_PAGE: u32 = 0xFFFF_FFFF
+/// How many points the library makes of each of those lines.
+priv const WHEEL_LINE: f32 = 8.0
 
 /// The picture of a file, or none when there is nothing to see.
-pub struct Thumb { name: str, stamp: u64 = 0, image: ui.ImageId = ui.ImageId.none(), w: f32 = 0.0, h: f32 = 0.0 }
+pub struct Thumb { name: str, stamp: u64 = 0, image: ui.ImageId = ui.ImageId.none(), size: u64 = MEDIUM, w: f32 = 0.0, h: f32 = 0.0 }
 
 /// The pictures of the open folder, and the one being made.
 pub struct Thumbs {
@@ -36,18 +57,35 @@ pub struct Thumbs {
     /// What the helper was asked last. `question` is 0 when nothing is being made.
     name: str = ""
     stamp: u64 = 0
+    size: u64 = MEDIUM
     question: u32 = 0
     /// Some aren't on screen yet.
     fresh: bool = false
     shown_ns: u64 = 0
 }
 
+/// Keeps the wheel's place while the size of icons changes.
+pub struct Zoom {
+    /// How far it turned since the last step, in points.
+    turned: f32 = 0.0
+    /// The first thing in sight, as long as the list is still at `y`.
+    first: u64 = 0
+    y: f32 = 0.0
+}
+
 pub fn tiles_wanted(dir: str) -> bool needs { Win } { is_there("$dir\\$TILES_ON") }
 
-pub fn keep_tiles(dir: str, on: bool) needs { std.sys.Fs } {
+/// The size of icons used last, or medium.
+pub fn tile_size_wanted(dir: str) -> u64 needs { std.sys.Fs } {
+    let kept = std.sys.Fs.read("$dir\\$TILES_SIZE") ?? []
+    if kept.len() == 1 && kept[0] >= '0' && kept[0].to_u64() < '0' + SIZES.len() { kept[0].to_u64() - '0' } else { MEDIUM }
+}
+
+pub fn keep_tiles(dir: str, on: bool, size: u64) needs { std.sys.Fs } {
     // When this fails, the choice just isn't remembered.
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write("$dir\\$TILES_SIZE", [('0' + size).to_u8()])
     if on {
-        let _ = try std.sys.Fs.make_dir_all(dir)
         let _ = try std.sys.Fs.write("$dir\\$TILES_ON", [])
     } else {
         let _ = try std.sys.Fs.remove("$dir\\$TILES_ON")
@@ -59,16 +97,20 @@ pub fn keep_tiles(dir: str, on: bool) needs { std.sys.Fs } {
 /// Whether the list shows icons now.
 pub fn State.tiled(s: State) -> bool { s.tiles && s.tab == .Browse && !s.searching }
 
+pub fn State.tile(s: State) -> TileSize { SIZES[s.tile_size] }
+
+pub fn TileSize.height(t: TileSize) -> f32 { t.h + TILE_WORDS }
+
 /// How many things are next to each other.
 pub fn State.across(s: State) -> u64 {
-    if s.tiled() { std.num.max(((list_width(s) + TILE_GAP) / TILE_LEAST).to_u64(), 1) } else { 1 }
+    if s.tiled() { std.num.max(((list_width(s) + TILE_GAP) / s.tile().least).to_u64(), 1) } else { 1 }
 }
 
 /// How wide a tile is with the space next to it.
 priv fn State.pitch(s: State) -> f32 { (list_width(s) + TILE_GAP) / s.across().to_f32() }
 
 /// The height of a row. Lists from all over the drive also say where each thing is.
-pub fn State.line(s: State) -> f32 { if s.tiled() { TILE_HEIGHT + TILE_GAP } else if s.anywhere() { 44.0 } else { 30.0 } }
+pub fn State.line(s: State) -> f32 { if s.tiled() { s.tile().height() + TILE_GAP } else if s.anywhere() { 44.0 } else { 30.0 } }
 
 pub fn State.rows(s: State) -> u64 { (s.things.len() + s.across() - 1) / s.across() }
 
@@ -100,18 +142,51 @@ pub fn State.thing_at(s: State, x: f32, y: f32) -> Option<u64> {
     if i < s.things.len() { .Some(i) } else { .None }
 }
 
-/// How far below the top of a tile the field for its name ends, and how far to the right it may start.
-pub fn tile_field_end() -> f32 { TILE_PAD + THUMB_H + FACE_GAP + FIELD_HEIGHT }
+/// How far below the top of a tile the field for its name ends.
+pub fn State.tile_field_end(s: State) -> f32 { TILE_PAD + s.tile().h + FACE_GAP + FIELD_HEIGHT }
 
-/// Changes between lines and icons, with the same things in sight.
-pub fn State.switch_tiles(mut s: State) {
+/// Changes between lines and icons, in the size used last.
+pub fn State.switch_tiles(mut s: State) { s.look_as(if s.tiles { 0 } else { s.tile_size + 1 }) }
+
+/// Shows lines for 0 and icons from small to extra large above that, with the same things in sight.
+priv fn State.look_as(mut s: State, step: u64) {
     let (from, until) = s.rows_shown()
-    let first = from * s.across()
-    let seen = if s.picked is .Some(i) { i.to_u64() >= first && i.to_u64() < until * s.across() } else { false }
-    s.tiles = !s.tiles
+    // Turning the wheel to and fro ends where it began: the first one in sight stays the same until the user scrolls.
+    let first = if s.y > 0.0 && s.y == s.zoom.y { s.zoom.first } else { from * s.across() }
+    let seen = if s.picked is .Some(i) { i.to_u64() >= from * s.across() && i.to_u64() < until * s.across() } else { false }
+    s.tiles = step > 0
+    if step > 0 { s.tile_size = step - 1 }
     s.scroll_to((first / s.across()).to_f32() * s.line())
     if seen { s.reveal_line((s.picked ?? 0).to_u64()) }
+    s.zoom.first = first
+    s.zoom.y = s.y
 }
+
+/// The wheel with Ctrl held, `by` points down. `notch` is how many points one notch is, or 0 when each event is
+/// one. Finer wheels and touchpads send less at a time, so that adds up. True when something changed.
+pub fn State.turn_wheel(mut s: State, by: f32, notch: f32) -> bool {
+    // Turning back starts anew.
+    if s.zoom.turned * by < 0.0 { s.zoom.turned = 0.0 }
+    s.zoom.turned += by
+    let steps: i64 = if notch <= 0.0 { if by < 0.0 { 1 } else { -1 } } else { (-s.zoom.turned / notch).to_i64() }
+    if steps == 0 { return false }
+    s.zoom.turned = if notch <= 0.0 { 0.0 } else { s.zoom.turned + steps.to_f32() * notch }
+    let now: i64 = if s.tiles { s.tile_size.to_i64() + 1 } else { 0 }
+    let to = std.num.clamp(now + steps, 0, SIZES.len().to_i64())
+    if to == now { return false }
+    s.look_as(to.to_u64())
+    true
+}
+
+/// How many points the library makes of one notch of the wheel, as set in Windows.
+pub fn wheel_notch() -> f32 needs { Win } {
+    let lines = Vec.filled<u32>(1, 3)
+    if Win.system_setting(WHEEL_LINES, 0, mut lines, 0) == 0 { return 3.0 * WHEEL_LINE }
+    if lines[0] == WHOLE_PAGE { 0.0 } else { std.num.clamp(lines[0], 1, 100).to_f32() * WHEEL_LINE }
+}
+
+/// How far the wheel moves the list. Icons are taller than lines, so there it goes further.
+pub fn State.wheel_way(s: State, by: f32) -> f32 { if s.tiled() { by * s.line() / 60.0 } else { by } }
 
 // ---- The pictures
 
@@ -166,9 +241,9 @@ pub fn State.next_thumb(mut s: State) -> Option<u64> {
     for i in from * s.across()..std.num.min(until * s.across(), s.things.len()) {
         if s.things[i].is_folder { continue }
         let stamp = stamp_of(s.things[i])
-        if s.thumbs.at.lookup(s.things[i].name) is .Some(k) { if s.thumbs.all[k].stamp == stamp { continue } }
+        if s.thumbs.at.lookup(s.things[i].name) is .Some(k) { if s.thumbs.all[k].stamp == stamp && s.thumbs.all[k].size == s.tile_size { continue } }
         if may_have_thumb(s.things[i]) { return .Some(i) }
-        s.thumbs.put(Thumb { name: s.things[i].name.clone(), stamp })
+        s.thumbs.put(Thumb { name: s.things[i].name.clone(), stamp, size: s.tile_size })
     }
     .None
 }
@@ -186,12 +261,15 @@ pub fn State.follow_thumbs(mut s: State, keep: |ui.ImageId, [u8], u64, u64| -> u
     }
     if !s.tiled() { return move gone }
     let dpi = Viewer.dpi().to_f32()
+    let box = s.tile()
+    let medium = SIZES[MEDIUM]
+    let many = std.num.min((MANY_THUMBS.to_f32() * medium.w * medium.h / (box.w * box.h)).to_u64(), MANY_THUMBS)
     loop {
         if s.thumbs.question != 0 {
             let answer = Vec.filled<u32>(ANSWER, 0)
             if Viewer.look(s.thumbs.question, mut answer) == 0 { break }
             s.thumbs.question = 0
-            let t = Thumb { name: s.thumbs.name.clone(), stamp: s.thumbs.stamp }
+            let t = Thumb { name: s.thumbs.name.clone(), stamp: s.thumbs.stamp, size: s.thumbs.size }
             if answer[1] == 1 {
                 let bytes = Vec.filled<u8>(std.num.max(answer[9], 1).to_u64(), 0)
                 let got = Viewer.take(mut bytes, answer[9]).to_u64()
@@ -210,15 +288,16 @@ pub fn State.follow_thumbs(mut s: State, keep: |ui.ImageId, [u8], u64, u64| -> u
         }
         // The panel's file goes first: that is what the user just clicked.
         if s.asked.question != 0 { break }
-        if s.thumbs.held >= MANY_THUMBS { for image in s.drop_thumbs() { gone.push(image) } }
+        if s.thumbs.held >= many { for image in s.drop_thumbs() { gone.push(image) } }
         if s.thumbs.held >= MOST_THUMBS { break }
         let .Some(i) = s.next_thumb() else { break }
-        let (w, h) = ((THUMB_W * dpi / 96.0).to_u32(), (THUMB_H * dpi / 96.0).to_u32())
+        let (w, h) = ((box.w * dpi / 96.0).to_u32(), (box.h * dpi / 96.0).to_u32())
         s.thumbs.name = s.things[i].name.clone()
         s.thumbs.stamp = stamp_of(s.things[i])
+        s.thumbs.size = s.tile_size
         s.thumbs.question = Viewer.ask(std.sys.utf8_to_utf16_nul(s.path_of(i)), w, h, FOR_ICONS)
         // It can't be asked at all, so it isn't tried again and again.
-        if s.thumbs.question == 0 { s.thumbs.put(Thumb { name: s.thumbs.name.clone(), stamp: s.thumbs.stamp }) }
+        if s.thumbs.question == 0 { s.thumbs.put(Thumb { name: s.thumbs.name.clone(), stamp: s.thumbs.stamp, size: s.thumbs.size }) }
     }
     let now = std.perf.now_ns()
     if !gone.is_empty() || (s.thumbs.fresh && (s.thumbs.question == 0 || now - s.thumbs.shown_ns > SHOW_NS)) {
@@ -308,7 +387,7 @@ priv fn draw_tile(s: State, i: u64, width: f32, l: Look, mut v: ui.View<Msg>) {
     let t = s.things[i]
     let faded = s.is_faded(i)
     let style = if s.drops_on(.Line(i.to_u32())) { l.tile_target } else if t.picked { l.tile_picked } else { l.tile }
-    v.col_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(TILE_HEIGHT), align: .Center, gap: FACE_GAP, style }) { mut v =>
+    v.col_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(s.tile().height()), align: .Center, gap: FACE_GAP, style }) { mut v =>
         take_mouse(s, i, mut v)
         v.describe(0, t.name)
         draw_face(s, t, faded, l, mut v)
@@ -326,7 +405,7 @@ priv fn draw_tile(s: State, i: u64, width: f32, l: Look, mut v: ui.View<Msg>) {
 /// The tile whose name is being typed.
 priv fn draw_named_tile(s: State, i: u64, width: f32, l: Look, mut v: ui.View<Msg>) {
     let t = s.things[i]
-    v.col("edit", ui.Box { w: .Fixed(width), h: .Fixed(TILE_HEIGHT), align: .Center, gap: FACE_GAP, style: l.tile_picked }) { mut v =>
+    v.col("edit", ui.Box { w: .Fixed(width), h: .Fixed(s.tile().height()), align: .Center, gap: FACE_GAP, style: l.tile_picked }) { mut v =>
         v.on_click(.Pick(i.to_u32()))
         draw_face(s, t, t.hidden, l, mut v)
         draw_field(s, t, l, mut v)
@@ -335,12 +414,16 @@ priv fn draw_named_tile(s: State, i: u64, width: f32, l: Look, mut v: ui.View<Ms
 
 /// The picture of a file, or the icon of its kind.
 priv fn draw_face(s: State, t: Thing, faded: bool, l: Look, mut v: ui.View<Msg>) {
-    v.col("face", ui.Box { h: .Fixed(THUMB_H), align: .Center, justify: .Center }) { mut v =>
+    let box = s.tile()
+    v.col("face", ui.Box { h: .Fixed(box.h), align: .Center, justify: .Center }) { mut v =>
         if s.thumb_of(t) is .Some(k) {
-            v.image_styled("picture", ui.Size { w: k.w, h: k.h }, k.image, if faded { l.tile_dim } else { l.tile_clear })
+            // Until it is there in the new size, the old one is stretched.
+            let was = SIZES[k.size]
+            let by = if k.size == s.tile_size { 1.0 } else { std.num.min(box.w / was.w, box.h / was.h) }
+            v.image_styled("picture", ui.Size { w: k.w * by, h: k.h * by }, k.image, if faded { l.tile_dim } else { l.tile_clear })
             v.decorative()
         } else {
-            draw_icon(l, t, faded, mut v, ICON_SIDE)
+            draw_icon(l, t, faded, mut v, box.icon)
         }
     }
 }

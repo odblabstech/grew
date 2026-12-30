@@ -331,7 +331,8 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
                 }
             }
             v.on_input { move e => match e.kind {
-                .Wheel { dy, .. } => .Send(.Wheel(dy, e.rect.h))
+                // The library calls Ctrl `cmd` on Windows.
+                .Wheel { dy, .. } => if e.mods.cmd || e.mods.ctrl { .Send(.Zoom(dy)) } else { .Send(.Wheel(s.wheel_way(dy), e.rect.h)) }
                 .Move => if std.f32.abs(e.rect.h - s.view) > 1.0 || e.rect.y != s.area.y || e.rect.w != s.area.w { .Send(.Fit(e.rect)) } else { .Pass }
                 // On the way up, like Windows. Taking the press makes sure the release comes here.
                 .Down { button, .. } => if button == .Right { .Take } else { .Pass }
@@ -361,7 +362,7 @@ priv fn draw_track(s: State, l: Look, mut v: ui.View<Msg>) {
         .Move => if s.dragging { .Send(.Thumb(e.y / e.rect.h, e.rect.h)) } else { .Pass }
         .Up { .. } => .Send(.Drop)
         .Cancel => .Send(.Drop)
-        .Wheel { dy, .. } => .Send(.Wheel(dy, e.rect.h))
+        .Wheel { dy, .. } => if e.mods.cmd || e.mods.ctrl { .Send(.Zoom(dy)) } else { .Send(.Wheel(s.wheel_way(dy), e.rect.h)) }
         _ => .Pass
     } }
 }
@@ -426,7 +427,7 @@ priv fn draw_wrong(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.wrong.is_empty() { return }
     let .Some(i) = s.naming_line() else { return }
     let (x, y) = s.corner(i)
-    let end = s.area.y + y + if s.tiled() { tile_field_end() } else { s.line() }
+    let end = s.area.y + y + if s.tiled() { s.tile_field_end() } else { s.line() }
     let top = end - if s.tiled() { FIELD_HEIGHT } else { s.line() }
     let below = end + WRONG_ROOM <= s.area.bottom()
     // At the right there may be too little room for it under a tile.

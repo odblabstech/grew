@@ -26,6 +26,7 @@ Rest the mouse on an icon at the top to see its name and its key.
 | Ctrl+H | show or hide hidden files |
 | Alt+P | show or hide the preview |
 | Alt+I | show folders as icons or as a list |
+| Ctrl+mouse wheel | from the list to small, medium, large and extra large icons, and back |
 | F5 | read the folder again |
 | Right-click, Shift+F10 | menu for what is picked, or for the open folder |
 
@@ -35,7 +36,7 @@ Windows' Properties window.
 ## Icons
 
 Folders can be shown as icons next to each other, with small pictures of photos, videos, PDFs and album covers, and
-the icons of apps. Grew remembers the choice. The arrow keys go in all four directions, and a click on Name, Changed or
+the icons of apps. Grew remembers the choice and the size. The arrow keys go in all four directions, and a click on Name, Changed or
 Size sorts as in the list. Search results and the largest files stay a list, because it says where each of them is.
 
 Shortcuts get a plain icon: they can point to a picture on another computer, and asking for it would tell that
