@@ -420,6 +420,14 @@ int32_t grew_clip_set(const uint16_t *list, uint32_t units, int32_t cut) {
     return ok;
 }
 
+// Empties the clipboard after what was cut on it has moved, unless something else is on it by now.
+int32_t grew_clip_clear(uint32_t number) {
+    if (GetClipboardSequenceNumber() != number || !open_clipboard(NULL)) return 0;
+    BOOL ok = EmptyClipboard();
+    CloseClipboard();
+    return ok;
+}
+
 // Puts text on the clipboard. `units` counts the last NUL too.
 int32_t grew_clip_text(const uint16_t *text, uint32_t units) {
     HWND h = NULL;

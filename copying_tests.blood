@@ -1,4 +1,4 @@
-/// Grew's own copying in the window: names that are taken, what failed, undo, and clearing up after a crash.
+/// Grew's own copying and moving in the window: names that are taken, what failed, undo, and clearing up after a crash.
 /// Files change only in folders made for the test.
 namespace grew
 
@@ -134,6 +134,131 @@ test "what failed is shown and can be tried again" {
         assert s.work == .Nothing && s.problem.is_empty() && std.sys.Fs.read_text("$play\\empty\\new\\box\\deep.txt")? == "new box\\deep.txt"
         tell_it(mut s, .Undo)
         assert !is_there("$play\\empty\\new") && is_there("$play\\new\\box\\deep.txt")
+    }
+}
+
+/// What is in the files of a folder made by `prepare`, or empty for those that aren't there.
+priv fn texts_in(folder: str) -> str needs { std.sys.Fs, Win } fails { std.sys.IoError, std.Malformed } {
+    let out = ""
+    for f in ["a.txt", "b.txt", "c.txt", "only.txt", "box\\deep.txt"] { out.push(if is_there("$folder\\$f") { "${std.sys.Fs.read_text("$folder\\$f")?}; " } else { "-; " }) }
+    move out
+}
+
+const ALL_NEW: str = "new a.txt; new b.txt; new c.txt; new only.txt; new box\\deep.txt; "
+const ALL_OLD: str = "old a.txt; old b.txt; old c.txt; -; old box\\deep.txt; "
+
+test "moving asks about taken names, and undo brings all back" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        for as_far in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("grew")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let s = prepare(t.path().replace("/", "\\"))?
+            s.as_far = as_far
+            let play = s.only_in.clone()
+            let (new, to) = ("$play\\new", "$play\\to")
+            s.put(Clip { paths: all_new(play), cut: true, dropped: true }, to.clone())
+            assert s.problem.is_empty() && s.work == .Move
+            settle(mut s)
+            assert s.copier.stage == .Asking && s.copier.clashes.len() == 4
+            assert texts_in(new)? == "new a.txt; new b.txt; new c.txt; -; new box\\deep.txt; "
+            assert texts_in(to)? == "old a.txt; old b.txt; old c.txt; new only.txt; old box\\deep.txt; "
+            s.fate_of("a.txt", .Replace)
+            s.fate_of("deep.txt", .Replace)
+            s.fate_of("b.txt", .Both)
+            tell_it(mut s, .GoOn)
+            assert s.work == .Nothing && s.problem.is_empty() && s.done.contains("Moved") && s.done.contains("2 replaced") && s.done.contains("1 skipped")
+            assert texts_in(to)? == "new a.txt; old b.txt; old c.txt; new only.txt; new box\\deep.txt; "
+            assert std.sys.Fs.read_text("$to\\b (2).txt")? == "new b.txt" && (read_folder(to, true) ?? []).len() == 6
+            // Only what was skipped is left, and the folder that got empty is gone.
+            assert texts_in(new)? == "-; -; new c.txt; -; -; " && !is_there("$new\\box")
+
+            assert s.steps.len() == 1 && s.steps[0].did == .Move && s.steps[0].replaced.len() == 2
+            tell_it(mut s, .Undo)
+            assert s.problem.is_empty() && s.work == .Nothing && s.back_after.is_empty()
+            assert texts_in(new)? == ALL_NEW && texts_in(to)? == ALL_OLD
+            assert (read_folder(to, true) ?? []).len() == 4 && (read_folder(new, true) ?? []).len() == 5
+        }
+    }
+}
+
+test "what can't be moved stays, and nothing it would replace is lost" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        for as_far in [false, true] {
+            let t = std.r#test.TempDir.with_prefix("grew")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let s = prepare(t.path().replace("/", "\\"))?
+            s.as_far = as_far
+            let play = s.only_in.clone()
+            let (new, to) = ("$play\\new", "$play\\to")
+            s.put(Clip { paths: ["$new\\a.txt"], cut: true, dropped: true }, to.clone())
+            settle(mut s)
+            assert s.copier.stage == .Asking
+            // Opened by somebody just before the answer.
+            let locked = Win.create_file(wide_path("$new\\a.txt"), 0x8000_0000, 0, .None, 3, 0, 0)
+            s.decide_all(.Replace)
+            tell_it(mut s, .GoOn)
+            assert s.copier.stage == .Failing && s.copier.failed.len() == 1 && s.copier.replaced.is_empty()
+            assert std.sys.Fs.read_text("$to\\a.txt")? == "old a.txt" && is_there("$new\\a.txt")
+            let _ = Win.close(locked)
+            // The old one is back, so its name is taken again.
+            tell_it(mut s, .TryAgain)
+            assert s.copier.stage == .Asking && s.copier.clashes.len() == 1
+            s.decide_all(.Replace)
+            tell_it(mut s, .GoOn)
+            assert s.work == .Nothing && s.problem.is_empty() && std.sys.Fs.read_text("$to\\a.txt")? == "new a.txt" && !is_there("$new\\a.txt")
+            tell_it(mut s, .Undo)
+            assert texts_in(new)? == ALL_NEW && texts_in(to)? == ALL_OLD
+        }
+    }
+}
+
+test "half a folder that moved goes back into the other half" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = prepare(t.path().replace("/", "\\"))?
+        s.as_far = true
+        let play = s.only_in.clone()
+        std.sys.Fs.make_dir_all("$play\\empty")?
+        let locked = Win.create_file(wide_path("$play\\new\\box\\deep.txt"), 0x8000_0000, 0, .None, 3, 0, 0)
+        s.put(Clip { paths: ["$play\\new"], cut: true, dropped: true }, "$play\\empty")
+        settle(mut s)
+        assert s.copier.stage == .Failing && s.copier.failed.len() == 1
+        assert texts_in("$play\\empty\\new")? == "new a.txt; new b.txt; new c.txt; new only.txt; -; "
+        tell_it(mut s, .LeaveOut)
+        let _ = Win.close(locked)
+        assert s.work == .Nothing && s.steps.len() == 1 && s.problem.contains("couldn't be moved")
+        tell_it(mut s, .Undo)
+        assert s.problem.is_empty() && texts_in("$play\\new")? == ALL_NEW && !is_there("$play\\new (2)") && !is_there("$play\\empty\\new")
+
+        // In a second go the rest follows, and the old folder goes once it is empty.
+        let locked = Win.create_file(wide_path("$play\\new\\box\\deep.txt"), 0x8000_0000, 0, .None, 3, 0, 0)
+        s.put(Clip { paths: ["$play\\new"], cut: true, dropped: true }, "$play\\empty")
+        settle(mut s)
+        let _ = Win.close(locked)
+        tell_it(mut s, .TryAgain)
+        assert s.work == .Nothing && s.problem.is_empty() && texts_in("$play\\empty\\new")? == ALL_NEW && !is_there("$play\\new")
+        tell_it(mut s, .Undo)
+        assert s.problem.is_empty() && texts_in("$play\\new")? == ALL_NEW && !is_there("$play\\empty\\new")
+    }
+}
+
+test "what can't move is refused before anything happens" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        let s = prepare(dir)?
+        let play = s.only_in.clone()
+        std.sys.write_text("$dir\\outside.txt", "outside")?
+        for (path, folder, why) in [
+            ("$play\\new", "$play\\new\\box", "itself"), ("$play\\new\\a.txt", "$play\\new", "already"), ("$play\\gone.txt", "$play\\to", "any more"),
+            ("$play\\$TEST_MARK", "$play\\to", "marks"), ("$dir\\outside.txt", "$play\\to", "test folder"), ("$play\\new\\a.txt", dir.clone(), "test folder"),
+        ] {
+            s.put(Clip { paths: [path.clone()], cut: true, dropped: true }, folder.clone())
+            assert s.problem.contains(why) && s.work == .Nothing && !s.copier.on
+        }
+        assert texts_in("$play\\new")? == ALL_NEW && texts_in("$play\\to")? == ALL_OLD && is_there("$dir\\outside.txt")
     }
 }
 

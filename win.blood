@@ -34,6 +34,8 @@ pub shareable extern service Win {
     /// Reads the files on the clipboard: how many units their paths need, filled in when that fits.
     fn clip_files(@ptr mut out: [u16], room: u32, mut cut: i32) -> u32 = "grew_clip_get"
     fn clip_text(@ptr text: [u16], units: u32) -> i32 = "grew_clip_text"
+    /// Works only while `clip_number` is still this.
+    fn clip_clear(number: u32) -> i32 = "grew_clip_clear"
     fn show_in_explorer(@ptr path: [u16]) -> i32 = "grew_show_in_explorer"
     fn show_properties(@ptr path: [u16]) -> i32 = "grew_show_properties"
     fn open_with(@ptr path: [u16]) -> i32 = "grew_open_with"

@@ -1,4 +1,4 @@
-// Grew's own copying. Windows still copies each file (CopyFileExW, which keeps dates, attributes and
+// Grew's own copying and moving. Windows still copies each file (CopyFileExW, which keeps dates, attributes and
 // what is attached to a file), but several at a time, and Grew decides everything around it.
 //
 // These rules keep files safe:
@@ -8,6 +8,8 @@
 // - What is being copied is written down in a small file (see `Slot`), so that the next start of Grew can clear
 //   away what was only half done when it was cut off.
 // - A copy that is to replace something is made next to it first, and waits there (see `hold`).
+// - Moving to another drive is copying first. An original goes only when its copy is complete and written to the
+//   drive, and nobody can change it in between (see `lock_original` and `take_away`).
 // - Every folder is checked against the fence (see guard.c) before anything goes into it.
 #include "guard.h"
 #include <windows.h>
@@ -21,7 +23,8 @@
 enum { IDLE = 0, WORKING = 1, ENDED = 2 };
 enum { LONGEST = 32768, MOST_THREADS = 32, CAREFUL_FROM = 1 << 20 };
 // Options for `grew_copy_start`.
-enum { KEEP_BOTH = 1 };
+// PRETEND_FAR moves as if to another drive, for tests on a PC with one drive.
+enum { KEEP_BOTH = 1, MOVING = 2, PRETEND_FAR = 4 };
 // Where `grew_copy_look` puts its numbers. COUNTED is 1 once the totals are final.
 enum { FILES, FILES_ALL, BYTES, BYTES_ALL, COUNTED, CLASHES, FAILURES, REFUSED, STOPPED, FULL, NUMBERS };
 // What a line of the report is about.
@@ -35,6 +38,8 @@ typedef struct Dir {
     struct Dir *up;
     WCHAR *from, *to;  // Both start with `\\?\`, so long paths work.
     BOOL fresh;        // Made by this copy, so everything in it is ours.
+    BOOL away;         // On another drive than where it comes from.
+    BOOL take;         // It moves, so the old folder goes once it is empty.
     volatile LONG left;
     DWORD attributes;
     FILETIME written;
@@ -56,6 +61,7 @@ static volatile LONG state = IDLE;
 static volatile LONG64 numbers[NUMBERS];
 static WCHAR *fence;
 static int thread_count;
+static BOOL moving, pretend_far;
 
 static SRWLOCK lock = SRWLOCK_INIT;  // For everything up to `report_room`.
 static CONDITION_VARIABLE more = CONDITION_VARIABLE_INIT;
@@ -187,6 +193,20 @@ static void tell(WCHAR what, DWORD error, const WCHAR *from, const WCHAR *to) {
     ReleaseSRWLockExclusive(&lock);
 }
 
+// Takes away a folder whose things have all moved. Windows refuses when something is still in it, because it
+// was left out or didn't work.
+static void take_folder(const Dir *d) {
+    if (RemoveDirectoryW(d->from)) return;
+    DWORD error = GetLastError(), a = GetFileAttributesW(d->from);
+    if (error == ERROR_ACCESS_DENIED && a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) {
+        SetFileAttributesW(d->from, a & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+        if (RemoveDirectoryW(d->from)) return;
+        error = GetLastError();
+        SetFileAttributesW(d->from, a);
+    }
+    if (error != ERROR_DIR_NOT_EMPTY && error != ERROR_FILE_NOT_FOUND) tell(FAILED, error, d->from, d->to);
+}
+
 // One thing in this folder is done. The last one finishes the folder, and that may finish the one above.
 static void leave(Dir *d) {
     while (d && InterlockedDecrement(&d->left) == 0) {
@@ -204,6 +224,7 @@ static void leave(Dir *d) {
                 CloseHandle(h);
             }
         }
+        if (d->take) take_folder(d);
         free(d->from); free(d->to); free(d);
         d = up;
     }
@@ -261,11 +282,16 @@ static DWORD CALLBACK on_progress(LARGE_INTEGER all, LARGE_INTEGER now, LARGE_IN
 
 static BOOL is_taken(DWORD error) { return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS; }
 
-// Gives a complete copy its real name. Another program may be looking at it just then, so it tries for a while.
+// Moves something on the same drive, or gives a complete copy its real name. Another program may be looking at
+// it just then, so it tries for a while. One at a time: two in the same folder get in each other's way, and then
+// 3000 files took 10 seconds instead of 1.
 static DWORD give_name(const WCHAR *temp, const WCHAR *to) {
+    static SRWLOCK one = SRWLOCK_INIT;
     for (int i = 0;; i++) {
-        if (MoveFileExW(temp, to, 0)) return 0;
-        DWORD e = GetLastError();
+        AcquireSRWLockExclusive(&one);
+        DWORD e = MoveFileExW(temp, to, 0) ? 0 : GetLastError();
+        ReleaseSRWLockExclusive(&one);
+        if (!e) return 0;
         // Windows also says "access denied" when a folder has the name.
         if (e == ERROR_ACCESS_DENIED && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) return ERROR_ALREADY_EXISTS;
         if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) || i == 20) return e;
@@ -273,29 +299,99 @@ static DWORD give_name(const WCHAR *temp, const WCHAR *to) {
     }
 }
 
-// Only ever for a temporary file made here.
+// Only ever for a file that was just made here.
 static void drop_temp(const WCHAR *temp) {
     SetFileAttributesW(temp, FILE_ATTRIBUTE_NORMAL);
     DeleteFileW(temp);
 }
 
+// The first step of moving a file to another drive: from now on nobody can write to it. It fails when somebody
+// is doing that already, or when it couldn't be taken away afterwards.
+static HANDLE lock_original(const WCHAR *from, DWORD *error) {
+    const DWORD all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h = CreateFileW(from, DELETE, all, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        h = CreateFileW(from, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    }
+    if (h == INVALID_HANDLE_VALUE) *error = GetLastError();
+    return h;
+}
+
+// Makes sure that a copy is complete and really on its drive.
+static DWORD make_sure(const WCHAR *from, const WCHAR *to) {
+    WIN32_FILE_ATTRIBUTE_DATA a, b;
+    if (!GetFileAttributesExW(from, GetFileExInfoStandard, &a) || !GetFileAttributesExW(to, GetFileExInfoStandard, &b)) return GetLastError();
+    int64_t x = (int64_t)((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime);
+    int64_t y = (int64_t)((uint64_t)b.ftLastWriteTime.dwHighDateTime << 32 | b.ftLastWriteTime.dwLowDateTime);
+    // Memory cards and sticks keep dates only to two seconds.
+    if (a.nFileSizeHigh != b.nFileSizeHigh || a.nFileSizeLow != b.nFileSizeLow || x - y > 20000000 || y - x > 20000000) return ERROR_CRC;
+    // Windows writes only later by itself, and a stick may be pulled out before that.
+    BOOL locked = (b.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (locked) SetFileAttributesW(to, b.dwFileAttributes & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+    DWORD error = 0;
+    HANDLE h = CreateFileW(to, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE || !FlushFileBuffers(h)) error = GetLastError();
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (locked) SetFileAttributesW(to, b.dwFileAttributes);
+    return error;
+}
+
+// The last step: the original goes. When that fails its copy goes instead, so there is always one of it.
+static DWORD take_away(const WCHAR *from, const WCHAR *to) {
+    DWORD error = make_sure(from, to);
+    if (!error) {
+        // From here on the copy may be the only one, so nothing may take it for half a file any more. Its date
+        // can't tell on drives that keep dates less precisely.
+        note_end();
+        HANDLE h = CreateFileW(from, DELETE | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h == INVALID_HANDLE_VALUE) error = GetLastError();
+        else {
+            FILE_DISPOSITION_INFO_EX now = { FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE };
+            if (!SetFileInformationByHandle(h, FileDispositionInfoEx, &now, sizeof now)) {
+                // Drives that aren't NTFS know only the older way, which refuses files that are read-only.
+                DWORD a = GetFileAttributesW(from);
+                FILE_DISPOSITION_INFO gone = { TRUE };
+                if (a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(from, a & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+                if (!SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof gone)) {
+                    error = GetLastError();
+                    if (a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(from, a);
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+    if (error) drop_temp(to);
+    return error;
+}
+
 static void copy_file(Job *j) {
     WCHAR *from = join(j->dir->from, j->name), *to = join(j->dir->to, j->as ? j->as : j->name), *temp = NULL;
     Share share = {0};
-    BOOL careful = j->hold || j->size >= CAREFUL_FROM;
-    if (careful) {
+    BOOL careful = j->hold || j->size >= CAREFUL_FROM, moved = FALSE;
+    DWORD first = 0;
+    if (moving && !j->dir->away && from && to) {
+        first = pretend_far ? ERROR_NOT_SAME_DEVICE : give_name(from, to);
+        moved = !first;
+        if (first == ERROR_NOT_SAME_DEVICE) first = 0;
+    }
+    if (careful && !moved && !first) {
         WCHAR name[48];
         swprintf(name, 48, L"~grew-%lx-%lx.tmp", GetCurrentProcessId(), (DWORD)InterlockedIncrement(&temp_number));
         temp = join(j->dir->to, name);
     }
-    DWORD error = from && to && (temp || !careful) ? 0 : ERROR_NOT_ENOUGH_MEMORY;
+    DWORD error = first ? first : from && to && (temp || !careful || moved) ? 0 : ERROR_NOT_ENOUGH_MEMORY;
     // Looked at first, so a large file isn't copied for nothing. `give_name` makes sure.
-    if (!error && !j->hold && !j->dir->fresh && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) error = ERROR_ALREADY_EXISTS;
-    if (!error) {
+    if (!error && !moved && !j->hold && !j->dir->fresh && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) error = ERROR_ALREADY_EXISTS;
+    HANDLE original = INVALID_HANDLE_VALUE;
+    if (!error && moving && !moved) original = lock_original(from, &error);
+    if (moved) InterlockedAdd64(&numbers[BYTES], (LONG64)j->size);
+    else if (!error) {
         note_start(temp ? temp : to, j->written);
-        if (CopyFileExW(from, temp ? temp : to, on_progress, &share, &stop, COPY_FILE_FAIL_IF_EXISTS)) {
+        if (CopyFileExW(from, temp ? temp : to, on_progress, &share, &stop, COPY_FILE_FAIL_IF_EXISTS | (moving ? COPY_FILE_COPY_SYMLINK : 0))) {
             if (j->hold) note_held(temp);
             else if (temp && (error = give_name(temp, to))) drop_temp(temp);
+            if (!error && moving) error = take_away(from, to);
         } else {
             // Windows takes away what it didn't finish. Never delete `to` here: it may be the user's own file.
             error = GetLastError();
@@ -305,6 +401,7 @@ static void copy_file(Job *j) {
         }
         note_end();
     }
+    if (original != INVALID_HANDLE_VALUE) CloseHandle(original);
     if (!error) {
         InterlockedIncrement64(&numbers[FILES]);
         if (j->hold) tell(HELD, 0, temp, to);
@@ -375,8 +472,25 @@ static void copy_folder(Job *j) {
     WCHAR *from = join(j->dir->from, j->name), *to = join(j->dir->to, j->as ? j->as : j->name);
     Dir *d = calloc(1, sizeof(Dir));
     DWORD error = from && to && d ? 0 : ERROR_NOT_ENOUGH_MEMORY;
-    if (!error && IsReparseTagNameSurrogate(j->tag)) {
+    BOOL link = IsReparseTagNameSurrogate(j->tag), away = j->dir->away;
+    if (!error && moving && !away) {
+        error = pretend_far ? ERROR_NOT_SAME_DEVICE : give_name(from, to);
+        if (!error) {
+            if (!j->dir->fresh) tell(MADE, 0, from, to);
+            free(from); free(to); free(d);
+            return;
+        }
+        DWORD a = GetFileAttributesW(to);
+        if (error == ERROR_NOT_SAME_DEVICE) { away = TRUE; error = 0; }
+        else if (is_taken(error) && !link && a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) error = 0;
+    }
+    if (!error && link) {
         error = copy_link(from, to);
+        // Only the link goes, not what it leads to.
+        if (!error && moving && !RemoveDirectoryW(from)) {
+            error = GetLastError();
+            RemoveDirectoryW(to);
+        }
         if (!error && !j->dir->fresh) tell(MADE, 0, from, to);
     } else if (!error) {
         BOOL fresh = CreateDirectoryW(to, NULL);
@@ -395,7 +509,7 @@ static void copy_folder(Job *j) {
         if (!error) {
             if (fresh && !j->dir->fresh) tell(MADE, 0, from, to);
             InterlockedIncrement(&j->dir->left);
-            *d = (Dir){ .up = j->dir, .from = from, .to = to, .fresh = fresh, .left = 1, .attributes = j->attributes, .written = j->written };
+            *d = (Dir){ .up = j->dir, .from = from, .to = to, .fresh = fresh, .away = away, .take = moving, .left = 1, .attributes = j->attributes, .written = j->written };
             list_folder(d);
             leave(d);
             return;
@@ -454,7 +568,8 @@ static BOOL holds(const WCHAR *folder, const WCHAR *dest) {
     return yes;
 }
 
-// `photo - Copy.jpg`, then `photo - Copy (2).jpg` and so on, as Windows does. NULL when the name is free.
+// `photo - Copy.jpg`, then `photo - Copy (2).jpg` and so on, as Windows does. What moves is no copy, so that
+// becomes `photo (2).jpg`. NULL when the name is free.
 static WCHAR *other_name(const WCHAR *dest, const WCHAR *name, BOOL folder) {
     const WCHAR *dot = folder ? NULL : wcsrchr(name, L'.');
     if (dot == name) dot = NULL;
@@ -466,7 +581,8 @@ static WCHAR *other_name(const WCHAR *dest, const WCHAR *name, BOOL folder) {
         free(path);
         if (is_free) return out;
         if (!out && !(out = malloc(room * sizeof(WCHAR)))) return NULL;
-        if (n == 0) swprintf(out, room, L"%.*ls - Copy%ls", (int)stem, name, dot ? dot : L"");
+        if (moving) swprintf(out, room, L"%.*ls (%u)%ls", (int)stem, name, n + 2, dot ? dot : L"");
+        else if (n == 0) swprintf(out, room, L"%.*ls - Copy%ls", (int)stem, name, dot ? dot : L"");
         else swprintf(out, room, L"%.*ls - Copy (%u)%ls", (int)stem, name, n + 1, dot ? dot : L"");
     }
     return out;
@@ -486,6 +602,12 @@ static void add_one(const WCHAR *path, const WCHAR *dest, const WCHAR *as, WCHAR
     BOOL folder = j && (j->attributes & FILE_ATTRIBUTE_DIRECTORY);
     if (folder && !IsReparseTagNameSurrogate(j->tag) && holds(from, dest)) error = ERROR_BAD_PATHNAME;
     WCHAR *goal = join(dest, as ? as : j ? j->name : L"");
+    // What moves has to be allowed to go, and what it replaces is out of the way before.
+    if (moving && how == REPLACE) how = 0;
+    if (j && !error && moving && !grew_item_ok(from, fence)) {
+        InterlockedIncrement64(&numbers[REFUSED]);
+        error = ERROR_ACCESS_DENIED;
+    }
     // What it would replace may be gone by now.
     if (how == REPLACE && goal && GetFileAttributesW(goal) == INVALID_FILE_ATTRIBUTES) how = 0;
     // A file can't replace itself, whatever paths lead to it, and folders aren't replaced.
@@ -578,6 +700,8 @@ int32_t grew_copy_start(const uint16_t *list, uint32_t list_units, const uint16_
     report_units = report_room = 0;
     stop = FALSE;
     // `run` works too, so one less has to be started.
+    moving = (options & MOVING) != 0;
+    pretend_far = (options & PRETEND_FAR) != 0;
     thread_count = threads < 1 ? 0 : threads > MOST_THREADS ? MOST_THREADS - 1 : threads - 1;
     if (!go) go = CreateEventW(NULL, TRUE, TRUE, NULL); else SetEvent(go);
     Order *o = calloc(1, sizeof(Order));
@@ -763,7 +887,7 @@ void grew_copy_finish(void) {
     grew_copy_pause(FALSE);
     if (SUCCEEDED(CoCreateInstance(&CLSID_ProgressDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IProgressDialog, (void **)&d))) {
         d->lpVtbl->SetTitle(d, L"Grew");
-        d->lpVtbl->SetLine(d, 1, L"Still copying. Cancel keeps what is already copied.", FALSE, NULL);
+        d->lpVtbl->SetLine(d, 1, moving ? L"Still moving. Cancel keeps what is already moved." : L"Still copying. Cancel keeps what is already copied.", FALSE, NULL);
         d->lpVtbl->StartProgressDialog(d, NULL, NULL, PROGDLG_AUTOTIME, NULL);
     }
     while (grew_copy_look(n) != ENDED) {
@@ -777,7 +901,7 @@ void grew_copy_finish(void) {
     if (com) CoUninitialize();
     if (!n[STOPPED] && n[CLASHES] + n[FAILURES] > 0) {
         WCHAR text[200];
-        swprintf(text, 200, L"Copied, except for %llu whose names are taken and %llu that couldn't be copied.", n[CLASHES], n[FAILURES]);
+        swprintf(text, 200, moving ? L"Moved, except for %llu whose names are taken and %llu that couldn't be moved." : L"Copied, except for %llu whose names are taken and %llu that couldn't be copied.", n[CLASHES], n[FAILURES]);
         MessageBoxW(NULL, text, L"Grew", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
     }
 }

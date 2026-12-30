@@ -1,9 +1,13 @@
-/// Grew's own copying, several files at a time; see `copy.c`. For now only a test folder gets it: everywhere
-/// else Windows' engine still copies, through `start_paste`.
+/// Grew's own copying and moving, several files at a time; see `copy.c`. For now only a test folder gets it:
+/// everywhere else Windows' engine still does it, through `start_paste`.
 namespace grew
 
 /// Give copies another name when theirs is taken.
 priv const OTHER_NAMES: i32 = 1
+/// Move instead of copy.
+priv const MOVING: i32 = 2
+/// Move as if to another drive, for tests.
+priv const PRETEND_FAR: i32 = 4
 /// How many files at once. 8 was no faster and took more processor time.
 priv const THREADS: i32 = 4
 priv const IS_FOLDER: u64 = 0x10
@@ -53,15 +57,53 @@ pub fn start_copy(paths: Vec<str>, folder: str, only_in: str) -> str needs { Win
     if begin_copy(path_list(paths), to, only_in, if beside { OTHER_NAMES } else { 0 }) { "" } else { "Copying couldn't start." }
 }
 
+/// Starts moving into `folder`. Returns where the things really are, and why it couldn't start, or empty. It never
+/// replaces anything. `as_far` moves as if to another drive.
+pub fn start_move(paths: Vec<str>, folder: str, as_far: bool, only_in: str) -> (Vec<str>, str) needs { Win, Writer } {
+    let to = fenced(folder, only_in)
+    if to.is_empty() { return ([], refused(only_in)) }
+    let (real, problem) = all_inside(paths, only_in)
+    if !problem.is_empty() { return ([], move problem) }
+    if real.is_empty() { return ([], "There are no files here to move.") }
+    let from: Vec<str> = []
+    for p in real {
+        if folder_of(p) == to { continue }
+        let inner = real_path(p)
+        if !inner.is_empty() && (to == inner || to.starts_with("$inner\\")) { return ([], "${name_of(p)} can't go into itself.") }
+        from.push(p.clone())
+    }
+    if from.is_empty() { return ([], "It is already in this folder.") }
+    if !begin_copy(path_list(from), to, only_in, moving(as_far)) { return ([], "Moving couldn't start.") }
+    (move from, "")
+}
+
+priv fn moving(as_far: bool) -> i32 { if as_far { MOVING | PRETEND_FAR } else { MOVING } }
+
+/// Takes away the folders that `path` was in, as long as they are empty, up to one that was itself to move.
+pub fn drop_empty(path: str, roots: Vec<str>) needs { Writer } {
+    let folder = folder_of(path)
+    loop {
+        let mine = false
+        for r in roots { mine = mine || folder.lower() == r.lower() || folder.lower().starts_with("${r.lower()}\\") }
+        if !mine || Writer.remove_folder(wide_path(folder)) == 0 { return }
+        folder = folder_of(folder)
+    }
+}
+
+/// Moves what was left out the first time. What it is to replace has to be gone already.
+pub fn move_again(list: Vec<Again>, as_far: bool, only_in: str) -> bool needs { Writer } { begin_again(list, only_in, moving(as_far)) }
+
 /// Copies what was left out the first time, each with its own answer.
-pub fn copy_again(list: Vec<Again>, only_in: str) -> bool needs { Writer } {
+pub fn copy_again(list: Vec<Again>, only_in: str) -> bool needs { Writer } { begin_again(list, only_in, 0) }
+
+priv fn begin_again(list: Vec<Again>, only_in: str, options: i32) -> bool needs { Writer } {
     let texts: Vec<str> = []
     for a in list {
         texts.push(match a.fate { .Skip => "T", .Both => "K", .Replace => "R" })
         texts.push(a.from.clone())
         texts.push(a.to.clone())
     }
-    begin_copy(path_list(texts), "", only_in, 0)
+    begin_copy(path_list(texts), "", only_in, options)
 }
 
 priv fn begin_copy(list: Vec<u16>, to: str, only_in: str, options: i32) -> bool needs { Writer } {
@@ -135,8 +177,9 @@ pub fn copy_leftovers() -> Vec<str> needs { Writer } {
 pub fn why_not(error: u64) -> str {
     match error {
         2 | 3 => "It isn't there any more."
-        5 => "Windows doesn't allow it."
+        5 => "Windows doesn't allow it, or it is in use."
         32 | 33 => "It is open in another app."
+        23 => "The copy wasn't the same, so the original stays."
         19 => "The drive can't be written to."
         39 | 112 => "The drive is full."
         111 | 206 => "Its path is too long."

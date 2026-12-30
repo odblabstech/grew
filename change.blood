@@ -71,7 +71,7 @@ pub struct Trip { from: str, to: str }
 /// Something the user did here that can be undone.
 pub struct Step {
     did: Did, trips: Vec<Trip>
-    /// What a copy replaced, now in the Recycle Bin.
+    /// What it replaced, now in the Recycle Bin.
     replaced: Vec<Trip> = []
 }
 
@@ -217,7 +217,7 @@ pub fn rename(path: str, name: str, only_in: str) -> str needs { Win, Writer } {
 }
 
 /// The real paths of all of them, or why they can't be changed.
-priv fn all_inside(paths: Vec<str>, only_in: str) -> (Vec<str>, str) needs { Win } {
+pub fn all_inside(paths: Vec<str>, only_in: str) -> (Vec<str>, str) needs { Win } {
     let out: Vec<str> = []
     // Finding out where a folder really is takes longest, and most of the time it is the same one.
     let (folder, in_real) = ("", "")
@@ -390,12 +390,16 @@ priv fn make_missing(folder: str, only_in: str) -> bool needs { Win, Writer } {
 
 /// How undoing went: where things are now, how many had to take another name, and what there is to say
 /// when not everything is back.
-/// `far` is still to be moved from another drive, with `start_far`.
+/// `far` is still to be moved, because it is on another drive or joins a folder that is there again.
 pub struct Undone { placed: Vec<str> = [], renamed: u64 = 0, problem: str = "", far: Vec<Trip> = [] }
 
 /// Puts moved or deleted things back where they were. It never replaces anything: when something else has
 /// the name by now, what comes back gets a number.
-pub fn put_back(trips: Vec<Trip>, only_in: str) -> Undone needs { Win, Writer } {
+pub fn put_back(trips: Vec<Trip>, only_in: str) -> Undone needs { Win, Writer } { bring_home(trips, false, only_in) }
+
+/// The same, but with `join` a folder doesn't get a number when its old one is there. Part of it stayed
+/// behind, because the move was stopped or some files were in use, so both belong together.
+pub fn bring_home(trips: Vec<Trip>, join: bool, only_in: str) -> Undone needs { Win, Writer } {
     let placed: Vec<str> = []
     let far: Vec<Trip> = []
     let (missing, renamed): (u64, u64) = (0, 0)
@@ -417,6 +421,10 @@ pub fn put_back(trips: Vec<Trip>, only_in: str) -> Undone needs { Win, Writer } 
         if folder.is_empty() { continue }
         let name = name_of(t.from)
         if is_there(join_path(folder, name)) {
+            if join && is_folder(from) && is_folder(join_path(folder, name)) {
+                far.push(Trip { from: move from, to: join_path(folder, name) })
+                continue
+            }
             name = numbered(folder, name, is_folder(from))
             renamed += 1
         }

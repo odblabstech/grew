@@ -198,7 +198,9 @@ pub struct State {
     working_on: Vec<str> = []
     /// A copy that Grew makes itself.
     copier: Copier = Copier {}
-    /// What goes back once the copies that replaced it are gone.
+    /// Moves as if everything were on another drive, for tests.
+    as_far: bool = false
+    /// What goes back once the things that replaced it are gone.
     back_after: Vec<Trip> = []
     /// What can be undone, the last thing at the end. It is forgotten when the window closes.
     steps: Vec<Step> = []
@@ -927,12 +929,13 @@ priv fn State.look_at_clipboard(mut s: State) needs { Win } {
 
 priv fn State.paste(mut s: State) needs { Win, Writer } {
     if !s.can_change() || s.tab != .Browse || s.searching || s.closed { return }
+    s.look_at_clipboard()
     s.put(read_clipboard(), s.place.clone())
 }
 
 /// Starts copying or moving things into a folder.
 pub fn State.put(mut s: State, clip: Clip, move folder: str) needs { Win, Writer } {
-    s.problem = if s.copies_itself() && !clip.cut { s.begin_own(clip.paths, folder) } else { start_paste(clip, folder, s.only_in) }
+    s.problem = if s.copies_itself() { s.begin_own(clip, folder) } else { start_paste(clip, folder, s.only_in) }
     if !s.problem.is_empty() { return }
     s.work = if clip.cut { .Move } else { .Copy }
     s.before = Map.new()
@@ -1120,7 +1123,7 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
             for t in step.replaced { s.back_after.push(Trip { from: t.from.clone(), to: t.to.clone() }) }
             if paths.is_empty() {
                 s.problem = "The copies aren't there any more."
-                s.bring_back()
+                s.bring_back(false)
                 return
             }
             s.problem = start_delete(paths, s.only_in)
@@ -1133,16 +1136,19 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
             return
         }
         .Move | .Delete => {
-            let r = put_back(step.trips, s.only_in)
+            let own = s.copies_itself() && step.did == .Move
+            let r = bring_home(step.trips, own, s.only_in)
             s.problem = r.problem.clone()
+            for t in step.replaced { s.back_after.push(Trip { from: t.from.clone(), to: t.to.clone() }) }
             for p in r.placed { back.push(p.clone()) }
             if !r.far.is_empty() {
-                if start_far(r.far, s.only_in) {
+                if (if own { s.begin_home(r.far) } else { start_far(r.far, s.only_in) }) {
                     s.work = .PutBack
                     s.working_on = []
                     for t in r.far { s.working_on.push(t.to.clone()) }
                 } else {
-                    s.problem = "Windows couldn't start moving things back to the other drive."
+                    s.back_after = []
+                    s.problem = "Moving things back couldn't start."
                 }
             } else if s.problem.is_empty() {
                 let folder = folder_of(back[0])
@@ -1159,6 +1165,7 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
             }
         }
     }
+    if s.work == .Nothing { s.bring_back(true) }
     s.known = Map.new()
     s.refresh_kept()
     s.pick_paths(back)
@@ -1178,33 +1185,48 @@ priv fn State.pick_paths(mut s: State, paths: Vec<str>) {
     }
 }
 
-/// Puts back what copies had replaced, now that those are gone.
-priv fn State.bring_back(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// Puts back what was replaced, now that its place is free again.
+priv fn State.bring_back(mut s: State, moved: bool) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let trips = std.mem.take(mut s.back_after)
     if trips.is_empty() { return }
     let r = put_back(trips, s.only_in)
     if !r.problem.is_empty() {
         s.problem = r.problem.clone()
     } else if s.problem.is_empty() {
-        s.done = "Undone: what was replaced is back, and the copies are in the Recycle Bin."
+        s.done = if moved { "Undone: everything is back, also what was replaced." } else { "Undone: what was replaced is back, and the copies are in the Recycle Bin." }
     }
     s.known = Map.new()
     s.refresh_kept()
 }
 
-/// Tells how Grew's own copy went, once nothing is left to do or to ask.
+/// Tells how Grew's own copy or move went, once nothing is left to do or to ask.
 priv fn State.end_copy(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let c = std.mem.replace(mut s.copier, Copier {})
     let paths = std.mem.take(mut s.working_on)
     s.work = .Nothing
     s.news = true
     s.menu = Menu {}
+    c.tidy_up()
+    if c.work == .PutBack {
+        let left: u64 = 0
+        for p in c.roots { if is_there(p) { left += 1 } }
+        if left == 0 && c.failed.is_empty() && c.skipped == 0 {
+            s.done = "Undone: ${what(paths)} ${if paths.len() == 1 { "is" } else { "are" }} back."
+        } else {
+            s.problem = "Not everything is back. The rest is still where it was moved to."
+        }
+        s.bring_back(true)
+        s.known = Map.new()
+        s.refresh_kept()
+        s.pick_paths(paths)
+        return
+    }
     let here = if s.pasting_in == s.place && s.tab == .Browse && !s.searching { "here" } else { "to ${shorten(name_of(s.pasting_in), 30)}" }
     let (done, problem) = copy_words(c, paths, here, is_test(s.only_in))
     s.done = move done
     s.problem = move problem
     if !c.made.is_empty() {
-        s.remember(.Copy, c.made)
+        s.remember(if c.work == .Copy { .Copy } else { .Move }, c.made)
         let last = s.steps.len()
         s.steps[last - 1].replaced = c.replaced
     }
@@ -1215,7 +1237,7 @@ priv fn State.end_copy(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Cl
 /// Tells how it went, once Windows is done copying, moving or deleting.
 pub fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if s.work == .Nothing { return }
-    if s.work == .Copy && s.copies_itself() {
+    if s.copier.on {
         if s.copier.stage == .Off || s.follow_copy() { s.end_copy() }
         return
     }
@@ -1236,7 +1258,7 @@ pub fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.C
         return
     }
     if work == .Uncopy && !s.back_after.is_empty() {
-        s.bring_back()
+        s.bring_back(false)
         return
     }
     if work != .Copy && work != .Move {
@@ -1278,9 +1300,9 @@ priv fn State.tell(mut s: State, work: Work, end: Outcome, paths: Vec<str>) need
         if left == paths.len() { s.done = "Undone: $all $is back." } else { s.problem = "Only $left of ${paths.len()} could be moved back to the other drive." }
     } else if work == .Tidy {
         if left == 0 {
-            s.done = "A copy was cut off earlier. $all $is incomplete and now in the Recycle Bin."
+            s.done = "Copying or moving was cut off earlier. $all $is incomplete and now in the Recycle Bin. The original is still there."
         } else {
-            s.problem = "A copy was cut off earlier, and $all may be incomplete."
+            s.problem = "Copying or moving was cut off earlier, and $all may be incomplete."
         }
     } else if work == .Uncopy {
         if left == 0 {
