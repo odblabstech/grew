@@ -406,6 +406,8 @@ priv fn draw_nothing(s: State, l: Look, mut v: ui.View<Msg>) {
             "Scan again to search every file, not only the large ones."
         }
         draw_empty("magnifyingglass", "Nothing found", info, l, mut v)
+    } else if s.closed && s.is_unplugged() {
+        draw_empty(DRIVE_ICON, "Drive ${drive_of(s.place)} isn't there", "This folder shows again once it is back.", l, mut v)
     } else if s.closed {
         draw_empty("lock", "This folder can't be opened", "It is gone, or Windows doesn't let your account see it.", l, mut v)
     } else if s.tab == .Files {

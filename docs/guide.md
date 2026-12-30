@@ -143,7 +143,8 @@ log when it scans, and from then on reads only what is new, without administrato
 no longer reaches back far enough, or the last scan is over a day old, it scans again by itself.
 
 This works on C: once you have given the permission below. Without it, only the open folder keeps up.
-On other drives, press F5. A second name (hard link) given to an existing file isn't found by search
+A USB stick or other drive shows in the sidebar a moment after you plug it in, and goes when it does.
+On other drives than C:, press F5 to see what changed. A second name (hard link) given to an existing file isn't found by search
 until the next scan.
 
 ## The daily scan

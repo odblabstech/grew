@@ -815,6 +815,29 @@ priv fn State.follow(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
     s.live.rest()
 }
 
+/// Whether the drive of the open folder isn't there, as far as looked.
+pub fn State.is_unplugged(s: State) -> bool {
+    let here = drive_of(s.place)
+    s.drives != 0 && !here.is_empty() && s.drives & (1u32 << (here.byte(0) - 'A').to_u32()) == 0
+}
+
+/// Notices when a USB stick or another drive comes or goes.
+pub fn State.follow_drives(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let drives = Win.drives()
+    let changed = drives ^ s.drives
+    if changed == 0 { return }
+    s.drives = drives
+    s.places = find_places()
+    s.scroll_side(0.0)
+    s.look_for_favourites()
+    s.news = true
+    let here = drive_of(s.place)
+    if here.is_empty() || changed & (1u32 << (here.byte(0) - 'A').to_u32()) == 0 { return }
+    // The open folder went or is back with it.
+    s.known = Map.new()
+    if s.tab == .Browse && !s.searching { s.refresh_kept() }
+}
+
 /// Brings what is on screen up to date, if it changed.
 priv fn State.take_news(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let touched = std.mem.take(mut s.live.touched)
@@ -1893,6 +1916,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
             looked = std.perf.now_ns()
             s.follow()
             s.follow_favourites()
+            s.follow_drives()
             if !s.only_in.is_empty() { s.look_at_clipboard() }
         }
         if s.news { r.invalidate(ui.app.MAIN) }

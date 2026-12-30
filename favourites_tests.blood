@@ -248,3 +248,30 @@ test "many favourites scroll and leave the scan where it is" {
         assert a.s.side_y == 0.0
     }
 }
+
+test "a drive that comes or goes changes the sidebar" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_play(t.path().replace("/", "\\"))?
+        let bit = 1u32 << (drive_of(s.place).byte(0) - 'A').to_u32()
+        // As if the drive of the open folder had just been plugged in.
+        s.drives = Win.drives() & ~bit
+        s.places = []
+        s.things = []
+        s.follow_drives()
+        assert s.drives == Win.drives() && s.things.len() == 3 && s.news
+        let found = false
+        for p in s.places { found = found || p.path == drive_of(s.place) }
+        assert found && s.places.len() == find_places().len() && !s.is_unplugged()
+        // Nothing changed since, so nothing is done.
+        s.news = false
+        s.things = []
+        s.follow_drives()
+        assert !s.news && s.things.is_empty()
+        // Another drive leaves the list as it is.
+        s.drives = s.drives ^ (if bit == 1 { 2 } else { 1 })
+        s.follow_drives()
+        assert s.news && s.things.is_empty() && s.drives == Win.drives()
+    }
+}

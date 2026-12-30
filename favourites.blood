@@ -28,7 +28,7 @@ priv fn is_path(text: str) -> bool {
 }
 
 /// The drive of a path, such as `C:`, or empty for a network folder.
-priv fn drive_of(path: str) -> str { if is_path(path) && !path.starts_with("\\\\") { path[0..2].upper() } else { "" } }
+pub fn drive_of(path: str) -> str { if is_path(path) && !path.starts_with("\\\\") { path[0..2].upper() } else { "" } }
 
 /// The kept paths, or `.None` when they are there but can't be read. Then nothing may be saved over them.
 pub fn read_favourites(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
@@ -128,11 +128,6 @@ pub fn State.load_favourites(mut s: State) -> bool needs { Win, std.sys.Fs } {
 /// Takes in what another window changed.
 pub fn State.follow_favourites(mut s: State) needs { Win, std.sys.Fs } {
     if stamp("${s.dir}\\$FAVOURITES") != s.favourites_stamp { let _ = s.load_favourites() }
-    let drives = Win.drives()
-    if drives == s.drives { return }
-    // A USB stick came or went.
-    s.drives = drives
-    s.look_for_favourites()
 }
 
 /// Notes which are missing. Only C: and the drive of the open folder are asked: another one may be asleep or on a
