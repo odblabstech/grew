@@ -52,8 +52,8 @@ This part is new, so keep a backup of what matters to you.
 | Ctrl+click, Shift+click, Shift+arrows, Ctrl+A | pick several |
 | Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste, also to and from Windows Explorer |
 | Delete | move to the Recycle Bin, after asking |
-| F2 | rename |
-| Ctrl+Shift+N | new folder |
+| F2 | rename, right in the list: Enter or a click elsewhere keeps the new name, Escape the old one |
+| Ctrl+Shift+N | new folder; type its name right away |
 | Ctrl+Z | undo the last of these, one step at a time |
 | Escape | stop dragging |
 

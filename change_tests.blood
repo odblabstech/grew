@@ -130,7 +130,7 @@ test "folders are made and things renamed without replacing anything" {
 }
 
 /// Waits for Windows to finish, for ten seconds at most.
-priv fn wait_end() -> Outcome needs { Writer, std.sys.Clock } {
+pub fn wait_end() -> Outcome needs { Writer, std.sys.Clock } {
     for _ in 0..500 {
         if work_end() is .Some(end) { return end }
         std.time.sleep(std.time.millis(20))

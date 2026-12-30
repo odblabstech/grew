@@ -1,0 +1,289 @@
+/// Typing a name in the list, and the question before deleting. The whole window is drawn without showing
+/// it, and gets keys and clicks; files change only in folders made for the test.
+namespace grew
+
+priv const WIDE: f32 = 1200.0
+priv const HIGH: f32 = 700.0
+
+/// The library can't run `update` while it handles input, so what it sends waits in `got`.
+priv struct Shown { s: State, got: Vec<Msg> = [] }
+
+priv fn see(mut w: ui.Scene<Msg>, mut a: Shown) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a.s, mut v) })
+    if w.rect_of(lines()) is .Some(at) { a.s.area = at }
+}
+
+priv fn send(mut w: ui.Scene<Msg>, mut a: Shown, ev: ui.Input) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    w.input_with(mut a, ev, { a, mut v => draw(a.s, mut v) }) { mut a, move msg, move cmds =>
+        a.got.push(move msg)
+        cmds
+    }
+    let cmds = ui.Cmds.new<Msg>()
+    for msg in std.mem.take(mut a.got) { update(mut a.s, msg.clone(), mut cmds) }
+    see(mut w, mut a)
+    while cmds.pop() is .Some(e) {
+        if e is .Focus { key } { w.input_with(mut a, .Focus { id: key }, { a, mut v => draw(a.s, mut v) }) { mut a, move msg, move cmds => cmds } }
+    }
+    see(mut w, mut a)
+}
+priv fn press(mut w: ui.Scene<Msg>, mut a: Shown, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    send(mut w, mut a, .Key { key, mods })
+}
+
+priv fn write(mut w: ui.Scene<Msg>, mut a: Shown, text: str) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    send(mut w, mut a, .Commit { text: text.clone() })
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut a: Shown, x: f32, y: f32) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { send(mut w, mut a, ev) }
+}
+
+priv fn lines() -> ui.Id { ui.key("window").child("root").child("main").child("middle").child("frame").child("body").child("lines") }
+priv fn field() -> ui.Id { lines().child("list").child("naming").child("edit").child("name") }
+priv fn dialog() -> ui.Id { ui.key("window").child("delete").child("center").child("middle").child("panel") }
+
+/// The name of what is picked, when that is one thing.
+priv fn State.picked_only(s: State) -> str {
+    let paths = s.picked_paths()
+    if paths.len() == 1 { name_of(paths[0]) } else { "" }
+}
+
+/// Opens a folder with three files and picks one of them.
+priv fn open_play(play: str, pick: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = State { only_in: play.clone(), place: play.clone(), sort: .Name }
+    let none = ui.Cmds.new<Msg>()
+    update(mut s, .Reload, mut none)
+    if s.line_of("$play\\$pick") is .Some(i) { update(mut s, .Pick(i.to_u32()), mut none) }
+    s.picked_ns = 0
+    move s
+}
+
+priv fn fill(dir: str) -> str needs { std.sys.Fs, Win } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir\\play")?
+    std.sys.write_text("$dir\\play\\$TEST_MARK", "")?
+    for f in ["a.txt", "b.txt", "c.txt"] { std.sys.write_text("$dir\\play\\$f", f)? }
+    test_folder("$dir\\play")
+}
+
+test "a name is typed in its own line" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let play = fill(t.path().replace("/", "\\"))?
+        let a = Shown { s: open_play(play, "a.txt") }
+        let w = ui.Scene.open<Msg>(1024, WIDE, HIGH)
+        defer w.close()
+        see(mut w, mut a)
+        let row = lines().child("list").index((a.s.picked ?? 9).to_u64())
+        let before = w.rect_of(row) ?? ui.Rect.zero()
+        let letters = w.rect_of(row.child("name")) ?? ui.Rect.zero()
+        press(mut w, mut a, .F { n: 2 })
+        let at = w.rect_of(field()) ?? ui.Rect.zero()
+        assert at.w > 100.0 && at.y >= before.y && at.bottom() <= before.bottom()
+        assert at.x + 7.0 == letters.x
+        assert w.focused() == field()
+
+        // The ending stays, and keys that do something in the list belong to the name.
+        write(mut w, mut a, "new")
+        assert a.s.typed.value == "new.txt" && is_there("$play\\a.txt")
+        press(mut w, mut a, .Delete)
+        press(mut w, mut a, .Down)
+        assert a.s.is_naming()
+        a.s.typed.set("z.txt")
+        press(mut w, mut a, .Enter)
+        assert a.s.question == .Nothing && is_there("$play\\z.txt") && !is_there("$play\\a.txt")
+        // It moved to its new place in the list and is still picked.
+        assert a.s.picked_only() == "z.txt"
+        assert a.s.done == "Renamed to z.txt."
+
+        press(mut w, mut a, .F { n: 2 })
+        write(mut w, mut a, "no")
+        press(mut w, mut a, .Escape)
+        assert a.s.question == .Nothing && is_there("$play\\z.txt") && !is_there("$play\\no.txt")
+    }
+}
+
+test "a click elsewhere keeps the typed name and still does its own work" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let play = fill(t.path().replace("/", "\\"))?
+        let a = Shown { s: open_play(play, "a.txt") }
+        let w = ui.Scene.open<Msg>(1024, WIDE, HIGH)
+        defer w.close()
+        see(mut w, mut a)
+        press(mut w, mut a, .F { n: 2 })
+        write(mut w, mut a, "z")
+        // In the field itself nothing ends.
+        let at = w.rect_of(field()) ?? ui.Rect.zero()
+        click(mut w, mut a, at.x + 12.0, at.y + 12.0)
+        assert a.s.is_naming() && w.focused() == field()
+        let other = a.s.line_of("$play\\b.txt") ?? 9
+        let r = w.rect_of(lines().child("list").index(other)) ?? ui.Rect.zero()
+        click(mut w, mut a, r.x + 60.0, r.y + 10.0)
+        assert a.s.question == .Nothing && is_there("$play\\z.txt")
+        assert a.s.picked_only() == "b.txt"
+
+        // Beside the lines too.
+        press(mut w, mut a, .F { n: 2 })
+        write(mut w, mut a, "y")
+        click(mut w, mut a, a.s.area.x + 100.0, a.s.area.bottom() - 20.0)
+        assert a.s.question == .Nothing && is_there("$play\\y.txt")
+    }
+}
+
+test "a name that doesn't work stays open and says why next to it" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let play = fill(t.path().replace("/", "\\"))?
+        let a = Shown { s: open_play(play, "a.txt") }
+        let w = ui.Scene.open<Msg>(1024, WIDE, HIGH)
+        defer w.close()
+        see(mut w, mut a)
+        let note = ui.key("window").child("wrong").child("panel")
+        press(mut w, mut a, .F { n: 2 })
+        write(mut w, mut a, "b")
+        press(mut w, mut a, .Enter)
+        assert a.s.is_naming() && a.s.wrong.contains("already") && w.focused() == field()
+        let at = w.rect_of(field()) ?? ui.Rect.zero()
+        let r = w.rect_of(note) ?? ui.Rect.zero()
+        assert r.w > 0.0 && r.y >= at.bottom() && r.y < at.bottom() + 12.0 && r.right() <= WIDE
+        // Going elsewhere doesn't lose what was typed.
+        update(mut a.s, .Show(.Settings), mut ui.Cmds.new<Msg>())
+        assert a.s.is_naming() && a.s.tab == .Browse
+        write(mut w, mut a, "2")
+        assert a.s.wrong.is_empty() && w.rect_of(note).is_none()
+        press(mut w, mut a, .Enter)
+        assert is_there("$play\\b2.txt") && std.sys.Fs.read_text("$play\\b.txt")? == "b.txt"
+    }
+}
+
+test "the field follows its line, and goes when the file does" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let play = fill(t.path().replace("/", "\\"))?
+        let a = Shown { s: open_play(play, "c.txt") }
+        let w = ui.Scene.open<Msg>(1024, WIDE, HIGH)
+        defer w.close()
+        see(mut w, mut a)
+        press(mut w, mut a, .F { n: 2 })
+        write(mut w, mut a, "typed")
+        let before = a.s.naming_line() ?? 99
+        for i in 0..60 { std.sys.write_text("$play\\ab $i.txt", "")? }
+        a.s.refresh_kept()
+        see(mut w, mut a)
+        assert a.s.naming_line() == .Some(before + 60)
+        let at = w.rect_of(field()) ?? ui.Rect.zero()
+        assert at.y >= a.s.area.y && at.bottom() <= a.s.area.bottom()
+        assert a.s.typed.value == "typed.txt" && w.focused() == field()
+        std.sys.Fs.remove("$play\\c.txt")?
+        a.s.refresh_kept()
+        assert a.s.question == .Nothing
+    }
+}
+
+test "a new folder is there at once, and making and naming it is one step back" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let play = fill(t.path().replace("/", "\\"))?
+        let a = Shown { s: open_play(play, "a.txt") }
+        let w = ui.Scene.open<Msg>(1024, WIDE, HIGH)
+        defer w.close()
+        see(mut w, mut a)
+        press(mut w, mut a, .Char { ch: 'n' }, ui.Mods { ctrl: true, shift: true })
+        assert is_there("$play\\New folder") && w.focused() == field()
+        write(mut w, mut a, "Trip")
+        press(mut w, mut a, .Enter)
+        assert is_there("$play\\Trip") && !is_there("$play\\New folder")
+        assert a.s.steps.len() == 1 && a.s.picked_only() == "Trip" && a.s.done == "Made Trip."
+        press(mut w, mut a, .Char { ch: 'z' }, ui.Mods { ctrl: true })
+        assert !is_there("$play\\Trip") && !is_there("$play\\New folder")
+
+        // Escape leaves it as it was made.
+        press(mut w, mut a, .Char { ch: 'n' }, ui.Mods { ctrl: true, shift: true })
+        press(mut w, mut a, .Escape)
+        assert is_there("$play\\New folder") && a.s.question == .Nothing
+    }
+}
+
+test "deleting is asked in the middle, and only yes deletes" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let play = fill(t.path().replace("/", "\\"))?
+        let a = Shown { s: open_play(play, "a.txt") }
+        let w = ui.Scene.open<Msg>(1024, WIDE, HIGH)
+        defer w.close()
+        see(mut w, mut a)
+        press(mut w, mut a, .Delete)
+        let r = w.rect_of(dialog()) ?? ui.Rect.zero()
+        assert r.w > 300.0 && std.f32.abs(r.x + r.w / 2.0 - WIDE / 2.0) < 1.0 && std.f32.abs(r.y + r.h / 2.0 - HIGH / 2.0) < 1.0
+        assert w.focused() == delete_button()
+        // Nothing behind it works: not the keys, and not the lines under the mouse.
+        press(mut w, mut a, .Down)
+        press(mut w, mut a, .F { n: 2 })
+        assert a.s.question == .Delete(["$play\\a.txt"]) && a.s.picked_only() == "a.txt"
+        // Wherever else Tab goes, Enter there is no. After three times it is back on yes.
+        for tabs in 1..4 {
+            for _ in 0..tabs { press(mut w, mut a, .Tab) }
+            if tabs == 2 { assert w.focused() == dialog().child("answers").child("no") }
+            if tabs == 3 {
+                assert w.focused() == delete_button()
+                break
+            }
+            press(mut w, mut a, .Enter)
+            assert a.s.question == .Nothing && a.s.work == .Nothing && is_there("$play\\a.txt")
+            press(mut w, mut a, .Delete)
+        }
+        press(mut w, mut a, .Escape)
+        press(mut w, mut a, .Delete)
+        press(mut w, mut a, .Escape)
+        assert a.s.question == .Nothing && a.s.work == .Nothing
+        // A click beside it is no as well.
+        press(mut w, mut a, .Delete)
+        click(mut w, mut a, 400.0, 160.0)
+        assert a.s.question == .Nothing && a.s.work == .Nothing && a.s.picked_only() == "a.txt"
+
+        // One on it, but beside its buttons, does nothing.
+        press(mut w, mut a, .Delete)
+        click(mut w, mut a, r.x + 30.0, r.y + 30.0)
+        assert a.s.question != .Nothing
+        press(mut w, mut a, .Escape)
+
+        // However many there are, the question stays small.
+        for i in 0..300 { std.sys.write_text("$play\\more $i.txt", "")? }
+        a.s.refresh_kept()
+        update(mut a.s, .All, mut ui.Cmds.new<Msg>())
+        a.s.question = .Delete(a.s.picked_paths())
+        see(mut w, mut a)
+        let r = w.rect_of(dialog()) ?? ui.Rect.zero()
+        assert r.h > 100.0 && r.h < 400.0
+        assert work_end().is_some() && is_there("$play\\a.txt")
+    }
+}
+
+test "Enter in the question deletes, and Ctrl+Z brings it back" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let play = fill(t.path().replace("/", "\\"))?
+        let a = Shown { s: open_play(play, "a.txt") }
+        let w = ui.Scene.open<Msg>(1024, WIDE, HIGH)
+        defer w.close()
+        see(mut w, mut a)
+        press(mut w, mut a, .Delete)
+        press(mut w, mut a, .Enter)
+        assert a.s.question == .Nothing && a.s.work == .Delete
+        let _ = wait_end()
+        a.s.work = .Nothing
+        assert !is_there("$play\\a.txt")
+        a.s.remember(.Delete, work_story())
+        press(mut w, mut a, .Char { ch: 'z' }, ui.Mods { ctrl: true })
+        assert std.sys.Fs.read_text("$play\\a.txt")? == "a.txt"
+    }
+}

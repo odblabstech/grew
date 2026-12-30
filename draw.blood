@@ -31,7 +31,6 @@ pub struct Look {
     crumb_here: ui.StyleId
     /// The box around the path.
     address: ui.StyleId
-    ask: ui.StyleId
     status: ui.StyleId
     news: ui.StyleId
 }
@@ -68,7 +67,6 @@ pub fn look(mut v: ui.View<Msg>) -> Look {
         crumb: v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(t.muted), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)), font: ui.Font.sized(13.0, 0), ..crumb })
         crumb_here: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), ..crumb })
         address: v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(5.0, 0.0) })
-        ask: v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Right), pad: ui.Insets.xy(6.0, 0.0) })
         status: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, 0) })
         news: v.style(ui.Style { font: ui.Font.aligned(12.0, 0, .Right) })
         track: v.style(ui.Style { corners: .Capsule, bg: .Some(t.border), clip_children: true })

@@ -11,6 +11,14 @@ priv const TRACK_WIDTH: f32 = 12.0
 priv const FIRST_WIDTH: f32 = 938.0
 /// Next to the preview, a list narrower than this leaves out the dates, so there is room for names.
 priv const ROOM_FOR_DATES: f32 = 420.0
+/// The size of the letters of a name.
+pub const NAME_SIZE: f32 = 13.5
+/// How far the letters are from the edge of the field for a name.
+priv const NAME_INSET: f32 = 7.0
+/// The room that the note about a name needs below its line.
+priv const WRONG_ROOM: f32 = 36.0
+/// How many names the question before deleting shows.
+priv const MOST_NAMED: u64 = 5
 /// How many folders of a long path are shown.
 priv const MOST_CRUMBS: u64 = 4
 
@@ -20,6 +28,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     // Hints and the menu lie over all the rest.
     v.stack("window", ui.Box { h: .Fill }) { mut v =>
         v.row("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+            // A click beside everything ends the typing of a name.
+            if s.is_naming() { v.on_click(.Yes) }
             draw_side(s, l, mut v)
             v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
                 draw_head(s, l, mut v)
@@ -40,8 +50,16 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         draw_hint(s, l, mut v)
         draw_menu(s, l, mut v)
+        draw_wrong(s, l, mut v)
+        draw_delete(s, l, mut v)
     }
     let none = ui.Mods {}
+    if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.is_naming() { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
+    if s.is_naming() {
+        // All other keys are for the name.
+        v.key(.Enter, none, .Yes)
+        return
+    }
     v.key(.Backspace, none, .Back)
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Ahead)
@@ -60,7 +78,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'p' }, ui.Mods { opt: true }, .Preview)
     v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Focus)
     v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Focus)
-    if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.question != .Nothing { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
     if !s.only_in.is_empty() {
         v.key(.Delete, none, .AskDelete)
         v.key(.F { n: 2 }, none, .AskRename)
@@ -280,12 +297,15 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
         }
         v.row("body", ui.Box { h: .Fill }) { mut v =>
             v.col("lines", ui.Box { h: .Fill }) { mut v =>
+                // A click below the lines doesn't get past here.
+                if s.is_naming() { v.on_click(.Yes) }
                 // Only the lines on screen are made, however long the list is.
                 let first = std.num.min((s.y / line).to_u64(), count - 1)
                 let end = std.num.min(first + (s.view / line).to_u64() + 3, count)
                 let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * line - s.y, sticky: .None, count }
                 v.list("list", ui.Box { h: .Fill }, at) { mut v =>
-                    for i in first..end { draw_line(s, i, l, mut v) }
+                    let naming = s.naming_line()
+                    for i in first..end { if naming == .Some(i) { draw_naming(s, i, l, mut v) } else { draw_line(s, i, l, mut v) } }
                 }
             }
             v.on_input { move e => match e.kind {
@@ -343,6 +363,85 @@ priv fn State.shows_dates(s: State) -> bool {
     if s.previewing() { !s.anywhere() && list_width(s) >= ROOM_FOR_DATES } else { !s.anywhere() || s.searching }
 }
 
+/// The icon of a file, folder or link.
+pub fn draw_icon(l: Look, t: Thing, faded: bool, mut v: ui.View<Msg>) {
+    let kind = if t.is_link { Kind { icon: "arrow.up.right.square" } } else if t.is_folder { Kind { icon: "folder.fill" } } else { kind_of(t.name) }
+    let ink = if faded { l.t.muted } else if t.is_folder { l.folder } else if kind.ink is .Some(rgb) { ui.Color.from_rgb(rgb, 1.0) } else { l.t.muted }
+    mark(mut v, "icon", kind.icon, 16.0, ink)
+}
+
+pub fn name_face(t: Thing) -> u8 { if t.is_folder { ui.FACE_MEDIUM } else { 0 } }
+
+/// The line whose name is being typed. The letters stay where they were in the line.
+priv fn draw_naming(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
+    let t = s.things[i]
+    v.row("naming", ui.Box { h: .Fixed(s.line()), align: .Center, gap: 12.0, style: l.picked }) { mut v =>
+        v.on_click(.Pick(i.to_u32()))
+        v.row("edit", ui.Box { align: .Center, gap: 12.0 - NAME_INSET }) { mut v =>
+            draw_icon(l, t, t.hidden, mut v)
+            let field = v.style(ui.Style {
+                pad: ui.Insets.xy(NAME_INSET, 3.0), radius: 4.0, focus_for: v.scope_id().child("name"), font: ui.Font.sized(NAME_SIZE, name_face(t))
+                bg: .Some(l.t.bg), color: .Some(l.t.text), border_w: 1.0, border: .Some(if s.wrong.is_empty() { l.t.bg } else { l.folder })
+            })
+            v.text_field("name", "Name", s.typed, ui.FieldSpec { w: .Fill, h: .Fixed(25.0), style: field }) { move change => .Typed(move change) }
+            let none = ui.Mods {}
+            v.on_key(.Enter, none, .Yes)
+            v.on_key(.Escape, none, .No)
+            v.on_key(.Tab, none, .Yes)
+            v.on_key(.Tab, ui.Mods { shift: true }, .Yes)
+        }
+        draw_facts(s, i, l, mut v)
+    }
+}
+
+/// Why the typed name can't be used, next to its field.
+priv fn draw_wrong(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.wrong.is_empty() { return }
+    let .Some(i) = s.naming_line() else { return }
+    let top = s.area.y + i.to_f32() * s.line() - s.y
+    let below = top + s.line() + WRONG_ROOM <= s.area.bottom()
+    let left = s.area.x + 10.0 + 16.0 + 12.0 - NAME_INSET
+    let pad = ui.Insets { left, top: if below { top + s.line() + 2.0 } else { 0.0 }, right: std.num.max(v.width() - s.area.right(), 0.0), bottom: if below { 0.0 } else { v.height() - top + 2.0 } }
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad })
+    v.col("wrong", ui.Box { h: .Fill, justify: if below { .Start } else { .End }, style: place }) { mut v =>
+        let panel = v.style(ui.Style {
+            overlay: true, blocks_input: false, bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.08)), radius: 6.0, border_w: 1.0
+            border: .Some(l.folder), pad: ui.Insets.xy(10.0, 6.0), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.3
+        })
+        v.row("panel", ui.Box { w: .Hug, align: .Center, gap: 8.0, style: panel }) { mut v =>
+            mark(mut v, "icon", "exclamationmark.triangle", 14.0, l.folder)
+            v.text("text", s.wrong, l.warn)
+        }
+    }
+}
+
+pub fn delete_button() -> ui.Id { ui.key("window").child("delete").child("center").child("middle").child("panel").child("answers").child("yes") }
+
+/// Asks before anything goes to the Recycle Bin, in the middle of the window. Nothing else works meanwhile.
+/// Enter presses the button that has the focus, so it has no key of its own: that would mean yes on Cancel too.
+priv fn draw_delete(s: State, l: Look, mut v: ui.View<Msg>) {
+    let .Delete(paths) = s.question else { return }
+    let one = paths.len() == 1
+    ui.kit.dialog(mut v, "delete", true, if one { "Move this to the Recycle Bin?" } else { "Move ${what(paths)} to the Recycle Bin?" }, .Dark, .No) { mut v =>
+        v.col("things", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..std.num.min(paths.len(), MOST_NAMED) {
+                v.row_ix(i, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    let t = if s.line_of(paths[i]) is .Some(at) { s.things[at].clone() } else { Thing { name: name_of(paths[i]), sized: false } }
+                    draw_icon(l, t, false, mut v)
+                    v.text_box("name", shorten(t.name, 38), .Fill, .Hug, l.name)
+                    if t.sized { v.text("size", file_size(t.size), l.muted) }
+                }
+            }
+            if paths.len() > MOST_NAMED { v.text("more", "and ${grouped(paths.len() - MOST_NAMED)} more", l.muted) }
+        }
+        v.text("later", "Ctrl+Z brings ${if one { "it" } else { "them" }} back, and so does the Recycle Bin.", l.muted)
+        v.row("answers", ui.Box { gap: 8.0 }) { mut v =>
+            v.spacer("space", .Fill, .Fixed(1.0))
+            push(mut v, l, "no", "Cancel", false, .No)
+            push(mut v, l, "yes", "Move to Recycle Bin", true, .Yes)
+        }
+    }
+}
 priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
     let t = s.things[i]
     let anywhere = s.anywhere()
@@ -359,31 +458,35 @@ priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
             } }
         }
         v.describe(0, t.name)
-        let kind = if t.is_link { Kind { icon: "arrow.up.right.square" } } else if t.is_folder { Kind { icon: "folder.fill" } } else { kind_of(t.name) }
-        let ink = if faded { l.t.muted } else if t.is_folder { l.folder } else if kind.ink is .Some(rgb) { ui.Color.from_rgb(rgb, 1.0) } else { l.t.muted }
-        mark(mut v, "icon", kind.icon, 16.0, ink)
+        draw_icon(l, t, faded, mut v)
         v.col("name", ui.Box { gap: 1.0 }) { mut v =>
             v.text("n", shorten(t.name, name_room(s)), if faded { l.faded } else if t.is_folder { l.name } else { l.file })
             if anywhere { v.text("p", shorten(t.folder, name_room(s) * 5 / 4), l.small) }
         }
-        if s.shows_dates() { v.text_box("when", t.when, .Fixed(DATE_WIDTH), .Hug, l.muted) }
-        let part = t.size.to_f32() / s.largest.to_f32()
-        // A thinner bar couldn't be seen anyway.
-        if s.previewing() {
-            // No bar.
-        } else if t.sized && part > 0.005 {
-            bar(mut v, l, BAR_WIDTH, part, l.t.accent)
-        } else {
-            v.spacer("bar", .Fixed(BAR_WIDTH), .Fixed(6.0))
-        }
-        v.text_box("size", if t.sized { file_size(t.size) } else { "" }, .Fixed(SIZE_WIDTH), .Hug, l.number)
-        if anywhere {
-            if t.is_folder {
-                v.spacer("where", .Fixed(ACTION_WIDTH), .Fixed(1.0))
-            } else {
-                ui.kit.icon_button(mut v, "where", "Show in folder", "folder", .Sm, .Ghost, .Dark, .Reveal(i.to_u32()))
-            }
-        }
+        draw_facts(s, i, l, mut v)
     }
     v.on_key(.Enter, ui.Mods {}, .OpenPicked)
+}
+
+/// What a line says behind the name: when it changed, how large it is, and a way to its folder.
+priv fn draw_facts(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
+    let t = s.things[i]
+    if s.shows_dates() { v.text_box("when", t.when, .Fixed(DATE_WIDTH), .Hug, l.muted) }
+    let part = t.size.to_f32() / s.largest.to_f32()
+    // A thinner bar couldn't be seen anyway.
+    if s.previewing() {
+        // No bar.
+    } else if t.sized && part > 0.005 {
+        bar(mut v, l, BAR_WIDTH, part, l.t.accent)
+    } else {
+        v.spacer("bar", .Fixed(BAR_WIDTH), .Fixed(6.0))
+    }
+    v.text_box("size", if t.sized { file_size(t.size) } else { "" }, .Fixed(SIZE_WIDTH), .Hug, l.number)
+    if s.anywhere() {
+        if t.is_folder {
+            v.spacer("where", .Fixed(ACTION_WIDTH), .Fixed(1.0))
+        } else {
+            ui.kit.icon_button(mut v, "where", "Show in folder", "folder", .Sm, .Ghost, .Dark, .Reveal(i.to_u32()))
+        }
+    }
 }

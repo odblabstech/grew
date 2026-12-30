@@ -113,7 +113,7 @@ pub fn push(mut v: ui.View<Msg>, l: Look, key: str, label: str, main: bool, move
     v.button_box(key, label, .Hug, .Fixed(TOOL), look, move msg)
 }
 
-/// The views on the left; on the right the tools, or the question about the change that was asked for.
+/// The views on the left and the tools on the right.
 pub fn draw_top(s: State, l: Look, mut v: ui.View<Msg>) {
     // No view is lit during a search or in the settings.
     let chosen: u64 = if s.searching { 9 } else { match s.tab { .Browse => 0, .Growth => 1, .Files => 2, .Settings => 9 } }
@@ -121,33 +121,9 @@ pub fn draw_top(s: State, l: Look, mut v: ui.View<Msg>) {
         choices(mut v, l, "views", ["Browse", "What grew", "Largest files"], chosen, if v.width() < NARROW { 231.0 } else { 312.0 }) { i =>
             .Show(if i == 0 { .Browse } else if i == 1 { .Growth } else { .Files })
         }
-        match s.question {
-            .Nothing => {
-                v.spacer("space", .Fill, .Fixed(1.0))
-                if s.anywhere() || s.tab == .Browse { draw_tools(s, l, mut v) }
-            }
-            .Delete(paths) => {
-                v.text_box("ask", "Move ${what(paths)} to the Recycle Bin?", .Fill, .Hug, l.ask)
-                push(mut v, l, "no", "Cancel", false, .No)
-                push(mut v, l, "yes", "Move to Recycle Bin", true, .Yes)
-            }
-            .Rename => draw_name(s, l, "Rename", mut v)
-            .NewFolder => draw_name(s, l, "Make folder", mut v)
-        }
+        v.spacer("space", .Fill, .Fixed(1.0))
+        if s.anywhere() || s.tab == .Browse { draw_tools(s, l, mut v) }
     }
-}
-
-priv fn draw_name(s: State, l: Look, label: str, mut v: ui.View<Msg>) {
-    let id = v.scope_id().child("name")
-    let field = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id, font: ui.Font.sized(13.0, 0)
-        bg: .Some(l.t.surface), color: .Some(l.t.text), border_w: 1.0, border: .Some(l.t.accent)
-    })
-    v.text_field("name", "Name", s.typed, ui.FieldSpec { w: .Fill, h: .Fixed(TOOL), style: field }) { move change => .Typed(move change) }
-    v.on_key(.Enter, ui.Mods {}, .Yes)
-    v.on_key(.Escape, ui.Mods {}, .No)
-    push(mut v, l, "no", "Cancel", false, .No)
-    push(mut v, l, "yes", label, true, .Yes)
 }
 
 priv fn draw_tools(s: State, l: Look, mut v: ui.View<Msg>) {

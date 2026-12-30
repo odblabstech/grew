@@ -42,7 +42,11 @@ pub enum Phase { Idle, Asking, SettingUp, Scanning, Removing }
 /// What Grew asks before it changes something. Each keeps the path it is about, so a list that moves
 /// meanwhile can't turn it into something else.
 @derive(Eq)
-pub enum Question { Nothing, Delete(Vec<str>), Rename(str), NewFolder(str) }
+pub enum Question {
+    Nothing, Delete(Vec<str>)
+    /// The name is typed in its line of the list. True for a folder that was just made.
+    Rename(str, bool)
+}
 
 pub enum Msg {
     /// Opens a folder.
@@ -184,8 +188,9 @@ pub struct State {
     /// Files can be changed only in this folder, by its real path. Empty: nowhere.
     only_in: str = ""
     question: Question = .Nothing
-    /// The name being typed.
+    /// The name being typed, and why it couldn't be used.
     typed: ui.TextField = ui.TextField {}
+    wrong: str = ""
     /// What Windows is doing now, and with what.
     work: Work = .Nothing
     working_on: Vec<str> = []
@@ -248,6 +253,34 @@ priv fn State.reveal_line(mut s: State, i: u64) {
 pub fn State.path_of(s: State, i: u64) -> str {
     let t = s.things[i]
     join_path(if s.anywhere() { t.folder } else { s.place }, t.name)
+}
+
+/// The line of a path, if it is listed.
+pub fn State.line_of(s: State, path: str) -> Option<u64> {
+    let name = name_of(path)
+    for i in 0..s.things.len() { if s.things[i].name == name && s.path_of(i) == path { return .Some(i) } }
+    .None
+}
+
+pub fn State.is_naming(s: State) -> bool { s.question is .Rename }
+
+/// The line whose name is being typed.
+pub fn State.naming_line(s: State) -> Option<u64> {
+    if s.question is .Rename(path, _) { s.line_of(path) } else { .None }
+}
+
+/// Measures the letters of the name being typed. Without this the library takes them all for equally wide
+/// and draws the caret beside its place.
+priv fn State.measure_name(mut s: State, host: u64) needs { ui.WindowHost } {
+    let .Some(i) = s.naming_line() else { return }
+    // The library scrolls a long name by itself, so here it gets all the room it wants.
+    s.typed.layout(host, ui.FieldFont { size: NAME_SIZE, face: name_face(s.things[i]) }, 100_000.0)
+}
+
+/// Keeps the name being typed in sight. When its line is gone, so is the question.
+priv fn State.follow_name(mut s: State) {
+    if !s.is_naming() { return }
+    if s.naming_line() is .Some(i) { s.reveal_line(i) } else { s.question = .Nothing }
 }
 
 /// Fills the list again for what is open now.
@@ -635,7 +668,7 @@ pub fn State.count_picked(s: State) -> (u64, u64) {
     (n, bytes)
 }
 
-priv fn State.picked_paths(s: State) -> Vec<str> {
+pub fn State.picked_paths(s: State) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..s.things.len() { if s.things[i].picked { out.push(s.path_of(i)) } }
     move out
@@ -785,7 +818,7 @@ priv fn State.take_news(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, st
 }
 
 /// Fills the list again, keeping the place in it and the picked lines.
-priv fn State.refresh_kept(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn State.refresh_kept(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let picked: Map<str, bool> = Map.new()
     for path in s.picked_paths() { picked.insert(path.clone(), true) }
     let used: Option<str> = if s.picked is .Some(i) { .Some(s.path_of(i.to_u64())) } else { .None }
@@ -799,6 +832,7 @@ priv fn State.refresh_kept(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock,
             if path == last { s.picked = .Some(i.to_u32()) }
         }
     }
+    s.follow_name()
     s.news = true
 }
 
@@ -830,7 +864,8 @@ priv fn State.to_change(mut s: State) -> Vec<str> {
     move paths
 }
 
-priv fn State.ask_rename(mut s: State, mut cmds: ui.Cmds<Msg>) {
+/// Turns the picked line's name into a field. `fresh` is for a folder that was just made.
+priv fn State.ask_rename(mut s: State, fresh: bool, mut cmds: ui.Cmds<Msg>) {
     let paths = s.to_change()
     if paths.is_empty() { return }
     if paths.len() > 1 {
@@ -843,8 +878,23 @@ priv fn State.ask_rename(mut s: State, mut cmds: ui.Cmds<Msg>) {
     for t in s.things { if t.picked && t.is_folder { end = name.len() } }
     s.typed.set(name)
     s.typed.select(0, end)
-    s.question = .Rename(paths[0].clone())
+    s.wrong = ""
+    s.question = .Rename(paths[0].clone(), fresh)
+    s.follow_name()
     cmds.focus(name_field())
+}
+
+/// Makes a folder and lets its name be typed right away. Without another name it stays `New folder`.
+priv fn State.add_folder(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !s.can_change() || s.tab != .Browse || s.searching || s.closed { return }
+    let name = free_name(s.place)
+    let path = join_path(s.place, name)
+    s.problem = make_folder(s.place, name, s.only_in)
+    if !s.problem.is_empty() { return }
+    s.remember(.MakeFolder, [Trip { from: "", to: path.clone() }])
+    s.done = "Made $name."
+    s.show_change(path)
+    s.ask_rename(true, mut cmds)
 }
 
 /// Copies or cuts the picked things. Copying changes nothing, so it works on anything.
@@ -972,58 +1022,66 @@ pub fn stem(name: str) -> u64 {
     b.len()
 }
 
-priv fn name_field() -> ui.Id { ui.key("window").child("root").child("main").child("bar").child("name") }
+/// The line with a name being typed has a key of its own, so the field stays the same one when the line moves.
+priv fn name_field() -> ui.Id {
+    ui.key("window").child("root").child("main").child("middle").child("frame").child("body").child("lines").child("list").child("naming").child("edit").child("name")
+}
 
 /// Does what was asked. A name that doesn't work keeps the question open.
 priv fn State.answer(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if s.naming_line() is .Some(i) {
+        if s.finish_name() { s.show_change(s.path_of(i)) }
+        return
+    }
     let question = std.mem.replace(mut s.question, .Nothing)
-    let name = s.typed.value.clone()
-    match move question {
-        .Nothing => {}
-        .Delete(paths) => {
-            s.problem = start_delete(paths, s.only_in)
-            if s.problem.is_empty() {
-                s.work = .Delete
-                s.working_on = move paths
-            }
-        }
-        .Rename(path) => {
-            if path == join_path(folder_of(path), name) { return }
-            s.problem = rename(path, name, s.only_in)
-            if !s.problem.is_empty() {
-                s.question = .Rename(move path)
-                return
-            }
-            s.remember(.Rename, [Trip { from: path.clone(), to: join_path(folder_of(path), name) }])
-            s.done = "Renamed to $name."
-            s.show_change(join_path(folder_of(path), name))
-        }
-        .NewFolder(folder) => {
-            s.problem = make_folder(folder, name, s.only_in)
-            if !s.problem.is_empty() {
-                s.question = .NewFolder(move folder)
-                return
-            }
-            s.remember(.MakeFolder, [Trip { from: "", to: join_path(folder, name) }])
-            s.done = "Made $name."
-            s.show_change(join_path(folder, name))
+    if move question is .Delete(paths) {
+        s.problem = start_delete(paths, s.only_in)
+        if s.problem.is_empty() {
+            s.work = .Delete
+            s.working_on = move paths
         }
     }
+}
+
+/// Gives the thing the name that was typed. False when that didn't work; then the field stays open.
+/// The line stays where it is, so a click on another line still means that line.
+priv fn State.finish_name(mut s: State) -> bool needs { Win, Writer } {
+    let question = std.mem.replace(mut s.question, .Nothing)
+    if move question is .Rename(path, fresh) {
+        let name = s.typed.value.clone()
+        let to = join_path(folder_of(path), name)
+        if to == path { return true }
+        s.wrong = rename(path, name, s.only_in)
+        if !s.wrong.is_empty() {
+            s.question = .Rename(move path, fresh)
+            return false
+        }
+        if s.line_of(path) is .Some(i) { s.things[i].name = name.clone() }
+        s.known = Map.new()
+        let last = s.steps.len()
+        if fresh && last > 0 {
+            // Making and naming a folder is one step to undo.
+            s.steps[last - 1].trips[0].to = move to
+            s.done = "Made $name."
+        } else {
+            s.remember(.Rename, [Trip { from: move path, to: move to }])
+            s.done = "Renamed to $name."
+        }
+    }
+    true
 }
 
 /// Lists again and picks what was just made or renamed, if it is listed.
 priv fn State.show_change(mut s: State, path: str) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     s.known = Map.new()
     s.refresh()
-    for i in 0..s.things.len() {
-        if s.path_of(i) == path {
-            s.pick_only(i.to_u32())
-            s.reveal_line(i)
-        }
+    if s.line_of(path) is .Some(i) {
+        s.pick_only(i.to_u32())
+        s.reveal_line(i)
     }
 }
 
-priv fn State.remember(mut s: State, did: Did, move trips: Vec<Trip>) {
+pub fn State.remember(mut s: State, did: Did, move trips: Vec<Trip>) {
     if trips.is_empty() { return }
     s.steps.push(Step { did, trips: move trips })
     if s.steps.len() > MOST_STEPS { let _ = try s.steps.remove(0) }
@@ -1275,11 +1333,12 @@ priv fn keeps_menu(msg: Msg) -> bool {
     }
 }
 
-/// Whether a message leaves an open question as it is. Doing anything else takes the question away.
+/// Whether a message leaves an open question as it is. Doing anything else takes the question away, and
+/// gives a thing the name that was typed.
 priv fn keeps_question(msg: Msg) -> bool {
     match msg {
         .Typed | .Yes | .No | .Tick | .Recheck | .Ask => true
-        .Wheel | .Fit | .Thumb | .Drop | .LetGo | .StopDrag | .Preview | .PreviewWheel | .Point | .HintDue | .PointAway => true
+        .Wheel | .Fit | .Drop | .LetGo | .StopDrag | .PreviewWheel | .Point | .HintDue | .PointAway => true
         _ => false
     }
 }
@@ -1292,7 +1351,7 @@ priv fn keeps_hint(msg: Msg) -> bool {
     }
 }
 
-priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if s.menu.is_open() && !keeps_menu(msg) {
         let menu = std.mem.replace(mut s.menu, Menu {})
         let i: Option<u64> = match msg { .Choose(i) => .Some(i), .MenuEnter => menu.at, _ => .None }
@@ -1301,29 +1360,32 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             return
         }
     }
-    // The tools were gone during the question, so where the mouse is now isn't known.
+    // The question may have covered the tools, so where the mouse is now isn't known.
     if msg is .Yes | .No { s.hint = Hint {} }
     if !keeps_hint(msg) { s.hint.hush() }
-    let asked = s.question != .Nothing
     if !keeps_question(msg) {
-        // Enter on a line of the list answers the question instead of opening the line.
-        if s.question != .Nothing && msg is .OpenPicked {
+        // These end the typing and no more.
+        if s.is_naming() && msg is .OpenPicked | .AskRename {
             s.answer()
             return
         }
-        s.question = .Nothing
         s.done = ""
+        // A name that doesn't work holds everything up until it is changed or Escape is pressed.
+        if s.is_naming() && !s.finish_name() { return }
+        s.question = .Nothing
     }
     match move msg {
         .AskDelete => {
             let paths = s.to_change()
-            if !paths.is_empty() { s.question = .Delete(move paths) }
+            if paths.is_empty() { return }
+            s.question = .Delete(move paths)
+            cmds.focus(delete_button())
         }
-        .AskRename => s.ask_rename(mut cmds)
+        .AskRename => s.ask_rename(false, mut cmds)
         .Copy => s.take(false)
         .Cut => s.take(true)
         .Paste => s.paste()
-        .Undo => { if !asked { s.undo() } }
+        .Undo => s.undo()
         .RightClick(x, y, area) => s.open_menu(x, y, area)
         .Pull(i) => s.pull(i)
         .LetGo => s.drag.pulled = false
@@ -1366,15 +1428,11 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             for t in mut s.things { t.picked = true }
             if s.picked.is_none() { s.picked = .Some(0) }
         }
-        .AskFolder => {
-            if !s.can_change() || s.tab != .Browse || s.searching || s.closed { return }
-            s.problem = ""
-            s.typed.set(free_name(s.place))
-            s.typed.select_all()
-            s.question = .NewFolder(s.place.clone())
-            cmds.focus(name_field())
+        .AskFolder => s.add_folder(mut cmds)
+        .Typed(change) => {
+            let _ = s.typed.apply_change(change)
+            s.wrong = ""
         }
-        .Typed(change) => { let _ = s.typed.apply_change(change) }
         .Yes => s.answer()
         .No => {
             s.question = .Nothing
@@ -1459,6 +1517,8 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
         .Edge(last) => s.edge(last, false)
         .StretchTo(last) => s.edge(last, !s.only_in.is_empty())
         .Wheel(dy, view) => {
+            // The name being typed stays in sight.
+            if s.is_naming() { return }
             s.view = view
             s.scroll_to(s.y + dy)
         }
@@ -1472,6 +1532,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win,
             s.area = area
             s.view = area.h
             s.scroll_to(s.y)
+            s.follow_name()
         }
         .SortBy(sort) => {
             s.reversed = s.sort == sort && !s.reversed
@@ -1630,6 +1691,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let looked: u64 = 0
+    let host: u64 = 0
     loop {
         r.set_idle_wait_ms(if s.busy { 1 } else if s.asked.question != 0 { 8 } else if s.drag.over || s.drag.going { 30 } else if s.work != .Nothing { 50 } else { 1000 })
         let more = r.next(mut s, { s, mut shell =>
@@ -1637,7 +1699,9 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
             if s.phase != .Idle { shell.every("tick", std.time.millis(100), .Tick) }
         }, { _, s, mut v => draw(s, mut v) }) { mut s, move msg, mut cmds =>
             update(mut s, move msg, mut cmds)
+            s.measure_name(host)
         }
+        if host == 0 { let _ = r.with_window(ui.app.MAIN) { mut sh => host = sh.core.host_handle() } }
         if r.has_open_error(ui.app.MAIN) { return 2 }
         if !more { break }
         // Done here and not on a timer of the library, because that would redraw the window each time.
@@ -1690,7 +1754,10 @@ priv fn measure_list(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) {
             if std.f32.abs(at.w - list_width(s)) > 1.0 || std.f32.abs(at.h - s.view) > 1.0 { s.news = true }
             s.area = at
             s.view = at.h
-            if s.news { s.scroll_to(s.y) }
+            if s.news {
+                s.scroll_to(s.y)
+                s.follow_name()
+            }
         }
     }
 }
