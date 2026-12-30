@@ -34,6 +34,10 @@ pub shareable extern service Win {
     /// Reads the files on the clipboard: how many units their paths need, filled in when that fits.
     fn clip_files(@ptr mut out: [u16], room: u32, mut cut: i32) -> u32 = "grew_clip_get"
     fn clip_text(@ptr text: [u16], units: u32) -> i32 = "grew_clip_text"
+    /// Whether a folder can be filled, or with `take` something moved away, without administrator rights.
+    fn copy_able(@ptr path: [u16], take: i32) -> i32 = "grew_copy_able"
+    fn copy_in_cloud(@ptr folder: [u16]) -> i32 = "grew_copy_in_cloud"
+    fn copy_has_bin(@ptr path: [u16]) -> i32 = "grew_copy_has_bin"
     /// Works only while `clip_number` is still this.
     fn clip_clear(number: u32) -> i32 = "grew_clip_clear"
     fn show_in_explorer(@ptr path: [u16]) -> i32 = "grew_show_in_explorer"

@@ -14,8 +14,7 @@
 #include <wchar.h>
 
 enum { IDLE = 0, WORKING = 1, ENDED = 2 };
-// PUT_BACK moves each thing to a place and name of its own: `paths` has where it is and where it goes in turn.
-enum { RECYCLE = 1, COPY = 2, MOVE = 3, PUT_BACK = 4 };
+enum { RECYCLE = 1, COPY = 2, MOVE = 3 };
 // Where `counts` keeps what happened.
 enum { ERASED = 0, NO_BIN = 1, REFUSED = 2, STOPPED = 3, FAILED = 4, SKIPPED = 5, REPLACED = 6, COUNTS = 7 };
 enum { LONGEST = 32768 };
@@ -171,7 +170,7 @@ static HRESULT STDMETHODCALLTYPE pre_move(Sink *me, DWORD f, IShellItem *i, IShe
     (void)me; (void)f;
     tell("pre-move", f, i, to, 0);
     look_ahead(i, to, n);
-    return allow((kind == MOVE || kind == PUT_BACK) && may_take(i) && may_fill(to));
+    return allow(kind == MOVE && may_take(i) && may_fill(to));
 }
 static HRESULT STDMETHODCALLTYPE pre_copy(Sink *me, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n) {
     (void)me; (void)f;
@@ -240,24 +239,6 @@ static HRESULT add(IFileOperation *op, const WCHAR *path, IShellItem *to) {
     return hr;
 }
 
-// Splits where something goes into the folder and the name.
-static HRESULT add_back(IFileOperation *op, const WCHAR *path, const WCHAR *goal) {
-    IShellItem *item = NULL, *to = NULL;
-    const WCHAR *name = wcsrchr(goal, L'\\');
-    WCHAR *folder = _wcsdup(goal);
-    HRESULT hr = name && folder ? S_OK : E_FAIL;
-    if (SUCCEEDED(hr)) {
-        folder[name - goal + (name > goal && name[-1] == L':')] = 0;  // `C:\` keeps its backslash.
-        hr = SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item);
-    }
-    if (SUCCEEDED(hr)) hr = SHCreateItemFromParsingName(folder, NULL, &IID_IShellItem, (void **)&to);
-    if (SUCCEEDED(hr)) hr = IFileOperation_MoveItem(op, item, to, name + 1, NULL);
-    if (item) IShellItem_Release(item);
-    if (to) IShellItem_Release(to);
-    free(folder);
-    return hr;
-}
-
 static void change(void) {
     IFileOperation *op = NULL;
     IShellItem *to = NULL;
@@ -270,13 +251,9 @@ static void change(void) {
     // Without the flags or the checks nothing may change at all, so a failure anywhere ends it.
     if (SUCCEEDED(hr)) hr = IFileOperation_SetOperationFlags(op, flags);
     if (SUCCEEDED(hr)) hr = IFileOperation_Advise(op, &sink, &cookie);
-    if (SUCCEEDED(hr) && (kind == COPY || kind == MOVE)) hr = SHCreateItemFromParsingName(dest, NULL, &IID_IShellItem, (void **)&to);
+    if (SUCCEEDED(hr) && kind != RECYCLE) hr = SHCreateItemFromParsingName(dest, NULL, &IID_IShellItem, (void **)&to);
     for (const WCHAR *p = paths; SUCCEEDED(hr) && *p; p += wcslen(p) + 1) {
-        const WCHAR *item = p;
-        if (kind == PUT_BACK) {
-            p += wcslen(p) + 1;
-            hr = *p ? add_back(op, item, p) : E_FAIL;
-        } else hr = add(op, item, to);
+        hr = add(op, p, to);
     }
     if (SUCCEEDED(hr)) hr = IFileOperation_PerformOperations(op);
     if (op) IFileOperation_GetAnyOperationsAborted(op, &stopped);

@@ -1,5 +1,5 @@
-/// Grew's own copying and moving, several files at a time; see `copy.c`. For now only a test folder gets it:
-/// everywhere else Windows' engine still does it, through `start_paste`.
+/// Grew's own copying and moving, several files at a time; see `copy.c`. What `by_itself` turns down goes to
+/// Windows' engine, through `start_paste`.
 namespace grew
 
 /// Give copies another name when theirs is taken.
@@ -24,8 +24,8 @@ pub struct Left { from: str, to: str, error: u64 }
 
 /// What a copy did: what it made, what has a name that was taken, and what didn't work. A folder it made
 /// counts once, without what is in it. `held` are complete copies next to what they are to replace: `from` is
-/// where one waits and `to` where it goes, with `settle_copy`.
-pub struct Copied { made: Vec<Trip> = [], clashes: Vec<Trip> = [], failed: Vec<Left> = [], held: Vec<Trip> = [] }
+/// where one waits and `to` where it goes, with `settle_copy`. `over` replaced something for good.
+pub struct Copied { made: Vec<Trip> = [], over: Vec<Trip> = [], clashes: Vec<Trip> = [], failed: Vec<Left> = [], held: Vec<Trip> = [] }
 
 /// What to do with something whose name is taken.
 @derive(Copy, Eq)
@@ -33,6 +33,25 @@ pub enum Fate { Skip, Both, Replace }
 
 /// Something to copy in a second go. `Skip` is for what just failed: it gets no other name and replaces nothing.
 pub struct Again { from: str, to: str, fate: Fate }
+
+/// Whether Grew can do this itself. Windows' engine is better where it takes administrator rights, because it can
+/// ask for them, and for taking files out of OneDrive and the like, which may have to be downloaded first.
+pub fn by_itself(clip: Clip, folder: str) -> bool needs { Win } {
+    if Win.copy_able(wide_path(folder), 0) == 0 { return false }
+    if !clip.cut { return true }
+    let above = ""
+    for p in clip.paths {
+        if folder_of(p) != above {
+            above = folder_of(p)
+            if Win.copy_in_cloud(wide_path(above)) != 0 { return false }
+        }
+        if Win.copy_able(wide_path(p), 1) == 0 { return false }
+    }
+    true
+}
+
+/// Whether what is deleted or replaced there can go to a Recycle Bin.
+pub fn has_bin(path: str) -> bool needs { Win } { Win.copy_has_bin(wide_path(path)) != 0 }
 
 /// Starts copying into `folder`. Returns why it couldn't, or empty. It never replaces anything.
 pub fn start_copy(paths: Vec<str>, folder: str, only_in: str) -> str needs { Win, Writer } {
@@ -90,16 +109,17 @@ pub fn drop_empty(path: str, roots: Vec<str>) needs { Writer } {
     }
 }
 
-/// Moves what was left out the first time. What it is to replace has to be gone already.
-pub fn move_again(list: Vec<Again>, as_far: bool, only_in: str) -> bool needs { Writer } { begin_again(list, only_in, moving(as_far)) }
+/// Moves what was left out the first time. What it is to replace has to be gone already, unless that is erased
+/// `for_good`, which is only for drives without a Recycle Bin.
+pub fn move_again(list: Vec<Again>, for_good: bool, as_far: bool, only_in: str) -> bool needs { Writer } { begin_again(list, for_good, only_in, moving(as_far)) }
 
 /// Copies what was left out the first time, each with its own answer.
-pub fn copy_again(list: Vec<Again>, only_in: str) -> bool needs { Writer } { begin_again(list, only_in, 0) }
+pub fn copy_again(list: Vec<Again>, for_good: bool, only_in: str) -> bool needs { Writer } { begin_again(list, for_good, only_in, 0) }
 
-priv fn begin_again(list: Vec<Again>, only_in: str, options: i32) -> bool needs { Writer } {
+priv fn begin_again(list: Vec<Again>, for_good: bool, only_in: str, options: i32) -> bool needs { Writer } {
     let texts: Vec<str> = []
     for a in list {
-        texts.push(match a.fate { .Skip => "T", .Both => "K", .Replace => "R" })
+        texts.push(match a.fate { .Skip => "T", .Both => "K", .Replace => if for_good { "E" } else { "R" } })
         texts.push(a.from.clone())
         texts.push(a.to.clone())
     }
@@ -139,6 +159,8 @@ pub fn copy_result() -> Copied needs { Writer } {
             out.made.push(Trip { from: move from, to: move to })
         } else if what.starts_with("C") {
             out.clashes.push(Trip { from: move from, to: move to })
+        } else if what.starts_with("E") {
+            out.over.push(Trip { from: move from, to: move to })
         } else if what.starts_with("H") {
             out.held.push(Trip { from: move from, to: move to })
         } else {
@@ -183,6 +205,7 @@ pub fn why_not(error: u64) -> str {
         19 => "The drive can't be written to."
         39 | 112 => "The drive is full."
         111 | 206 => "Its path is too long."
+        223 => "Files over 4 GB don't fit on a FAT32 drive."
         161 => "It can't go into or over itself."
         1314 => "Making links needs administrator rights."
         _ => "Windows' error $error."

@@ -28,9 +28,10 @@ enum { KEEP_BOTH = 1, MOVING = 2, PRETEND_FAR = 4 };
 // Where `grew_copy_look` puts its numbers. COUNTED is 1 once the totals are final.
 enum { FILES, FILES_ALL, BYTES, BYTES_ALL, COUNTED, CLASHES, FAILURES, REFUSED, STOPPED, FULL, NUMBERS };
 // What a line of the report is about.
-enum { MADE = L'M', CLASH = L'C', FAILED = L'F', HELD = L'H' };
+enum { MADE = L'M', CLASH = L'C', FAILED = L'F', HELD = L'H', OVER = L'E' };
 // What `grew_copy_again` does with something.
-enum { BOTH = L'K', REPLACE = L'R' };
+// ERASE replaces for good, for drives without a Recycle Bin. The user was told so before choosing it.
+enum { BOTH = L'K', REPLACE = L'R', ERASE = L'E' };
 
 // A folder being copied. It goes once everything in it is done; only then its date is set, because
 // each file put in it changes that.
@@ -54,6 +55,7 @@ typedef struct Job {
     FILETIME written;
     WCHAR *as;  // Another name for the copy, or NULL.
     BOOL hold;  // Leave the copy under its temporary name, next to what it is to replace.
+    BOOL erase; // Replace what has the name, once the copy is complete.
     WCHAR name[];
 } Job;
 
@@ -263,7 +265,7 @@ static Job *new_job(Dir *dir, const WIN32_FIND_DATAW *f) {
     j->tag = f->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? f->dwReserved0 : 0;
     j->written = f->ftLastWriteTime;
     j->as = NULL;
-    j->hold = FALSE;
+    j->hold = j->erase = FALSE;
     memcpy(j->name, f->cFileName, n * sizeof(WCHAR));
     return j;
 }
@@ -285,15 +287,15 @@ static BOOL is_taken(DWORD error) { return error == ERROR_FILE_EXISTS || error =
 // Moves something on the same drive, or gives a complete copy its real name. Another program may be looking at
 // it just then, so it tries for a while. One at a time: two in the same folder get in each other's way, and then
 // 3000 files took 10 seconds instead of 1.
-static DWORD give_name(const WCHAR *temp, const WCHAR *to) {
+static DWORD give_name(const WCHAR *temp, const WCHAR *to, BOOL replace) {
     static SRWLOCK one = SRWLOCK_INIT;
     for (int i = 0;; i++) {
         AcquireSRWLockExclusive(&one);
-        DWORD e = MoveFileExW(temp, to, 0) ? 0 : GetLastError();
+        DWORD e = MoveFileExW(temp, to, replace ? MOVEFILE_REPLACE_EXISTING : 0) ? 0 : GetLastError();
         ReleaseSRWLockExclusive(&one);
         if (!e) return 0;
         // Windows also says "access denied" when a folder has the name.
-        if (e == ERROR_ACCESS_DENIED && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) return ERROR_ALREADY_EXISTS;
+        if (!replace && e == ERROR_ACCESS_DENIED && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) return ERROR_ALREADY_EXISTS;
         if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) || i == 20) return e;
         Sleep(25);
     }
@@ -337,8 +339,9 @@ static DWORD make_sure(const WCHAR *from, const WCHAR *to) {
     return error;
 }
 
-// The last step: the original goes. When that fails its copy goes instead, so there is always one of it.
-static DWORD take_away(const WCHAR *from, const WCHAR *to) {
+// The last step: the original goes. When that fails its copy goes instead, so there is always one of it. The copy
+// stays when it replaced something, because then nothing would be left there.
+static DWORD take_away(const WCHAR *from, const WCHAR *to, BOOL replaced) {
     DWORD error = make_sure(from, to);
     if (!error) {
         // From here on the copy may be the only one, so nothing may take it for half a file any more. Its date
@@ -361,17 +364,24 @@ static DWORD take_away(const WCHAR *from, const WCHAR *to) {
             CloseHandle(h);
         }
     }
-    if (error) drop_temp(to);
+    if (error && !replaced) drop_temp(to);
     return error;
+}
+
+// FAT32 takes files up to 4 GB. Windows would only say that the drive is full.
+static BOOL too_large_for(uint64_t size, const WCHAR *folder) {
+    WCHAR root[MAX_PATH + 1], system[MAX_PATH + 1];
+    if (size <= UINT32_MAX || !GetVolumePathNameW(folder, root, MAX_PATH) || !GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, system, MAX_PATH)) return FALSE;
+    return wcsncmp(system, L"FAT", 3) == 0;
 }
 
 static void copy_file(Job *j) {
     WCHAR *from = join(j->dir->from, j->name), *to = join(j->dir->to, j->as ? j->as : j->name), *temp = NULL;
     Share share = {0};
-    BOOL careful = j->hold || j->size >= CAREFUL_FROM, moved = FALSE;
+    BOOL careful = j->hold || j->erase || j->size >= CAREFUL_FROM, moved = FALSE;
     DWORD first = 0;
     if (moving && !j->dir->away && from && to) {
-        first = pretend_far ? ERROR_NOT_SAME_DEVICE : give_name(from, to);
+        first = pretend_far ? ERROR_NOT_SAME_DEVICE : give_name(from, to, j->erase);
         moved = !first;
         if (first == ERROR_NOT_SAME_DEVICE) first = 0;
     }
@@ -382,7 +392,8 @@ static void copy_file(Job *j) {
     }
     DWORD error = first ? first : from && to && (temp || !careful || moved) ? 0 : ERROR_NOT_ENOUGH_MEMORY;
     // Looked at first, so a large file isn't copied for nothing. `give_name` makes sure.
-    if (!error && !moved && !j->hold && !j->dir->fresh && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) error = ERROR_ALREADY_EXISTS;
+    if (!error && !moved && too_large_for(j->size, j->dir->to)) error = ERROR_FILE_TOO_LARGE;
+    if (!error && !moved && !j->hold && !j->erase && !j->dir->fresh && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) error = ERROR_ALREADY_EXISTS;
     HANDLE original = INVALID_HANDLE_VALUE;
     if (!error && moving && !moved) original = lock_original(from, &error);
     if (moved) InterlockedAdd64(&numbers[BYTES], (LONG64)j->size);
@@ -390,8 +401,8 @@ static void copy_file(Job *j) {
         note_start(temp ? temp : to, j->written);
         if (CopyFileExW(from, temp ? temp : to, on_progress, &share, &stop, COPY_FILE_FAIL_IF_EXISTS | (moving ? COPY_FILE_COPY_SYMLINK : 0))) {
             if (j->hold) note_held(temp);
-            else if (temp && (error = give_name(temp, to))) drop_temp(temp);
-            if (!error && moving) error = take_away(from, to);
+            else if (temp && (error = give_name(temp, to, j->erase))) drop_temp(temp);
+            if (!error && moving) error = take_away(from, to, j->erase);
         } else {
             // Windows takes away what it didn't finish. Never delete `to` here: it may be the user's own file.
             error = GetLastError();
@@ -405,7 +416,9 @@ static void copy_file(Job *j) {
     if (!error) {
         InterlockedIncrement64(&numbers[FILES]);
         if (j->hold) tell(HELD, 0, temp, to);
-        else if (!j->dir->fresh) tell(MADE, 0, from, to);
+        if (j->erase) tell(OVER, 0, from, to);
+        // Taking away a copy wouldn't bring back what it erased, so that isn't offered.
+        if (!j->hold && !(j->erase && !moving) && !j->dir->fresh) tell(MADE, 0, from, to);
     } else {
         InterlockedAdd64(&numbers[BYTES], -(LONG64)share.told);
         if (error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL) {
@@ -474,7 +487,7 @@ static void copy_folder(Job *j) {
     DWORD error = from && to && d ? 0 : ERROR_NOT_ENOUGH_MEMORY;
     BOOL link = IsReparseTagNameSurrogate(j->tag), away = j->dir->away;
     if (!error && moving && !away) {
-        error = pretend_far ? ERROR_NOT_SAME_DEVICE : give_name(from, to);
+        error = pretend_far ? ERROR_NOT_SAME_DEVICE : give_name(from, to, FALSE);
         if (!error) {
             if (!j->dir->fresh) tell(MADE, 0, from, to);
             free(from); free(to); free(d);
@@ -589,7 +602,8 @@ static WCHAR *other_name(const WCHAR *dest, const WCHAR *name, BOOL folder) {
 }
 
 // Puts something in the queue, to be copied into `dest`. `as` is the name it gets, or NULL for its own. With
-// BOTH it gets another one when that is taken, and with REPLACE it waits next to what has the name.
+// BOTH it gets another one when that is taken, with REPLACE it waits next to what has the name, and with ERASE it
+// takes the place of that.
 static void add_one(const WCHAR *path, const WCHAR *dest, const WCHAR *as, WCHAR how) {
     WCHAR *from = lengthen(path), *to = _wcsdup(dest);
     WCHAR *cut = from ? wcsrchr(from, L'\\') : NULL;
@@ -609,9 +623,13 @@ static void add_one(const WCHAR *path, const WCHAR *dest, const WCHAR *as, WCHAR
         error = ERROR_ACCESS_DENIED;
     }
     // What it would replace may be gone by now.
-    if (how == REPLACE && goal && GetFileAttributesW(goal) == INVALID_FILE_ATTRIBUTES) how = 0;
+    if ((how == REPLACE || how == ERASE) && goal && GetFileAttributesW(goal) == INVALID_FILE_ATTRIBUTES) how = 0;
+    if (j && !error && how == ERASE && goal && !grew_item_ok(goal, fence)) {
+        InterlockedIncrement64(&numbers[REFUSED]);
+        error = ERROR_ACCESS_DENIED;
+    }
     // A file can't replace itself, whatever paths lead to it, and folders aren't replaced.
-    if (j && how == REPLACE && (folder || !goal || holds(from, goal))) error = ERROR_BAD_PATHNAME;
+    if (j && !error && (how == REPLACE || how == ERASE) && (folder || !goal || holds(from, goal))) error = ERROR_BAD_PATHNAME;
     if (j && error) { free(j); j = NULL; }
     if (!j) {
         tell(FAILED, error ? error : ERROR_NOT_ENOUGH_MEMORY, path, goal && as ? goal : L"");
@@ -625,6 +643,7 @@ static void add_one(const WCHAR *path, const WCHAR *dest, const WCHAR *as, WCHAR
     if (how == BOTH) j->as = other_name(dest, as ? as : j->name, folder);
     if (as && !j->as) j->as = _wcsdup(as);
     j->hold = how == REPLACE;
+    j->erase = how == ERASE;
     add(j);
     leave(d);
 }
@@ -764,11 +783,49 @@ uint32_t grew_copy_settle(const uint16_t *temp, const uint16_t *to) {
     if (to[0] && (wcsncmp((const WCHAR *)temp, (const WCHAR *)to, n) != 0 || wcschr((const WCHAR *)to + n, L'\\'))) return ERROR_INVALID_PARAMETER;
     WCHAR *from = lengthen((const WCHAR *)temp), *goal = lengthen((const WCHAR *)to);
     DWORD error = from && goal ? 0 : ERROR_NOT_ENOUGH_MEMORY;
-    if (!error && to[0]) error = give_name(from, goal);
+    if (!error && to[0]) error = give_name(from, goal, FALSE);
     if (from && (error || !to[0])) drop_temp(from);
     free(from); free(goal);
     if (InterlockedDecrement(&on_hold) <= 0) close_notes();
     return error;
+}
+
+// Whether files of this folder come and go through OneDrive or something like it.
+static BOOL in_cloud(const WCHAR *folder) {
+    typedef HRESULT (WINAPI *Ask)(const WCHAR *, int, void *, DWORD, DWORD *);
+    static Ask ask;
+    static BOOL looked;
+    if (!looked) {
+        HMODULE m = LoadLibraryExW(L"cldapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (m) ask = (Ask)(void *)GetProcAddress(m, "CfGetSyncRootInfoByPath");
+        looked = TRUE;
+    }
+    int64_t id;  // CF_SYNC_ROOT_INFO_BASIC
+    DWORD got = 0;
+    return ask && SUCCEEDED(ask(folder, 0, &id, sizeof id, &got));
+}
+
+static const WCHAR *without_start(const WCHAR *path) { return wcsncmp(path, L"\\\\?\\", 4) == 0 ? path + 4 : path; }
+
+// Whether this can be done without administrator rights and without the help of a cloud's own program: filling
+// a folder, or with `take` moving something out of its folder. If not, Windows' engine does it, which can ask.
+int32_t grew_copy_able(const uint16_t *path, int32_t take) {
+    const WCHAR *p = (const WCHAR *)path;
+    const DWORD all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE h = CreateFileW(p, take ? DELETE : FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY, all, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | (take ? FILE_FLAG_OPEN_REPARSE_POINT : 0), NULL);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() != ERROR_ACCESS_DENIED;
+    CloseHandle(h);
+    return 1;
+}
+
+int32_t grew_copy_in_cloud(const uint16_t *folder) { return in_cloud(without_start((const WCHAR *)folder)); }
+
+// Whether the drive of a path has a Recycle Bin. Windows keeps none on sticks and memory cards.
+int32_t grew_copy_has_bin(const uint16_t *path) {
+    WCHAR root[] = L"?:\\";
+    root[0] = without_start((const WCHAR *)path)[0];
+    return GetDriveTypeW(root) == DRIVE_FIXED;
 }
 
 // Attributes, size and date of a file, without opening it. Returns 0 when there is none.

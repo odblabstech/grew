@@ -181,6 +181,41 @@ test "moving asks about taken names, and undo brings all back" {
     }
 }
 
+test "without a Recycle Bin replacing is for good, and is told so" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        for (cut, as_far) in [(false, false), (true, false), (true, true)] {
+            let t = std.r#test.TempDir.with_prefix("grew")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let s = prepare(t.path().replace("/", "\\"))?
+            s.as_far = as_far
+            s.no_bin = true
+            let play = s.only_in.clone()
+            let (new, to) = ("$play\\new", "$play\\to")
+            s.put(Clip { paths: all_new(play), cut, dropped: true }, to.clone())
+            settle(mut s)
+            assert s.copier.stage == .Asking && s.copier.no_bin && texts_in(to)? == "old a.txt; old b.txt; old c.txt; new only.txt; old box\\deep.txt; "
+            s.fate_of("a.txt", .Replace)
+            s.fate_of("deep.txt", .Replace)
+            // Somebody has the new one open, so the old one has to stay.
+            let locked = Win.create_file(wide_path("$new\\a.txt"), 0x8000_0000, 0, .None, 3, 0, 0)
+            tell_it(mut s, .GoOn)
+            assert s.copier.stage == .Failing && texts_in(to)? == "old a.txt; old b.txt; old c.txt; new only.txt; new box\\deep.txt; "
+            let _ = Win.close(locked)
+            tell_it(mut s, .TryAgain)
+            assert s.copier.stage == .Asking
+            s.decide_all(.Replace)
+            tell_it(mut s, .GoOn)
+            assert s.work == .Nothing && s.problem.is_empty() && s.done.contains("2 replaced for good") && s.done.contains("2 skipped")
+            assert texts_in(to)? == "new a.txt; old b.txt; old c.txt; new only.txt; new box\\deep.txt; " && (read_folder(to, true) ?? []).len() == 5
+            assert texts_in(new)? == (if cut { "-; new b.txt; new c.txt; -; -; " } else { ALL_NEW })
+            tell_it(mut s, .Undo)
+            // What moved goes home. Copies that erased something stay, or nothing would be left.
+            assert texts_in(new)? == ALL_NEW
+            assert texts_in(to)? == (if cut { "-; old b.txt; old c.txt; -; -; " } else { "new a.txt; old b.txt; old c.txt; -; new box\\deep.txt; " })
+        }
+    }
+}
+
 test "what can't be moved stays, and nothing it would replace is lost" {
     provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
         for as_far in [false, true] {

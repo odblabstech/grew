@@ -63,12 +63,32 @@ from Windows Explorer works too. What you drag out of Grew is copied, unless you
 your PC yet, such as mail attachments, aren't supported.
 
 Undo never replaces or erases anything: what comes back gets a number when its name is taken, and undoing a
-copy moves the copy to the Recycle Bin. It can't bring back a file that you told Windows to replace. The
+copy moves the copy to the Recycle Bin. What you replaced comes back too, except on a drive without a Recycle Bin. The
 steps are forgotten when you close Grew; what you deleted is still in the Recycle Bin then.
 
-Windows itself does the copying and moving: it asks about files with the same name and shows how far a long
-copy is. A copy goes on when you close Grew. Undo in Grew doesn't cover what Windows Explorer did, such as pasting
-there what you cut in Grew.
+Grew copies and moves by itself, several files at a time. On the PC it was made on:
+
+| | Windows' own engine | Grew |
+|---|---|---|
+| Copy 3,000 small files | 17 s | 1 s |
+| Copy a folder with 10,000 files (771 MB) | 31 s | 2.9 s |
+| Copy one file of 2 GB | 1 s | 1 s |
+| Move 3,000 small files on the same drive | 14 s | 1 s |
+
+- When names are taken, everything else goes first. Then one list asks about all of them: skip, keep both or replace.
+  What you replace goes to the Recycle Bin. On a drive without one, such as most USB sticks, it is gone for good, and
+  Grew says so before you choose.
+- What didn't work is listed with the reason, and can be tried again.
+- You can pause and stop. Ctrl+Z takes back what was already done.
+- When you close Grew halfway, it goes on, with a small window that can stop it.
+- When Grew is cut off halfway, the next start moves files that are incomplete to the Recycle Bin. A power cut may
+  leave some that it doesn't know about.
+- To another drive, each original goes only once its copy is complete and written to that drive.
+- Windows' engine still does it where administrator rights are needed, and when you move files out of OneDrive or the like.
+  It also does the deleting.
+
+This is about what you paste or drop in Grew. When you paste or drop somewhere else, such as in Windows Explorer, that
+does the work in its own way, and undo in Grew doesn't cover it.
 
 Renaming never replaces another file. When something is too large for the Recycle Bin, Windows asks before it
 erases it for good. That was tried on Windows 11 with the Recycle Bin's normal settings only.
@@ -85,7 +105,8 @@ What Grew leaves alone:
 It follows links to where they really lead before it decides. Everything else your account may change, Grew can
 change too, including the files that apps keep in AppData.
 
-Moving between drives, and undoing that, hasn't been tried on a PC with two drives yet.
+Copying and moving between drives, USB sticks included, and undoing that, hasn't been tried on real ones yet: the PC
+Grew is made on has one drive. Use files you have elsewhere too when you try it.
 
 To try things out safely, put an empty file called `grew-test-folder.txt` in a folder and run
 `grew --test-changes FOLDER`. Grew then changes things only in that folder.

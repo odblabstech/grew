@@ -57,7 +57,9 @@ priv const LONGEST_PATH: u64 = 259
 
 @derive(Copy, Eq)
 pub enum Work {
-    Nothing, Delete, Copy, Move, Uncopy, PutBack
+    Nothing, Delete, Copy, Move, Uncopy
+    /// Moving things home from another drive, or into the half that stayed there.
+    PutBack
     /// Clearing away what a copy left half done when it was cut off.
     Tidy
 }
@@ -444,17 +446,6 @@ pub fn bring_home(trips: Vec<Trip>, join: bool, only_in: str) -> Undone needs { 
         "Only ${placed.len()} of $all could be put back."
     }
     Undone { placed: move placed, renamed, problem: move problem, far: move far }
-}
-
-/// Starts moving things back to another drive, which takes as long as copying them. Each goes from `from`
-/// to `to`, which `put_back` worked out. False when it couldn't start.
-pub fn start_far(trips: Vec<Trip>, only_in: str) -> bool needs { Writer } {
-    let list: Vec<str> = []
-    for t in trips {
-        list.push(t.from.clone())
-        list.push(t.to.clone())
-    }
-    !list.is_empty() && begin(4, list, "", only_in, KEEP_BOTH)
 }
 
 /// The name with the first number that is free: `photo (2).jpg`.

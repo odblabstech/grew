@@ -65,6 +65,9 @@ pub struct Copier {
     held: Vec<Trip> = []
     failed: Vec<Left> = []
     clashes: Vec<Clash> = []
+    /// The drive has no Recycle Bin, so what is replaced there is gone for good; and how many were.
+    no_bin: bool = false
+    over: u64 = 0
     /// Where what was replaced went.
     replaced: Vec<Trip> = []
     skipped: u64 = 0
@@ -93,15 +96,12 @@ pub fn time_left(part: f32, spent_ns: u64) -> str {
     if left < 60 { "$left s left" } else if left < 5400 { "${(left + 30) / 60} min left" } else { "${(left + 1800) / 3600} h left" }
 }
 
-/// Whether Grew copies and moves by itself, instead of Windows' engine.
-pub fn State.copies_itself(s: State) -> bool { is_test(s.only_in) }
-
 /// Starts copying or moving into a folder. Returns why it couldn't, or empty.
 pub fn State.begin_own(mut s: State, clip: Clip, folder: str) -> str needs { Win, Writer } {
     let number = if clip.cut && !clip.dropped { s.clip_number } else { 0 }
     let (roots, problem): (Vec<str>, str) = if clip.cut { start_move(clip.paths, folder, s.as_far, s.only_in) } else { ([], start_copy(clip.paths, folder, s.only_in)) }
     if problem.is_empty() {
-        s.copier = Copier { stage: .Running, on: true, work: if clip.cut { .Move } else { .Copy }, clip: number, roots: move roots, to: folder.clone(), began: std.perf.now_ns() }
+        s.copier = Copier { stage: .Running, on: true, work: if clip.cut { .Move } else { .Copy }, clip: number, roots: move roots, to: folder.clone(), no_bin: s.no_bin || !has_bin(folder), began: std.perf.now_ns() }
     }
     move problem
 }
@@ -114,8 +114,9 @@ pub fn State.begin_home(mut s: State, far: Vec<Trip>) -> bool needs { Win, Write
         list.push(Again { from: t.from.clone(), to: t.to.clone(), fate: .Skip })
         roots.push(t.from.clone())
     }
-    if list.is_empty() || !move_again(list, s.as_far, s.only_in) { return false }
-    s.copier = Copier { stage: .Running, on: true, work: .PutBack, roots: move roots, to: folder_of(far[0].to), began: std.perf.now_ns() }
+    if list.is_empty() || !move_again(list, false, s.as_far, s.only_in) { return false }
+    let to = folder_of(far[0].to)
+    s.copier = Copier { stage: .Running, on: true, work: .PutBack, roots: move roots, no_bin: s.no_bin || !has_bin(to), to: move to, began: std.perf.now_ns() }
     true
 }
 
@@ -156,6 +157,7 @@ pub fn State.follow_copy(mut s: State) -> bool needs { Win, Writer, std.sys.Cloc
 /// Adds up what one go did.
 pub fn Copier.take_in(mut c: Copier, now: Copying, move did: Copied) {
     c.files += now.files
+    c.over += did.over.len()
     c.refused = c.refused || now.refused > 0
     c.stopped = c.stopped || now.stopped
     c.full = c.full || now.full
@@ -186,8 +188,8 @@ priv fn State.date_clashes(mut s: State) needs { Win, std.sys.Clock } {
         c.old_changed = old_changed
         c.when = if changed == 0 { "" } else { local_time(changed.to_u64()) }
         c.old_when = if old_changed == 0 { "" } else { local_time(old_changed.to_u64()) }
-        // What is replaced goes to the Recycle Bin, so it has to fit there.
-        let fits = std.sys.utf8_to_utf16_nul(c.to).len() - 1 <= LONGEST_FOR_BIN
+        // What is replaced goes to the Recycle Bin, if there is one, so it has to fit there.
+        let fits = s.copier.no_bin || std.sys.utf8_to_utf16_nul(c.to).len() - 1 <= LONGEST_FOR_BIN
         c.can_replace = !c.is_folder && !c.old_is_folder && fits && stays(c.to, s.only_in).is_empty()
     }
 }
@@ -278,7 +280,7 @@ priv fn State.next_stage(mut s: State) -> bool {
 priv fn State.next_go(mut s: State, list: Vec<Again>) needs { Win, Writer } {
     let moves = s.copier.work != .Copy
     if moves { for a in list { s.copier.late.push(a.from.clone()) } }
-    if !list.is_empty() && (if moves { move_again(list, s.as_far, s.only_in) } else { copy_again(list, s.only_in) }) {
+    if !list.is_empty() && (if moves { move_again(list, s.copier.no_bin, s.as_far, s.only_in) } else { copy_again(list, s.copier.no_bin, s.only_in) }) {
         s.copier.stage = .Running
         s.copier.began = std.perf.now_ns()
         s.copier.rested = 0
@@ -296,7 +298,7 @@ pub fn State.answer_clashes(mut s: State, none: bool) needs { Win, Writer } {
     for c in std.mem.take(mut s.copier.clashes) {
         if none || c.fate == .Skip { s.copier.skipped += 1 } else { list.push(Again { from: c.from.clone(), to: c.to.clone(), fate: c.fate }) }
     }
-    if s.copier.work == .Copy {
+    if s.copier.work == .Copy || s.copier.no_bin {
         s.next_go(list)
         return
     }
@@ -373,9 +375,9 @@ pub fn Copier.tidy_up(c: Copier) needs { Win, Writer } {
 
 /// How the whole copy or move went: what was done, or what the problem is.
 pub fn copy_words(c: Copier, paths: Vec<str>, here: str, in_test: bool) -> (str, str) {
-    let some = !c.made.is_empty()
+    let some = !c.made.is_empty() || c.over > 0
     let done = if c.work == .Copy { "copied" } else { "moved" }
-    let back = if some { " Ctrl+Z takes back what was." } else { "" }
+    let back = if !c.made.is_empty() { " Ctrl+Z takes back what was." } else { "" }
     if c.refused { return ("", if in_test { "Stopped: something would have changed outside the test folder." } else { "Stopped: something would have changed in a folder that Grew leaves alone." }) }
     if c.full { return ("", "The drive is full, so not everything was $done.$back") }
     if c.stopped { return ("", "Stopped before everything was $done.$back") }
@@ -385,6 +387,7 @@ pub fn copy_words(c: Copier, paths: Vec<str>, here: str, in_test: bool) -> (str,
     if !some { return ("Nothing was $done.", "") }
     let extra = ""
     if !c.replaced.is_empty() { extra.push(" ${grouped(c.replaced.len())} replaced; Ctrl+Z brings the old ${if c.replaced.len() == 1 { "one" } else { "ones" }} back.") }
+    if c.over > 0 { extra.push(" ${grouped(c.over)} replaced for good.") }
     if c.skipped > 0 { extra.push(" ${grouped(c.skipped)} skipped.") }
     ("$did ${what(paths)} $here.$extra", "")
 }
@@ -481,7 +484,7 @@ priv fn draw_clashes(c: Copier, l: Look, mut v: ui.View<Msg>) {
     let n = c.clashes.len()
     let to = shorten(name_of(c.to), 30)
     draw_panel(l, mut v, "clashes", if n == 1 { "One name is already taken in $to" } else { "${grouped(n)} names are already taken in $to" }, .LeaveOut) { mut v =>
-        v.text("rest", "Everything else is ${if c.work == .Copy { "copied" } else { "moved" }}. What you replace goes to the Recycle Bin.", l.muted)
+        v.text("rest", "Everything else is ${if c.work == .Copy { "copied" } else { "moved" }}. ${if c.no_bin { "This drive has no Recycle Bin: what you replace is gone for good." } else { "What you replace goes to the Recycle Bin." }}", l.muted)
         v.row("heads", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.text_box("name", "", .Fill, .Hug, l.small)
             v.text_box("new", "New", .Fixed(FACT_WIDTH), .Hug, l.small)
@@ -579,6 +582,13 @@ pub fn State.clear_leftovers(mut s: State) needs { Win, Writer } {
     for p in all { if !fenced(folder_of(p), s.only_in).is_empty() { mine.push(p.clone()) } }
     // Others are left for a window that may change them.
     if !all.is_empty() && mine.len() < all.len() { return }
+    // Without a Recycle Bin only what Grew itself made under a temporary name can go.
+    let (bin, stuck): (Vec<str>, Vec<str>) = ([], [])
+    for p in mine {
+        if has_bin(p) { bin.push(p.clone()) } else if settle_copy(p, "") != 0 { stuck.push(p.clone()) }
+    }
+    if !stuck.is_empty() { s.problem = "Copying or moving was cut off earlier, and ${what(stuck)} may be incomplete." }
+    mine = move bin
     if !mine.is_empty() {
         let problem = start_delete(mine, s.only_in)
         if !problem.is_empty() {
