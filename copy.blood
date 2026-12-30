@@ -1,0 +1,75 @@
+/// Grew's own copying, several files at a time; see `copy.c`. The window doesn't use it yet: it still
+/// copies with Windows' engine, through `start_paste`.
+namespace grew
+
+/// Give copies another name when theirs is taken.
+priv const OTHER_NAMES: i32 = 1
+/// How many files at once. 8 was no faster and took more processor time.
+priv const THREADS: i32 = 4
+
+/// How a copy is going. The totals still grow until `counted`.
+@derive(Copy)
+pub struct Copying {
+    ended: bool, files: u64, all_files: u64, bytes: u64, all_bytes: u64, counted: bool
+    clashes: u64, failures: u64, refused: u64, stopped: bool, full: bool
+}
+
+/// Something that wasn't copied. `error` is Windows' number.
+pub struct Left { from: str, to: str, error: u64 }
+
+/// What a copy did: what it made, what has a name that was taken, and what didn't work. A folder it made
+/// counts once, without what is in it.
+pub struct Copied { made: Vec<Trip> = [], clashes: Vec<Trip> = [], failed: Vec<Left> = [] }
+
+/// Starts copying into `folder`. Returns why it couldn't, or empty. It never replaces anything.
+pub fn start_copy(paths: Vec<str>, folder: str, only_in: str) -> str needs { Win, Writer } {
+    let to = fenced(folder, only_in)
+    if to.is_empty() { return refused(only_in) }
+    if paths.is_empty() { return "There are no files here to copy." }
+    let beside = false
+    for p in paths {
+        if !is_there(p) { return "${name_of(p)} isn't there any more." }
+        beside = beside || real_path(folder_of(p)) == to
+        let real = real_path(p)
+        if !real.is_empty() && (to == real || to.starts_with("$real\\")) { return "${name_of(p)} can't go into itself." }
+    }
+    let list = path_list(paths)
+    let dest = std.sys.utf8_to_utf16_nul(to)
+    let fence = std.sys.utf8_to_utf16_nul(only_in)
+    let started = Writer.copy_start(list, list.len().to_u32(), dest, (dest.len() - 1).to_u32(), fence, (fence.len() - 1).to_u32(), if beside { OTHER_NAMES } else { 0 }, THREADS)
+    if started != 0 { "" } else { "Copying couldn't start." }
+}
+
+/// How the copy is going. Its end is told only once.
+pub fn look_at_copy() -> Copying needs { Writer } {
+    let n = Vec.filled<u64>(10, 0)
+    let state = Writer.copy_look(mut n)
+    Copying {
+        ended: state != 1, files: n[0], all_files: n[1], bytes: n[2], all_bytes: n[3], counted: n[4] > 0
+        clashes: n[5], failures: n[6], refused: n[7], stopped: n[8] > 0, full: n[9] > 0
+    }
+}
+
+/// What the copy that just ended did.
+pub fn copy_result() -> Copied needs { Writer } {
+    let none = Vec.filled<u16>(1, 0)
+    let need = Writer.copy_report(mut none, 0)
+    let out = Copied {}
+    if need == 0 { return move out }
+    let list = Vec.filled<u16>(need.to_u64(), 0)
+    let _ = Writer.copy_report(mut list, need)
+    let texts = split_list(list, need.to_u64())
+    let i: u64 = 0
+    while i + 2 < texts.len() {
+        let (what, from, to) = (texts[i].clone(), texts[i + 1].clone(), texts[i + 2].clone())
+        i += 3
+        if what.starts_with("M") {
+            out.made.push(Trip { from: move from, to: move to })
+        } else if what.starts_with("C") {
+            out.clashes.push(Trip { from: move from, to: move to })
+        } else {
+            out.failed.push(Left { from: move from, to: move to, error: std.num.parse_u64(what[1..]) ?? 0 })
+        }
+    }
+    move out
+}

@@ -16,6 +16,15 @@ pub shareable extern service Writer {
     ) -> i32 = "grew_change"
     fn change_state(@ptr mut counts: [u32]) -> i32 = "grew_change_state"
     fn change_story(@ptr mut out: [u16], room: u32) -> u32 = "grew_change_story"
+    /// Grew's own copying; see `copy.c`. It never replaces anything.
+    fn copy_start(
+        @ptr list: [u16], list_units: u32, @ptr dest: [u16], dest_units: u32,
+        @ptr only_in: [u16], only_in_units: u32, options: i32, threads: i32,
+    ) -> i32 = "grew_copy_start"
+    fn copy_look(@ptr mut numbers: [u64]) -> i32 = "grew_copy_look"
+    fn copy_pause(on: i32) -> () = "grew_copy_pause"
+    fn copy_stop() -> () = "grew_copy_stop"
+    fn copy_report(@ptr mut out: [u16], room: u32) -> u32 = "grew_copy_report"
     /// Works only on an empty folder.
     fn remove_folder(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
     /// Erases a file for good. Only `forget_in_bin` may use it.
@@ -221,7 +230,7 @@ priv fn is_mark(real: str, only_in: str) -> bool { real.lower() == join_path(onl
 priv fn units(text: str) -> u64 { std.sys.utf8_to_utf16_nul(text).len() - 1 }
 
 /// Paths as Windows takes them, each with a NUL behind it.
-priv fn path_list(paths: Vec<str>) -> Vec<u16> {
+pub fn path_list(paths: Vec<str>) -> Vec<u16> {
     let out: Vec<u16> = []
     for p in paths { for u in std.sys.utf8_to_utf16_nul(p) { out.push(u) } }
     move out
@@ -313,7 +322,7 @@ pub fn read_clipboard() -> Clip needs { Win } {
 }
 
 /// Takes apart the first `n` units of a list of texts that each end with a NUL.
-priv fn split_list(list: Vec<u16>, n: u64) -> Vec<str> {
+pub fn split_list(list: Vec<u16>, n: u64) -> Vec<str> {
     let out: Vec<str> = []
     let bytes: Vec<u8> = []
     for i in 0..n {

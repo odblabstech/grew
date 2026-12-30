@@ -1,0 +1,99 @@
+/// Grew's own copying: nothing is replaced, nothing gets out of the test folder, and nothing is lost silently.
+namespace grew
+
+/// Waits for the copy to finish, for ten seconds at most.
+priv fn wait_copy() -> Copying needs { Writer, std.sys.Clock } {
+    let now = look_at_copy()
+    for _ in 0..1000 {
+        if now.ended { return now }
+        std.time.sleep(std.time.millis(10))
+        now = look_at_copy()
+    }
+    Writer.copy_stop()
+    now
+}
+
+/// A test folder `play` with something to copy, next to a folder `real` that must never change.
+priv fn build_copy(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for f in ["play\\box\\sub", "play\\to", "real\\deep"] { std.sys.Fs.make_dir_all("$dir\\$f")? }
+    for f in ["play\\$TEST_MARK", "play\\a.txt", "play\\box\\one.txt", "play\\box\\sub\\two.txt", "real\\keep.txt", "real\\deep\\keep.txt"] {
+        std.sys.write_text("$dir\\$f", f)?
+    }
+    let _ = std.sys.Process.run(std.sys.Command.win_shell("C:\\Windows\\System32\\cmd.exe", "mklink /J \"$dir\\play\\box\\link\" \"$dir\\real\""))?
+}
+
+test "own copying takes folders whole, and links as links" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build_copy(dir)?
+        let play = test_folder("$dir\\play")
+        let to = "$play\\to"
+        assert start_copy(["$play\\box", "$play\\a.txt"], to, play).is_empty()
+        let end = wait_copy()
+        assert end.ended && end.counted && !end.stopped && end.files == 3 && end.all_files == 3 && end.bytes == end.all_bytes
+        assert end.clashes == 0 && end.failures == 0 && end.refused == 0
+        assert std.sys.Fs.read_text("$to\\box\\sub\\two.txt")? == "play\\box\\sub\\two.txt" && is_there("$play\\box\\sub\\two.txt")
+        // The link leads to the same place, and what is there wasn't copied.
+        assert real_path("$to\\box\\link") == real_path("$dir\\real")
+        // What it made can be undone: each thing once, not every file in the folder.
+        let r = copy_result()
+        assert r.made.len() == 2 && r.clashes.is_empty() && r.failed.is_empty()
+        for trip in r.made { assert trip.to == "$to\\box" || trip.to == "$to\\a.txt" }
+    }
+}
+
+test "own copying never replaces anything" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build_copy(dir)?
+        let play = test_folder("$dir\\play")
+        let to = "$play\\to"
+        std.sys.Fs.make_dir_all("$to\\box\\one.txt")?
+        std.sys.write_text("$to\\a.txt", "old")?
+        std.sys.write_text("$play\\large.bin", "x".repeat(2_000_000))?
+        std.sys.write_text("$to\\large.bin", "old")?
+        assert start_copy(["$play\\box", "$play\\a.txt", "$play\\large.bin"], to, play).is_empty()
+        let end = wait_copy()
+        // A file, a large file, and a file whose name a folder has. The rest of the folder joins.
+        assert end.clashes == 3 && end.failures == 0 && end.files == 1
+        assert std.sys.Fs.read_text("$to\\a.txt")? == "old" && std.sys.Fs.read_text("$to\\large.bin")? == "old"
+        assert is_there("$to\\box\\sub\\two.txt")
+        assert (read_folder(to, true) ?? []).len() == 3
+        let r = copy_result()
+        assert r.clashes.len() == 3 && r.made.len() == 2
+
+        // Next to the original a copy gets another name.
+        for _ in 0..2 {
+            assert start_copy(["$play\\a.txt"], play, play).is_empty()
+            assert wait_copy().files == 1
+        }
+        assert std.sys.Fs.read_text("$play\\a - Copy.txt")? == "play\\a.txt" && is_there("$play\\a - Copy (2).txt")
+    }
+}
+
+test "own copying stays in the test folder" {
+    provide { std.sys.Host, Win, Writer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        build_copy(dir)?
+        let play = test_folder("$dir\\play")
+        for folder in ["$dir\\real", "$play\\box\\link", "$play\\box\\link\\deep", "$play\\..\\real", dir.clone(), "C:\\Windows", ""] {
+            assert !start_copy(["$play\\a.txt"], folder, play).is_empty()
+        }
+        assert !start_copy(["$play\\a.txt"], "$play\\to", "").is_empty()
+        assert start_copy(["$play\\box"], "$play\\box\\sub", play).contains("itself")
+        assert start_copy(["$play\\gone.txt"], "$play\\to", play).contains("any more")
+        // A folder called `link` would join the link of that name, which leads outside.
+        std.sys.Fs.make_dir_all("$play\\to\\link")?
+        std.sys.write_text("$play\\to\\link\\new.txt", "new")?
+        assert start_copy(["$play\\to\\link"], "$play\\box", play).is_empty()
+        let end = wait_copy()
+        assert end.refused == 1 && end.files == 0
+        assert (read_folder("$dir\\real", true) ?? []).len() == 2
+    }
+}
