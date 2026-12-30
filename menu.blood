@@ -14,6 +14,9 @@ priv const LIST_MARGIN: f32 = 18.0
 pub enum Choice {
     Open, OpenWith, Reveal, Explorer, Cut, Copy, Paste, Rename, Delete
     NewFolder, Undo, Icons, Hidden, Reload, CopyPath, Properties
+    Favourite
+    /// For a folder of the sidebar: open it, and move it up or down among the favourites.
+    Visit, Higher, Lower
 }
 
 pub struct MenuItem {
@@ -33,6 +36,8 @@ pub struct Menu {
     y: f32 = 0.0
     /// The item chosen with the arrow keys.
     at: Option<u64> = .None
+    /// The folder of the sidebar it is for. Empty when it is for the list.
+    about: str = ""
 }
 
 pub fn Menu.is_open(m: Menu) -> bool { !m.items.is_empty() }
@@ -45,6 +50,23 @@ pub fn Menu.step(mut m: Menu, down: bool) {
         .None => if down { 0 } else { n - 1 }
         .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n }
     })
+}
+
+/// Marks a folder as a favourite, or takes the mark away.
+priv fn favourite_item(s: State, path: str) -> MenuItem {
+    let on = s.favourite_at(path).is_some()
+    MenuItem { choice: .Favourite, label: if on { "Remove from favourites" } else { "Add to favourites" }, icon: if on { "star.fill" } else { "star" } }
+}
+
+/// What there is to do with a folder of the sidebar.
+pub fn side_menu_items(s: State, path: str) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = [MenuItem { choice: .Visit, label: "Open", icon: "folder" }]
+    if s.favourite_at(path) is .Some(i) {
+        if i > 0 { out.push(MenuItem { choice: .Higher, label: "Move up", icon: "arrow.up", group: true }) }
+        if i + 1 < s.favourites.len() { out.push(MenuItem { choice: .Lower, label: "Move down", icon: "arrow.down", group: i == 0 }) }
+    }
+    out.push(favourite_item(s, path))
+    move out
 }
 
 /// What there is to do with the picked lines, or with the open folder when `on_line` is false.
@@ -65,6 +87,7 @@ pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
         out.push(MenuItem { choice: .Icons, label: if s.tiles { "Show as a list" } else { "Show as icons" }, key: "Alt+I", icon: if s.tiles { "list.bullet" } else { TILES_ICON } })
         out.push(MenuItem { choice: .Hidden, label: if s.show_hidden { "Hide hidden files" } else { "Show hidden files" }, key: "Ctrl+H", icon: if s.show_hidden { "eye.slash" } else { "eye" } })
         out.push(MenuItem { choice: .Explorer, label: "Open in Windows Explorer", icon: "arrow.up.right.square", group: true })
+        out.push(favourite_item(s, s.place))
         out.push(MenuItem { choice: .CopyPath, label: "Copy path", icon: "link" })
         out.push(MenuItem { choice: .Properties, label: "Properties", icon: "info.circle" })
         return move out
@@ -78,6 +101,7 @@ pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
         }
         if s.anywhere() { out.push(MenuItem { choice: .Reveal, label: "Show in its folder", icon: "folder" }) }
         out.push(MenuItem { choice: .Explorer, label: "Show in Windows Explorer", icon: "arrow.up.right.square" })
+        for i in 0..s.things.len() { if s.things[i].picked && s.things[i].is_folder { out.push(favourite_item(s, s.path_of(i))) } }
     }
     if change {
         out.push(MenuItem { choice: .Cut, label: "Cut", key: "Ctrl+X", icon: CUT_ICON, group: true })

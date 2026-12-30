@@ -128,7 +128,12 @@ pub fn State.folder_at(s: State, target: Target) -> str {
         .Nowhere => ""
         .Here => s.place.clone()
         .Line(i) => s.path_of(i.to_u64())
-        .Side(i) => s.places[i.to_u64()].path.clone()
+        .Side(i) => {
+            // Dropping on a favourite that isn't there does nothing.
+            let k = i.to_u64()
+            if k >= s.places.len() && k - s.places.len() < s.favourites.len() { if s.favourites[k - s.places.len()].missing() { return "" } }
+            s.side_path(k)
+        }
         .Crumb(i) => crumb_path(s.place, i.to_u64())
     }
 }

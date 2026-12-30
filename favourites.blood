@@ -1,0 +1,224 @@
+/// The folders the user marked as favourites: the list, the file it is kept in, and how it keeps up when they
+/// get another name or place. Marking one changes nothing about the folder itself.
+namespace grew
+
+/// One path on each line, in the user's order.
+priv const FAVOURITES: str = "favourites.txt"
+
+pub struct Favourite {
+    path: str
+    /// What the sidebar calls it, and a folder above it when another favourite has the same name.
+    name: str
+    above: str = ""
+    /// It was looked for and isn't there.
+    gone: bool = false
+    /// Its drive isn't there now.
+    away: bool = false
+}
+
+pub fn Favourite.missing(f: Favourite) -> bool { f.gone || f.away }
+
+priv fn same_path(a: str, b: str) -> bool { a.lower() == b.lower() }
+
+/// `C:\Users` or `\\server\share`. The file can be changed by hand, so anything may be in it.
+priv fn is_path(text: str) -> bool {
+    let b: [u8] = text
+    if text.starts_with("\\\\") { return b.len() > 2 }
+    b.len() >= 2 && b[1] == ':' && ((b[0] >= 'A' && b[0] <= 'Z') || (b[0] >= 'a' && b[0] <= 'z'))
+}
+
+/// The drive of a path, such as `C:`, or empty for a network folder.
+priv fn drive_of(path: str) -> str { if is_path(path) && !path.starts_with("\\\\") { path[0..2].upper() } else { "" } }
+
+/// The kept paths, or `.None` when they are there but can't be read. Then nothing may be saved over them.
+pub fn read_favourites(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let file = "$dir\\$FAVOURITES"
+    if stamp(file) == 0 { return .Some([]) }
+    let .Some(text) = (try std.sys.Fs.read_text(file)).ok() else { return .None }
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let path = std.text.trim(line).clone()
+        while path.ends_with("\\") { path = path[0..path.len() - 1].clone() }
+        if !is_path(path) { continue }
+        let known = false
+        for p in out { known = known || same_path(p, path) }
+        if !known { out.push(move path) }
+    }
+    .Some(move out)
+}
+
+priv fn keep_favourites(dir: str, paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let text = ""
+    for p in paths {
+        text.push(p)
+        text.push("\r\n")
+    }
+    // It fails when the folder is there already.
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    (try std.sys.Fs.write_atomic("$dir\\$FAVOURITES", std.bytes.of_str(text))).is_ok()
+}
+
+/// The folder so many steps above a path, by its name, or empty.
+priv fn name_above(path: str, steps: u64) -> str {
+    let at = path.clone()
+    for _ in 0..steps { at = folder_of(at) }
+    name_of(at)
+}
+
+/// Gives each path its name. Those with the same one also get the nearest folder above that tells them apart.
+pub fn name_favourites(paths: Vec<str>) -> Vec<Favourite> {
+    let out: Vec<Favourite> = []
+    for p in paths { out.push(Favourite { path: p.clone(), name: if folder_of(p).is_empty() { "Drive $p" } else { name_of(p) } }) }
+    for i in 0..paths.len() {
+        let twins: Vec<u64> = []
+        for k in 0..paths.len() { if k != i && same_path(out[k].name, out[i].name) { twins.push(k) } }
+        if twins.is_empty() { continue }
+        let steps: u64 = 1
+        loop {
+            let mine = name_above(paths[i], steps)
+            // One of them is higher up than this goes, so its own folder has to do.
+            if mine.is_empty() {
+                out[i].above = name_above(paths[i], 1)
+                break
+            }
+            let apart = true
+            for k in twins { apart = apart && !same_path(name_above(paths[k], steps), mine) }
+            if apart {
+                out[i].above = move mine
+                break
+            }
+            steps += 1
+        }
+    }
+    move out
+}
+
+/// Where a path is after `t` moved it or a folder above it, or `.None` when that didn't concern it.
+pub fn moved_path(path: str, t: Trip) -> Option<str> {
+    if same_path(path, t.from) { return .Some(t.to.clone()) }
+    if !path.lower().starts_with("${t.from.lower()}\\") { return .None }
+    let out = t.to.clone()
+    let parts = path.split("\\")
+    for i in t.from.split("\\").len()..parts.len() { out = join_path(out, parts[i]) }
+    .Some(move out)
+}
+
+/// Which favourite a folder is, if it is one.
+pub fn State.favourite_at(s: State, path: str) -> Option<u64> {
+    for i in 0..s.favourites.len() { if same_path(s.favourites[i].path, path) { return .Some(i) } }
+    .None
+}
+
+/// Shows these as the favourites.
+priv fn State.set_favourites(mut s: State, paths: Vec<str>) needs { Win } {
+    s.favourites = name_favourites(paths)
+    s.look_for_favourites()
+    s.scroll_side(0.0)
+    s.news = true
+}
+
+/// Reads the list again: another window of Grew may have changed it. False when it can't be read.
+pub fn State.load_favourites(mut s: State) -> bool needs { Win, std.sys.Fs } {
+    s.favourites_stamp = stamp("${s.dir}\\$FAVOURITES")
+    let .Some(paths) = read_favourites(s.dir) else { return false }
+    s.set_favourites(paths)
+    true
+}
+
+/// Takes in what another window changed.
+pub fn State.follow_favourites(mut s: State) needs { Win, std.sys.Fs } {
+    if stamp("${s.dir}\\$FAVOURITES") != s.favourites_stamp { let _ = s.load_favourites() }
+    let drives = Win.drives()
+    if drives == s.drives { return }
+    // A USB stick came or went.
+    s.drives = drives
+    s.look_for_favourites()
+}
+
+/// Notes which are missing. Only C: and the drive of the open folder are asked: another one may be asleep or on a
+/// network, and the window would have to wait for it.
+pub fn State.look_for_favourites(mut s: State) needs { Win } {
+    if s.favourites.is_empty() { return }
+    let drives = Win.drives()
+    let here = drive_of(s.place)
+    for f in mut s.favourites {
+        let before = f.missing()
+        let drive = drive_of(f.path)
+        if drive.is_empty() { continue }
+        f.away = drives & (1u32 << (drive.byte(0) - 'A').to_u32()) == 0
+        if f.away { f.gone = false } else if drive == DRIVE || drive == here { f.gone = !is_there("${f.path}\\") }
+        if f.missing() != before { s.news = true }
+    }
+}
+
+priv fn State.favourite_paths(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.favourites { out.push(f.path.clone()) }
+    move out
+}
+
+/// Saves and shows a changed list.
+priv fn State.save_favourites(mut s: State, paths: Vec<str>) -> bool needs { Win, std.sys.Fs } {
+    if !keep_favourites(s.dir, paths) {
+        s.problem = "Your favourites couldn't be saved."
+        return false
+    }
+    s.favourites_stamp = stamp("${s.dir}\\$FAVOURITES")
+    s.set_favourites(paths)
+    true
+}
+
+/// Marks a folder as a favourite, or takes the mark away.
+pub fn State.mark_favourite(mut s: State, path: str) needs { Win, std.sys.Fs } {
+    if path.is_empty() { return }
+    // The star says what the click means, also when another window was quicker.
+    let add = s.favourite_at(path).is_none()
+    if !s.load_favourites() {
+        s.problem = "Your favourites couldn't be read, so nothing was changed."
+        return
+    }
+    let paths: Vec<str> = []
+    for p in s.favourite_paths() { if !same_path(p, path) { paths.push(p.clone()) } }
+    if add { paths.push(path.clone()) }
+    if !s.save_favourites(paths) { return }
+    s.problem = ""
+    let name = if folder_of(path).is_empty() { "Drive $path" } else { shorten(name_of(path), 40) }
+    s.done = if add { "$name is a favourite now." } else { "$name isn't a favourite any more. The folder is still there." }
+    if add { s.reveal_favourite(s.favourites.len() - 1) }
+}
+
+/// Moves a favourite one place up or down.
+pub fn State.shift_favourite(mut s: State, path: str, up: bool) needs { Win, std.sys.Fs } {
+    if !s.load_favourites() {
+        s.problem = "Your favourites couldn't be read, so nothing was changed."
+        return
+    }
+    let .Some(i) = s.favourite_at(path) else { return }
+    if up && i == 0 || !up && i + 1 >= s.favourites.len() { return }
+    let to = if up { i - 1 } else { i + 1 }
+    let paths = s.favourite_paths()
+    let other = paths[to].clone()
+    paths[to] = paths[i].clone()
+    paths[i] = move other
+    if s.save_favourites(paths) { s.reveal_favourite(to) }
+}
+
+/// Favourites go along when Grew renames or moves them, or a folder above them.
+pub fn State.move_favourites(mut s: State, trips: Vec<Trip>) needs { Win, std.sys.Fs } {
+    let concerned = false
+    for f in s.favourites { for t in trips { concerned = concerned || moved_path(f.path, t).is_some() } }
+    if !concerned || !s.load_favourites() { return }
+    let paths = s.favourite_paths()
+    let changed = false
+    for t in trips {
+        // Part of it stayed where it was. Only another spelling of the same name is there under the old one too.
+        if !same_path(t.from, t.to) && is_there(t.from) { continue }
+        for i in 0..paths.len() {
+            if moved_path(paths[i], t) is .Some(to) {
+                paths[i] = move to
+                changed = true
+            }
+        }
+    }
+    if changed { let _ = s.save_favourites(paths) }
+}

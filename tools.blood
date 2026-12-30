@@ -51,19 +51,23 @@ pub struct Tool {
     lit: Option<bool> = .None
     /// Drawn softer than the others.
     quiet: bool = false
+    /// Its colour, when that says something.
+    ink: Option<ui.Color> = .None
+    /// How high it is.
+    side: f32 = TOOL
 }
 
 /// A button with only an icon.
 pub fn tool(s: State, l: Look, mut v: ui.View<Msg>, key: str, t: Tool, move msg: Msg) {
-    draw_tool(s, l, mut v, key, t, TOOL, "", move msg)
+    draw_tool(s, l, mut v, key, t, t.side, "", move msg)
 }
 
 /// A tool of this width, with words next to its icon unless there are none.
 priv fn draw_tool(s: State, l: Look, mut v: ui.View<Msg>, key: str, t: Tool, width: f32, words: str, move msg: Msg) {
     let ground = l.t.bg
     let lit = t.lit == .Some(true)
-    let ink = if t.off { ui.Color.over_srgb(ground, l.t.text, 0.28) } else if t.quiet || t.lit == .Some(false) { l.t.muted } else { l.t.text }
-    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(TOOL) }) { mut v =>
+    let ink = if t.off { ui.Color.over_srgb(ground, l.t.text, 0.28) } else if t.ink is .Some(own) { own } else if t.quiet || t.lit == .Some(false) { l.t.muted } else { l.t.text }
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(t.side) }) { mut v =>
         if t.off {
             let _ = move msg
             v.spacer("action", .Fill, .Fill)

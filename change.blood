@@ -392,8 +392,9 @@ priv fn make_missing(folder: str, only_in: str) -> bool needs { Win, Writer } {
 
 /// How undoing went: where things are now, how many had to take another name, and what there is to say
 /// when not everything is back.
-/// `far` is still to be moved, because it is on another drive or joins a folder that is there again.
-pub struct Undone { placed: Vec<str> = [], renamed: u64 = 0, problem: str = "", far: Vec<Trip> = [] }
+/// `far` is still to be moved, because it is on another drive or joins a folder that is there again. `went` says from
+/// where to where the others moved.
+pub struct Undone { placed: Vec<str> = [], renamed: u64 = 0, problem: str = "", far: Vec<Trip> = [], went: Vec<Trip> = [] }
 
 /// Puts moved or deleted things back where they were. It never replaces anything: when something else has
 /// the name by now, what comes back gets a number.
@@ -404,6 +405,7 @@ pub fn put_back(trips: Vec<Trip>, only_in: str) -> Undone needs { Win, Writer } 
 pub fn bring_home(trips: Vec<Trip>, join: bool, only_in: str) -> Undone needs { Win, Writer } {
     let placed: Vec<str> = []
     let far: Vec<Trip> = []
+    let went: Vec<Trip> = []
     let (missing, renamed): (u64, u64) = (0, 0)
     // Looking up where a folder really is takes longer than moving a file.
     let real: Map<str, str> = Map.new()
@@ -435,6 +437,7 @@ pub fn bring_home(trips: Vec<Trip>, join: bool, only_in: str) -> Undone needs { 
             continue
         }
         placed.push(join_path(home, name))
+        went.push(Trip { from: t.to.clone(), to: join_path(home, name) })
         forget_in_bin(from)
     }
     let all = trips.len()
@@ -445,7 +448,7 @@ pub fn bring_home(trips: Vec<Trip>, join: bool, only_in: str) -> Undone needs { 
     } else {
         "Only ${placed.len()} of $all could be put back."
     }
-    Undone { placed: move placed, renamed, problem: move problem, far: move far }
+    Undone { placed: move placed, renamed, problem: move problem, far: move far, went: move went }
 }
 
 /// The name with the first number that is free: `photo (2).jpg`.

@@ -75,6 +75,10 @@ pub enum Msg {
     Point(str, str, ui.Rect), HintDue(u64), PointAway
     /// About a copy that is running, and the names that were taken.
     PauseCopy, StopCopy, Decide(u64, Fate), DecideAll(Fate), GoOn, LeaveOut, TryAgain, ScrollClashes(i64)
+    /// Marks a folder as a favourite or takes the mark away, and moves one up (true) or down.
+    Favour(str), Shift(str, bool)
+    /// A right-click on a folder of the sidebar, and the wheel over them.
+    SideMenu(u32, f32, f32), SideWheel(f32, f32)
 }
 
 @derive(Copy)
@@ -90,6 +94,14 @@ pub struct State {
     /// When the shown scan was made, for people.
     when: str = ""
     places: Vec<Place> = []
+    /// Folders the user marked, above those in the sidebar. The stamp says when their file was last written.
+    favourites: Vec<Favourite> = []
+    favourites_stamp: i64 = 0
+    /// The drives there were at the last look, a bit for each letter.
+    drives: u32 = 0
+    /// How far down the sidebar's folders are, and how much of them shows, in points.
+    side_y: f32 = 0.0
+    side_view: f32 = FIRST_SIDE_VIEW
     /// The open folder, such as `C:\Users`.
     place: str = "C:"
     back: Vec<str> = []
@@ -324,6 +336,7 @@ priv fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.
     for t in s.things { s.largest = std.num.max(s.largest, t.size) }
     s.date_things()
     s.scroll_to(s.y)
+    if !s.searching { s.look_for_favourites() }
 }
 
 priv fn State.list_place(mut s: State) needs { Win } {
@@ -805,7 +818,10 @@ priv fn State.follow(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
 /// Brings what is on screen up to date, if it changed.
 priv fn State.take_news(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let touched = std.mem.take(mut s.live.touched)
-    if s.live.folders_changed { s.known = Map.new() }
+    if s.live.folders_changed {
+        s.known = Map.new()
+        s.look_for_favourites()
+    }
     s.live.folders_changed = false
     let again = false
     let paths_changed = s.live.paths_changed
@@ -1068,7 +1084,7 @@ priv fn State.answer(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Cloc
 
 /// Gives the thing the name that was typed. False when that didn't work; then the field stays open.
 /// The line stays where it is, so a click on another line still means that line.
-priv fn State.finish_name(mut s: State) -> bool needs { Win, Writer } {
+priv fn State.finish_name(mut s: State) -> bool needs { Win, Writer, std.sys.Fs } {
     let question = std.mem.replace(mut s.question, .Nothing)
     if move question is .Rename(path, fresh) {
         let name = s.typed.value.clone()
@@ -1081,6 +1097,7 @@ priv fn State.finish_name(mut s: State) -> bool needs { Win, Writer } {
         }
         if s.line_of(path) is .Some(i) { s.things[i].name = name.clone() }
         s.known = Map.new()
+        s.move_favourites([Trip { from: path.clone(), to: to.clone() }])
         let last = s.steps.len()
         if fresh && last > 0 {
             // Making and naming a folder is one step to undo.
@@ -1127,6 +1144,7 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
             s.problem = rename(step.trips[0].to, name_of(old), s.only_in)
             if s.problem.is_empty() {
                 s.done = "Undone: it is called ${shorten(name_of(old), 40)} again."
+                s.move_favourites([Trip { from: step.trips[0].to.clone(), to: old.clone() }])
                 back.push(move old)
             }
         }
@@ -1152,6 +1170,7 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
         .Move | .Delete => {
             let r = bring_home(step.trips, step.did == .Move, s.only_in)
             s.problem = r.problem.clone()
+            s.move_favourites(r.went)
             for t in step.replaced { s.back_after.push(Trip { from: t.from.clone(), to: t.to.clone() }) }
             for p in r.placed { back.push(p.clone()) }
             if !r.far.is_empty() {
@@ -1220,6 +1239,7 @@ priv fn State.end_copy(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Cl
     s.news = true
     s.menu = Menu {}
     c.tidy_up()
+    if c.work != .Copy { s.move_favourites(c.made) }
     if c.work == .PutBack {
         let left: u64 = 0
         for p in c.roots { if is_there(p) { left += 1 } }
@@ -1262,7 +1282,11 @@ pub fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.C
     // It was about what was picked before.
     s.menu = Menu {}
     let did: Option<Did> = match work { .Delete => .Some(.Delete), .Copy => .Some(.Copy), .Move => .Some(.Move), _ => .None }
-    if did is .Some(d) { s.remember(d, work_story()) }
+    if did is .Some(d) {
+        let story = work_story()
+        if d == .Move { s.move_favourites(story) }
+        s.remember(d, move story)
+    }
     s.tell(work, end, paths)
     s.known = Map.new()
     if work == .Uncopy && !s.back_after.is_empty() {
@@ -1375,6 +1399,21 @@ priv fn State.open_menu_here(mut s: State) needs { Win } {
     s.menu = place_menu(menu_items(s, n > 0), area.x + left + 40.0, area.y + y, area)
 }
 
+/// Opens the menu for a folder of the sidebar.
+priv fn State.open_side_menu(mut s: State, i: u64, x: f32, y: f32) {
+    let path = s.side_path(i)
+    if path.is_empty() { return }
+    let area = if s.area.w > 0.0 { s.area } else { ui.Rect.new(228.0, 142.0, 780.0, 500.0) }
+    s.menu = place_menu(side_menu_items(s, path), x, y, area)
+    s.menu.about = move path
+}
+
+/// The picked folder, or the open one.
+pub fn State.favourite_target(s: State) -> str {
+    let paths = s.picked_paths()
+    if paths.is_empty() { s.place.clone() } else { paths[0].clone() }
+}
+
 /// The picked things, or the open folder.
 priv fn State.targets(s: State) -> Vec<str> {
     let paths = s.picked_paths()
@@ -1400,9 +1439,13 @@ priv fn State.copy_paths(mut s: State) needs { Win } {
     s.look_at_clipboard()
 }
 
-/// The message that does what was chosen.
-priv fn State.chosen(s: State, choice: Choice) -> Msg {
+/// The message that does what was chosen. `about` is the folder of the sidebar the menu was for, or empty.
+priv fn State.chosen(s: State, choice: Choice, about: str) -> Msg {
     match choice {
+        .Visit => .Go(about.clone())
+        .Favourite => .Favour(if about.is_empty() { s.favourite_target() } else { about.clone() })
+        .Higher => .Shift(about.clone(), true)
+        .Lower => .Shift(about.clone(), false)
         .Open => .OpenPicked
         .OpenWith => .OpenWith
         .Reveal => .Reveal(s.picked ?? 0)
@@ -1435,7 +1478,7 @@ priv fn keeps_menu(msg: Msg) -> bool {
 priv fn keeps_question(msg: Msg) -> bool {
     match msg {
         .Typed | .Yes | .No | .Tick | .Recheck | .Ask => true
-        .Wheel | .Zoom | .Fit | .Drop | .LetGo | .StopDrag | .PreviewWheel | .Point | .HintDue | .PointAway => true
+        .Wheel | .Zoom | .Fit | .Drop | .LetGo | .StopDrag | .PreviewWheel | .SideWheel | .Point | .HintDue | .PointAway => true
         _ => false
     }
 }
@@ -1453,7 +1496,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
         let menu = std.mem.replace(mut s.menu, Menu {})
         let i: Option<u64> = match msg { .Choose(i) => .Some(i), .MenuEnter => menu.at, _ => .None }
         if i is .Some(at) {
-            if at < menu.items.len() { update(mut s, s.chosen(menu.items[at].choice), mut cmds) }
+            if at < menu.items.len() { update(mut s, s.chosen(menu.items[at].choice, menu.about), mut cmds) }
             return
         }
     }
@@ -1488,6 +1531,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
         .LetGo => s.drag.pulled = false
         .StopDrag => Win.drag_stop()
         .PreviewWheel(dy) => s.scroll_preview(dy)
+        .Favour(path) => s.mark_favourite(path)
+        .Shift(path, up) => s.shift_favourite(path, up)
+        .SideMenu(i, x, y) => s.open_side_menu(i.to_u64(), x, y)
+        .SideWheel(dy, view) => {
+            s.side_view = view
+            s.scroll_side(dy)
+        }
         .Point(text, key, at) => {
             s.hint.point(move text, move key, at)
             if !s.hint.shown { cmds.after(std.time.millis(HINT_WAIT_MS), .HintDue(s.hint.number)) }
@@ -1806,6 +1856,8 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     s.preview = preview_wanted(s.dir)
     s.tiles = tiles_wanted(s.dir)
     s.tile_size = tile_size_wanted(s.dir)
+    s.drives = Win.drives()
+    let _ = s.load_favourites()
     s.load_last()
     if !only_in.is_empty() {
         let _ = try std.sys.Fs.make_dir_all(s.dir)
@@ -1840,6 +1892,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
         if s.busy || std.perf.now_ns() - looked >= 950_000_000 {
             looked = std.perf.now_ns()
             s.follow()
+            s.follow_favourites()
             if !s.only_in.is_empty() { s.look_at_clipboard() }
         }
         if s.news { r.invalidate(ui.app.MAIN) }
@@ -1884,6 +1937,13 @@ priv fn measure_list(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) {
     let leased = r.take_slot(ix)
     if move leased is .Some(w) {
         defer r.restore_slot(ix, move w)
+        if w.session.scene.rect_of(side_folders()) is .Some(at) {
+            if at.h >= 1.0 && std.f32.abs(at.h - s.side_view) > 1.0 {
+                s.side_view = at.h
+                s.scroll_side(0.0)
+                s.news = true
+            }
+        }
         let middle = ui.key("window").child("root").child("main").child("middle")
         if w.session.scene.rect_of(middle.child("frame").child("body").child("lines")) is .Some(at) {
             if at.w < 1.0 || at.h < 1.0 { return }
@@ -1911,8 +1971,14 @@ priv fn find_areas(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) -> Areas {
         // An empty folder has no list.
         let list = w.session.scene.rect_of(main.child("middle").child("frame").child("body"))
         out.list = list ?? w.session.scene.rect_of(main.child("middle").child("empty")) ?? none
-        for i in 0..s.places.len() { out.side.push(w.session.scene.rect_of(root.child("side").index(i)) ?? none) }
-        for i in 0..s.place.split("\\").len() { out.crumbs.push(w.session.scene.rect_of(main.child("head").child("crumbs").index(i)) ?? none) }
+        // What is scrolled out of sight can't be dropped on.
+        let seen = w.session.scene.rect_of(side_folders()) ?? none
+        for i in 0..s.places.len() + s.favourites.len() {
+            let r = w.session.scene.rect_of(side_row(s, i)) ?? none
+            let (top, end) = (std.num.max(r.y, seen.y), std.num.min(r.bottom(), seen.bottom()))
+            out.side.push(if end > top { ui.Rect.new(r.x, top, r.w, end - top) } else { none })
+        }
+        for i in 0..s.place.split("\\").len() { out.crumbs.push(w.session.scene.rect_of(main.child("head").child("path").child("crumbs").index(i)) ?? none) }
     }
     move out
 }

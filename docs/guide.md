@@ -4,6 +4,7 @@ The details behind the [README](../README.md): every key, what Grew changes and 
 keeps on your PC.
 
 - [Use](#use)
+- [Favourites](#favourites)
 - [Icons](#icons)
 - [Preview](#preview)
 - [Changing files](#changing-files)
@@ -32,6 +33,16 @@ Rest the mouse on an icon at the top to see its name and its key.
 
 The menu can also open a file with another program, copy its path, and show it in Windows Explorer or in
 Windows' Properties window.
+
+## Favourites
+
+The star at the end of the path marks the open folder as a favourite, and takes the mark away again. A right-click on
+any folder does the same. Favourites are at the top of the sidebar, in your order: right-click one to move it up or down. When two have the same
+name, the folder they are in stands next to it, and resting the mouse on one shows its path.
+
+A favourite goes along when you rename or move it in Grew. When you do that in another program, or the folder is gone, it
+turns grey and stays until you remove it; one on a USB stick is back when the stick is. Removing a favourite never touches the
+folder. Like the other folders in the sidebar, you can drop files on it.
 
 ## Icons
 
@@ -164,6 +175,8 @@ Without permission, Grew can still browse and walk folders, but search only know
 folders, and there is no daily scan.
 
 ## Your data
+
+Your favourites are in `%LOCALAPPDATA%\grew\favourites.txt`, one path on each line.
 
 Scans contain file and folder names. They are saved in `%LOCALAPPDATA%\grew` and
 `C:\Program Files\Grew\data` on your PC, and Grew has no code that sends them anywhere. Every day is kept

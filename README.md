@@ -45,6 +45,7 @@ By week, month or year, and what was freed too.
 - **Folder sizes**, right in the list. They keep up by themselves.
 - **Preview** of pictures, text, code, videos and PDFs next to the list.
 - **List or icons** in four sizes, with pictures of your photos, videos and PDFs.
+- **Favourites:** a star puts any folder at the top of the sidebar.
 - **Copy, move, rename and delete** to the Recycle Bin, by key, menu or dragging, also to and from Windows Explorer.
 - **Undo** with Ctrl+Z.
 - **Largest files** on the whole drive.

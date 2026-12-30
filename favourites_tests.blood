@@ -1,0 +1,250 @@
+/// Favourites: their names, their file, how they keep up, and what the mouse does with them. The window is drawn
+/// without showing it, and files change only in folders made for the test.
+namespace grew
+
+priv struct Side { s: State, got: Vec<Msg> = [] }
+
+priv fn side_show(mut w: ui.Scene<Msg>, a: Side) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a.s, mut v) })
+}
+
+priv fn side_send(mut w: ui.Scene<Msg>, mut a: Side, ev: ui.Input) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    w.input_with(mut a, ev, { a, mut v => draw(a.s, mut v) }) { mut a, move msg, move cmds =>
+        a.got.push(move msg)
+        cmds
+    }
+    let cmds = ui.Cmds.new<Msg>()
+    for msg in std.mem.take(mut a.got) { update(mut a.s, msg.clone(), mut cmds) }
+    side_show(mut w, a)
+}
+
+priv fn side_click(mut w: ui.Scene<Msg>, mut a: Side, r: ui.Rect) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    assert r.w > 0.0 && r.h > 0.0
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { side_send(mut w, mut a, ev) }
+}
+
+/// The library's tests know no right button, so this sends what one sends.
+priv fn side_right(mut w: ui.Scene<Msg>, mut a: Side, i: u64) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let r = row(w, a, i)
+    update(mut a.s, .SideMenu(i.to_u32(), r.x + 20.0, r.y + 10.0), mut ui.Cmds.new<Msg>())
+    side_show(mut w, a)
+}
+
+priv fn row(w: ui.Scene<Msg>, a: Side, i: u64) -> ui.Rect { w.rect_of(side_row(a.s, i)) ?? ui.Rect.zero() }
+
+priv fn paths_of(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.favourites { out.push(f.path.clone()) }
+    move out
+}
+
+/// A folder with `one`, `two` and `one\sub` in it that may change, and a place for the list outside it.
+priv fn make_play(dir: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir\\play\\one\\sub")?
+    std.sys.Fs.make_dir_all("$dir\\play\\two")?
+    std.sys.write_text("$dir\\play\\$TEST_MARK", "")?
+    let play = test_folder("$dir\\play")
+    let s = State { dir: "$dir\\kept", only_in: play.clone(), place: play.clone(), sort: .Name, places: [Place { name: "Home", path: "C:\\Users", icon: "house" }] }
+    update(mut s, .Reload, mut ui.Cmds.new<Msg>())
+    s
+}
+
+test "favourites with the same name also say where they are" {
+    let list = name_favourites(["C:\\work\\src\\grew", "C:\\notes", "D:\\old\\src\\Grew", "E:", "C:\\a\\x\\img", "C:\\img"])
+    assert list[0].name == "grew" && list[0].above == "work"
+    assert list[2].name == "Grew" && list[2].above == "old"
+    assert list[1].name == "notes" && list[1].above.is_empty()
+    assert list[3].name == "Drive E:" && list[3].above.is_empty()
+    assert list[4].above == "x" && list[5].above == "C:"
+    assert name_favourites([]).is_empty()
+}
+
+test "a path goes along with the folder above it, and only with that" {
+    let t = Trip { from: "C:\\Work\\a", to: "D:\\b" }
+    assert moved_path("C:\\Work\\a", t) == .Some("D:\\b")
+    assert moved_path("c:\\work\\A\\in\\Deep", t) == .Some("D:\\b\\in\\Deep")
+    for other in ["C:\\Work\\ab", "C:\\Work", "C:\\Work\\b\\a", "D:\\b"] { assert moved_path(other, t).is_none() }
+}
+
+test "the list survives closing, odd lines and a second window" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        let s = make_play(dir)?
+        let play = s.place.clone()
+        assert read_favourites(s.dir) == .Some([])
+        update(mut s, .Favour("$play\\one"), mut ui.Cmds.new<Msg>())
+        assert s.problem.is_empty() && s.done == "one is a favourite now." && paths_of(s) == ["$play\\one"]
+
+        // Another window adds one, and this one doesn't lose it.
+        let other = State { dir: s.dir.clone(), place: play.clone() }
+        assert other.load_favourites() && paths_of(other) == ["$play\\one"]
+        other.mark_favourite("$play\\canción")
+        s.mark_favourite("$play\\two")
+        assert paths_of(s) == ["$play\\one", "$play\\canción", "$play\\two"]
+        assert s.favourites[1].missing() && !s.favourites[0].missing() && !s.favourites[2].missing()
+        s.shift_favourite("$play\\two", true)
+        s.shift_favourite("$play\\one", true)
+        assert read_favourites(s.dir) == .Some(["$play\\one", "$play\\two", "$play\\canción"])
+        s.mark_favourite("$play\\ONE")
+        assert paths_of(s) == ["$play\\two", "$play\\canción"] && is_there("$play\\one")
+
+        std.sys.write_text("${s.dir}\\favourites.txt", "\n  C:\\a\\ \r\nnonsense\n\\\\\né:\\x\nc:\\A\nD:\\\n")?
+        assert read_favourites(s.dir) == .Some(["C:\\a", "D:"])
+
+        // One that can't be read isn't written over.
+        std.sys.Fs.write("${s.dir}\\favourites.txt", [0xFF, 0xFE, 0x41, 0x00])?
+        assert read_favourites(s.dir).is_none()
+        s.mark_favourite("$play\\one")
+        assert !s.problem.is_empty() && std.sys.Fs.read("${s.dir}\\favourites.txt")? == [0xFF, 0xFE, 0x41, 0x00]
+    }
+}
+
+test "favourites go along when Grew renames, moves and undoes" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_play(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        let none = ui.Cmds.new<Msg>()
+        s.mark_favourite("$play\\one\\sub")
+        s.mark_favourite("$play\\two")
+        update(mut s, .Pick((s.line_of("$play\\one") ?? 99).to_u32()), mut none)
+        update(mut s, .AskRename, mut none)
+        s.typed.set("first")
+        update(mut s, .Yes, mut none)
+        assert is_there("$play\\first\\sub") && paths_of(s) == ["$play\\first\\sub", "$play\\two"] && !s.favourites[0].missing()
+        update(mut s, .Undo, mut none)
+        assert paths_of(s) == ["$play\\one\\sub", "$play\\two"]
+        // Only the capitals change. A second click at once would open the folder.
+        s.picked_ns = 0
+        update(mut s, .Pick((s.line_of("$play\\one") ?? 99).to_u32()), mut none)
+        update(mut s, .AskRename, mut none)
+        s.typed.set("One")
+        update(mut s, .Yes, mut none)
+        assert paths_of(s)[0] == "$play\\One\\sub"
+
+        s.put(Clip { paths: ["$play\\One"], cut: true, dropped: true }, "$play\\two")
+        for _ in 0..500 {
+            s.check_work()
+            if s.work == .Nothing { break }
+            std.time.sleep(std.time.millis(20))
+        }
+        assert is_there("$play\\two\\One\\sub") && paths_of(s) == ["$play\\two\\One\\sub", "$play\\two"]
+        update(mut s, .Undo, mut none)
+        assert is_there("$play\\One\\sub") && paths_of(s) == ["$play\\One\\sub", "$play\\two"]
+        assert read_favourites(s.dir) == .Some(paths_of(s))
+
+        // One that is gone stays in the list and says so, until it is back.
+        assert Writer.remove_folder(wide_path("$play\\two")) != 0
+        update(mut s, .Reload, mut none)
+        assert s.favourites[1].missing() && s.folder_at(.Side(2)).is_empty() && s.folder_at(.Side(1)) == "$play\\One\\sub"
+        std.sys.Fs.make_dir_all("$play\\two")?
+        update(mut s, .Reload, mut none)
+        assert !s.favourites[1].missing() && s.folder_at(.Side(2)) == "$play\\two" && s.folder_at(.Side(0)) == "C:\\Users"
+    }
+}
+
+test "the star, the sidebar and its menu" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = Side { s: make_play(t.path().replace("/", "\\"))? }
+        let play = a.s.place.clone()
+        let w = ui.Scene.open<Msg>(1024, 1200.0, 700.0)
+        defer w.close()
+        side_show(mut w, a)
+        // Without favourites the sidebar is as it was.
+        let home = row(w, a, 0)
+        assert home.y == 16.0 && home.h == 32.0 && home.w == 190.0
+        let star = ui.key("window").child("root").child("main").child("head").child("path").child("star")
+        let at = w.rect_of(star) ?? ui.Rect.zero()
+        side_click(mut w, mut a, at)
+        assert paths_of(a.s) == [play.clone()] && a.s.hint.text == "Add to favourites"
+        assert row(w, a, 1).y > 16.0 && row(w, a, 1).bottom() < row(w, a, 0).y
+        assert w.rect_of(star) == .Some(at)
+        side_click(mut w, mut a, at)
+        assert paths_of(a.s).is_empty() && row(w, a, 0) == home
+        // Files can be dropped on the parts of the path, so these have to be found as well.
+        let last = w.rect_of(ui.key("window").child("root").child("main").child("head").child("path").child("crumbs").index(play.split("\\").len() - 1)) ?? ui.Rect.zero()
+        assert last.w > 0.0 && last.right() < at.x
+
+        a.s.mark_favourite("$play\\one")
+        a.s.mark_favourite("$play\\two")
+        side_show(mut w, a)
+        side_click(mut w, mut a, row(w, a, 2))
+        assert a.s.place == "$play\\two" && a.s.back == [play.clone()]
+
+        // The menu of the second one. The mouse is still on it, so its hint is known too.
+        assert a.s.hint.text.contains("two")
+        side_right(mut w, mut a, 2)
+        assert a.s.menu.is_open() && a.s.menu.about == "$play\\two"
+        let labels: Vec<str> = []
+        for m in a.s.menu.items { labels.push(m.label.clone()) }
+        assert labels == ["Open", "Move up", "Remove from favourites"]
+        update(mut a.s, .Choose(1), mut ui.Cmds.new<Msg>())
+        assert paths_of(a.s) == ["$play\\two", "$play\\one"] && !a.s.menu.is_open()
+        side_show(mut w, a)
+        side_right(mut w, mut a, 1)
+        update(mut a.s, .Choose(2), mut ui.Cmds.new<Msg>())
+        assert paths_of(a.s) == ["$play\\one"] && is_there("$play\\two")
+
+        // One of Windows' own folders can be one too.
+        side_show(mut w, a)
+        side_right(mut w, mut a, 0)
+        assert a.s.menu.about == "C:\\Users" && a.s.menu.items.len() == 2
+        update(mut a.s, .Choose(1), mut ui.Cmds.new<Msg>())
+        assert paths_of(a.s) == ["$play\\one", "C:\\Users"]
+
+        // From the list: a picked folder, but not a file.
+        update(mut a.s, .Go(play.clone()), mut ui.Cmds.new<Msg>())
+        a.s.show_hidden = true
+        for (name, wanted) in [("two", true), (TEST_MARK, false)] {
+            for t in mut a.s.things { t.picked = t.name == name }
+            let found = false
+            for m in menu_items(a.s, true) { found = found || m.choice == .Favourite }
+            assert found == wanted
+        }
+        for t in mut a.s.things { t.picked = t.name == "two" }
+        assert a.s.favourite_target() == "$play\\two"
+        for t in mut a.s.things { t.picked = false }
+        assert a.s.favourite_target() == play
+    }
+}
+
+test "many favourites scroll and leave the scan where it is" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = Side { s: make_play(t.path().replace("/", "\\"))? }
+        let w = ui.Scene.open<Msg>(1024, 1200.0, 700.0)
+        defer w.close()
+        side_show(mut w, a)
+        let scan = ui.key("window").child("root").child("side").child("scan")
+        let track = side_folders().child("track").child("thumb")
+        let before = w.rect_of(scan) ?? ui.Rect.zero()
+        assert before.h > 0.0 && w.rect_of(track).is_none()
+        for i in 0..30 { a.s.mark_favourite("C:\\made up\\folder $i") }
+        let room = w.rect_of(side_folders()) ?? ui.Rect.zero()
+        a.s.side_view = room.h
+        a.s.reveal_favourite(29)
+        side_show(mut w, a)
+        // The one just added is in sight, and the scan didn't move.
+        assert row(w, a, 30).bottom() <= room.bottom() + 0.1 && row(w, a, 30).y >= room.y
+        assert (w.rect_of(scan) ?? ui.Rect.zero()) == before && room.bottom() <= before.y
+        let thumb = w.rect_of(track) ?? ui.Rect.zero()
+        assert thumb.h >= 28.0 && thumb.y >= room.y && thumb.bottom() <= room.bottom() + 0.1
+        a.s.reveal_favourite(0)
+        side_show(mut w, a)
+        assert row(w, a, 1).y >= room.y && row(w, a, 1).bottom() <= room.bottom()
+        // The wheel, also over a row, and not past the ends.
+        for _ in 0..100 { side_send(mut w, mut a, .Wheel { x: 60.0, y: 200.0, dy: 60.0 }) }
+        assert std.f32.abs(row(w, a, 0).bottom() + 2.0 - room.bottom()) < 1.0
+        for _ in 0..100 { side_send(mut w, mut a, .Wheel { x: 60.0, y: 200.0, dy: -60.0 }) }
+        assert a.s.side_y == 0.0
+    }
+}
