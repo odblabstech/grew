@@ -1,0 +1,346 @@
+/// The open folder as icons next to each other, with small pictures of photos, videos and the like. Only
+/// for a folder: results and large files are from all over the drive, and their lines say where each is.
+namespace grew
+
+/// A tile with the space next to it is at least this wide. What is left over is shared, so they fill the list.
+priv const TILE_LEAST: f32 = 118.0
+priv const TILE_HEIGHT: f32 = 146.0
+priv const TILE_GAP: f32 = 4.0
+priv const TILE_PAD: f32 = 8.0
+/// The space between a picture and its name.
+priv const FACE_GAP: f32 = 5.0
+/// The most room a picture gets, in points.
+priv const THUMB_W: f32 = 104.0
+priv const THUMB_H: f32 = 80.0
+priv const ICON_SIDE: f32 = 48.0
+/// With this many pictures those out of sight go, and with the second number there are no more: the library
+/// has room for 256.
+priv const MANY_THUMBS: u64 = 120
+priv const MOST_THUMBS: u64 = 240
+/// The time between two times that new pictures are shown. Each draws the window anew.
+priv const SHOW_NS: u64 = 100_000_000
+/// Its presence means the user wants to see icons.
+priv const TILES_ON: str = "icons.on"
+
+/// The picture of a file, or none when there is nothing to see.
+pub struct Thumb { name: str, stamp: u64 = 0, image: ui.ImageId = ui.ImageId.none(), w: f32 = 0.0, h: f32 = 0.0 }
+
+/// The pictures of the open folder, and the one being made.
+pub struct Thumbs {
+    place: str = ""
+    all: Vec<Thumb> = []
+    /// Where in `all` each name is.
+    at: Map<str, u64> = Map.new()
+    /// How many have a picture.
+    held: u64 = 0
+    /// What the helper was asked last. `question` is 0 when nothing is being made.
+    name: str = ""
+    stamp: u64 = 0
+    question: u32 = 0
+    /// Some aren't on screen yet.
+    fresh: bool = false
+    shown_ns: u64 = 0
+}
+
+pub fn tiles_wanted(dir: str) -> bool needs { Win } { is_there("$dir\\$TILES_ON") }
+
+pub fn keep_tiles(dir: str, on: bool) needs { std.sys.Fs } {
+    // When this fails, the choice just isn't remembered.
+    if on {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.write("$dir\\$TILES_ON", [])
+    } else {
+        let _ = try std.sys.Fs.remove("$dir\\$TILES_ON")
+    }
+}
+
+// ---- Where everything is. A list of lines is the same with one thing in each row.
+
+/// Whether the list shows icons now.
+pub fn State.tiled(s: State) -> bool { s.tiles && s.tab == .Browse && !s.searching }
+
+/// How many things are next to each other.
+pub fn State.across(s: State) -> u64 {
+    if s.tiled() { std.num.max(((list_width(s) + TILE_GAP) / TILE_LEAST).to_u64(), 1) } else { 1 }
+}
+
+/// How wide a tile is with the space next to it.
+priv fn State.pitch(s: State) -> f32 { (list_width(s) + TILE_GAP) / s.across().to_f32() }
+
+/// The height of a row. Lists from all over the drive also say where each thing is.
+pub fn State.line(s: State) -> f32 { if s.tiled() { TILE_HEIGHT + TILE_GAP } else if s.anywhere() { 44.0 } else { 30.0 } }
+
+pub fn State.rows(s: State) -> u64 { (s.things.len() + s.across() - 1) / s.across() }
+
+/// How high all rows are together.
+pub fn State.tall(s: State) -> f32 { s.rows().to_f32() * s.line() }
+
+/// The rows on screen: the first, and the one after the last.
+pub fn State.rows_shown(s: State) -> (u64, u64) {
+    let rows = s.rows()
+    if rows == 0 { return (0, 0) }
+    let first = std.num.min((s.y / s.line()).to_u64(), rows - 1)
+    (first, std.num.min(first + (s.view / s.line()).to_u64() + 2, rows))
+}
+
+/// Where a thing starts, from the top left of what is on screen of the list.
+pub fn State.corner(s: State, i: u64) -> (f32, f32) {
+    ((i % s.across()).to_f32() * s.pitch(), (i / s.across()).to_f32() * s.line() - s.y)
+}
+
+/// The thing at a point of the list, from its top left.
+pub fn State.thing_at(s: State, x: f32, y: f32) -> Option<u64> {
+    if x < 0.0 || y + s.y < 0.0 { return .None }
+    let col: u64 = 0
+    if s.tiled() {
+        col = (x / s.pitch()).to_u64()
+        if col >= s.across() { return .None }
+    }
+    let i = ((y + s.y) / s.line()).to_u64() * s.across() + col
+    if i < s.things.len() { .Some(i) } else { .None }
+}
+
+/// How far below the top of a tile the field for its name ends, and how far to the right it may start.
+pub fn tile_field_end() -> f32 { TILE_PAD + THUMB_H + FACE_GAP + FIELD_HEIGHT }
+
+/// Changes between lines and icons, with the same things in sight.
+pub fn State.switch_tiles(mut s: State) {
+    let (from, until) = s.rows_shown()
+    let first = from * s.across()
+    let seen = if s.picked is .Some(i) { i.to_u64() >= first && i.to_u64() < until * s.across() } else { false }
+    s.tiles = !s.tiles
+    s.scroll_to((first / s.across()).to_f32() * s.line())
+    if seen { s.reveal_line((s.picked ?? 0).to_u64()) }
+}
+
+// ---- The pictures
+
+/// Whether there may be a picture of what is in a file, or an app's own icon. Asking for others would only take time.
+pub fn may_have_thumb(t: Thing) -> bool {
+    if t.is_folder || t.is_link { return false }
+    let icon = kind_of(t.name).icon
+    icon == "photo" || icon == "video" || icon == "waveform.badge.plus" || icon == PDF_ICON || t.name.lower().ends_with(".exe")
+}
+
+pub fn State.thumb_of(s: State, t: Thing) -> Option<Thumb> {
+    if t.is_folder { return .None }
+    let .Some(i) = s.thumbs.at.lookup(t.name) else { return .None }
+    let k = s.thumbs.all[i]
+    if k.image.is_none() { .None } else { .Some(k.clone()) }
+}
+
+/// Notes what came of asking for a file. What it replaces has the same picture number, so nothing is lost.
+pub fn Thumbs.put(mut k: Thumbs, move t: Thumb) {
+    let has = !t.image.is_none()
+    if k.at.lookup(t.name) is .Some(i) {
+        let at = i.clone()
+        if !k.all[at].image.is_none() { k.held -= 1 }
+        k.all[at] = move t
+    } else {
+        k.at.insert(t.name.clone(), k.all.len())
+        k.all.push(move t)
+    }
+    if has { k.held += 1 }
+}
+
+/// Forgets the files that aren't on screen, and gives back the pictures that are no longer needed.
+pub fn State.drop_thumbs(mut s: State) -> Vec<ui.ImageId> {
+    let gone: Vec<ui.ImageId> = []
+    let keep: Map<str, bool> = Map.new()
+    if s.tiled() && s.thumbs.place == s.place {
+        let (from, until) = s.rows_shown()
+        for i in from * s.across()..std.num.min(until * s.across(), s.things.len()) { keep.insert(s.things[i].name.clone(), true) }
+    }
+    let old = std.mem.take(mut s.thumbs.all)
+    s.thumbs.at = Map.new()
+    s.thumbs.held = 0
+    for t in move old {
+        if keep.lookup(t.name).is_some() { s.thumbs.put(move t) } else if !t.image.is_none() { gone.push(t.image) }
+    }
+    move gone
+}
+
+/// The next file on screen to ask for. Files without pictures are noted on the way.
+pub fn State.next_thumb(mut s: State) -> Option<u64> {
+    let (from, until) = s.rows_shown()
+    for i in from * s.across()..std.num.min(until * s.across(), s.things.len()) {
+        if s.things[i].is_folder { continue }
+        let stamp = stamp_of(s.things[i])
+        if s.thumbs.at.lookup(s.things[i].name) is .Some(k) { if s.thumbs.all[k].stamp == stamp { continue } }
+        if may_have_thumb(s.things[i]) { return .Some(i) }
+        s.thumbs.put(Thumb { name: s.things[i].name.clone(), stamp })
+    }
+    .None
+}
+
+/// Asks for the pictures on screen one after the other, and takes them in. `keep` gets the picture to
+/// replace, or none, with the new pixels and their size, and returns its number. What comes back is no longer needed.
+pub fn State.follow_thumbs(mut s: State, keep: |ui.ImageId, [u8], u64, u64| -> ui.ImageId) -> Vec<ui.ImageId> needs { Viewer } {
+    let gone: Vec<ui.ImageId> = []
+    let place = if s.tiled() { s.place.clone() } else { "" }
+    if place != s.thumbs.place {
+        // Left before anything is asked, so an answer about another folder is never taken in.
+        s.thumbs.place = move place
+        for t in s.thumbs.all { if !t.image.is_none() { gone.push(t.image) } }
+        s.thumbs = Thumbs { place: s.thumbs.place.clone() }
+    }
+    if !s.tiled() { return move gone }
+    let dpi = Viewer.dpi().to_f32()
+    loop {
+        if s.thumbs.question != 0 {
+            let answer = Vec.filled<u32>(ANSWER, 0)
+            if Viewer.look(s.thumbs.question, mut answer) == 0 { break }
+            s.thumbs.question = 0
+            let t = Thumb { name: s.thumbs.name.clone(), stamp: s.thumbs.stamp }
+            if answer[1] == 1 {
+                let bytes = Vec.filled<u8>(std.num.max(answer[9], 1).to_u64(), 0)
+                let got = Viewer.take(mut bytes, answer[9]).to_u64()
+                let old = if s.thumbs.at.lookup(t.name) is .Some(i) { s.thumbs.all[i].image } else { ui.ImageId.none() }
+                t.image = keep(old, bytes.view_of()[0..got], answer[2].to_u64(), answer[3].to_u64())
+                t.w = answer[2].to_f32() * 96.0 / dpi
+                t.h = answer[3].to_f32() * 96.0 / dpi
+                if t.image.is_none() && !old.is_none() { gone.push(old) }
+                s.thumbs.fresh = true
+            } else if s.thumbs.at.lookup(t.name) is .Some(i) {
+                let old = s.thumbs.all[i].image
+                if !old.is_none() { gone.push(old) }
+                s.thumbs.fresh = true
+            }
+            s.thumbs.put(move t)
+        }
+        // The panel's file goes first: that is what the user just clicked.
+        if s.asked.question != 0 { break }
+        if s.thumbs.held >= MANY_THUMBS { for image in s.drop_thumbs() { gone.push(image) } }
+        if s.thumbs.held >= MOST_THUMBS { break }
+        let .Some(i) = s.next_thumb() else { break }
+        let (w, h) = ((THUMB_W * dpi / 96.0).to_u32(), (THUMB_H * dpi / 96.0).to_u32())
+        s.thumbs.name = s.things[i].name.clone()
+        s.thumbs.stamp = stamp_of(s.things[i])
+        s.thumbs.question = Viewer.ask(std.sys.utf8_to_utf16_nul(s.path_of(i)), w, h, FOR_ICONS)
+        // It can't be asked at all, so it isn't tried again and again.
+        if s.thumbs.question == 0 { s.thumbs.put(Thumb { name: s.thumbs.name.clone(), stamp: s.thumbs.stamp }) }
+    }
+    let now = std.perf.now_ns()
+    if !gone.is_empty() || (s.thumbs.fresh && (s.thumbs.question == 0 || now - s.thumbs.shown_ns > SHOW_NS)) {
+        s.thumbs.fresh = false
+        s.thumbs.shown_ns = now
+        s.news = true
+    }
+    move gone
+}
+
+// ---- What it looks like
+
+priv fn is_in(c: u32, letters: str) -> bool {
+    for x in letters.chars() { if x == c { return true } }
+    false
+}
+
+/// About how wide a letter of a name is, in points. It is rather too much than too little, because a line that
+/// turns out wider than its tile would be cut once more.
+priv fn letter_width(c: u32) -> f32 {
+    if is_broad(c) { return 12.8 }
+    if is_in(c, "ijlI.,;:'!|") { return 3.4 }
+    if is_in(c, "frt()[]{}- _") { return 5.3 }
+    if is_in(c, "mMW@%") { return 12.0 }
+    if c == 'w' || c == '…' || (c >= 'A' && c <= 'Z') { return 9.5 }
+    if is_in(c, "acesxzkvy0123456789") { 6.8 } else { 7.4 }
+}
+
+/// Cuts a name into two lines at most, between words where it can. Of a longer one the middle goes.
+pub fn tile_lines(name: str, room: f32) -> Vec<str> {
+    let chars: Vec<std.text.Char> = []
+    for c in name.chars() { chars.push(c) }
+    let (used, cut, fits): (f32, u64, u64) = (0.0, 0, 0)
+    while fits < chars.len() && used + letter_width(chars[fits]) <= room {
+        let c = chars[fits]
+        used += letter_width(c)
+        fits += 1
+        // A first line that is nearly empty looks worse than a cut word.
+        if (c == ' ' || c == '_' || c == '-') && used > 0.4 * room { cut = fits }
+    }
+    if fits == chars.len() { return [name.clone()] }
+    if cut == 0 { cut = std.num.max(fits, 1) }
+    let first = ""
+    for c in chars[0..cut] { first.push_char(c) }
+    let rest = 0.0f32
+    for c in chars[cut..] { rest += letter_width(c) }
+    let second = ""
+    if rest <= room {
+        for c in chars[cut..] { second.push_char(c) }
+        return [move first, move second]
+    }
+    // The end stays, because it says what kind of file it is.
+    let tail = chars.len()
+    let left = room - letter_width('…')
+    while tail > cut && chars.len() - tail < 8 && left - letter_width(chars[tail - 1]) > 0.3 * room {
+        tail -= 1
+        left -= letter_width(chars[tail])
+    }
+    for c in chars[cut..tail] {
+        left -= letter_width(c)
+        if left < 0.0 { break }
+        second.push_char(c)
+    }
+    second.push("…")
+    for c in chars[tail..] { second.push_char(c) }
+    [move first, move second]
+}
+/// One row of icons.
+pub fn draw_tiles(s: State, row: u64, naming: Option<u64>, l: Look, mut v: ui.View<Msg>) {
+    let across = s.across()
+    let from = row * across
+    let until = std.num.min(from + across, s.things.len())
+    let width = s.pitch() - TILE_GAP
+    let box = ui.Box { h: .Fixed(s.line()), gap: TILE_GAP }
+    let here = if naming is .Some(i) { i >= from && i < until } else { false }
+    // The row with a name being typed has the same key as such a line, so its field is found the same way.
+    if here {
+        v.row("naming", box) { mut v =>
+            for i in from..until { if naming == .Some(i) { draw_named_tile(s, i, width, l, mut v) } else { draw_tile(s, i, width, l, mut v) } }
+        }
+    } else {
+        v.row_ix(row, box) { mut v => for i in from..until { draw_tile(s, i, width, l, mut v) } }
+    }
+}
+
+priv fn draw_tile(s: State, i: u64, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let t = s.things[i]
+    let faded = s.is_faded(i)
+    let style = if s.drops_on(.Line(i.to_u32())) { l.tile_target } else if t.picked { l.tile_picked } else { l.tile }
+    v.col_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(TILE_HEIGHT), align: .Center, gap: FACE_GAP, style }) { mut v =>
+        take_mouse(s, i, mut v)
+        v.describe(0, t.name)
+        draw_face(s, t, faded, l, mut v)
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            // Each line is a text of its own: the library centres only the whole.
+            let ink = if faded { l.tile_faded } else if t.is_folder { l.tile_folder } else { l.tile_name }
+            let lines = tile_lines(t.name, (width - 2.0 * TILE_PAD) * if t.is_folder { 0.95 } else { 1.0 })
+            for k in 0..lines.len() { v.text_box(if k == 0 { "n" } else { "m" }, lines[k], .Fill, .Hug, ink) }
+            if t.sized { v.text_box("size", file_size(t.size), .Fill, .Hug, l.tile_size) }
+        }
+    }
+    v.on_key(.Enter, ui.Mods {}, .OpenPicked)
+}
+
+/// The tile whose name is being typed.
+priv fn draw_named_tile(s: State, i: u64, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let t = s.things[i]
+    v.col("edit", ui.Box { w: .Fixed(width), h: .Fixed(TILE_HEIGHT), align: .Center, gap: FACE_GAP, style: l.tile_picked }) { mut v =>
+        v.on_click(.Pick(i.to_u32()))
+        draw_face(s, t, t.hidden, l, mut v)
+        draw_field(s, t, l, mut v)
+    }
+}
+
+/// The picture of a file, or the icon of its kind.
+priv fn draw_face(s: State, t: Thing, faded: bool, l: Look, mut v: ui.View<Msg>) {
+    v.col("face", ui.Box { h: .Fixed(THUMB_H), align: .Center, justify: .Center }) { mut v =>
+        if s.thumb_of(t) is .Some(k) {
+            v.image_styled("picture", ui.Size { w: k.w, h: k.h }, k.image, if faded { l.tile_dim } else { l.tile_clear })
+            v.decorative()
+        } else {
+            draw_icon(l, t, faded, mut v, ICON_SIDE)
+        }
+    }
+}

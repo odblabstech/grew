@@ -118,8 +118,7 @@ pub fn State.target_at(s: State, a: Areas, x: f32, y: f32) -> Target {
     for i in 0..a.side.len() { if a.side[i].contains(x, y) { return .Side(i.to_u32()) } }
     for i in 0..a.crumbs.len() { if a.crumbs[i].contains(x, y) { return .Crumb(i.to_u32()) } }
     if !a.list.contains(x, y) || !(s.anywhere() || s.tab == .Browse) { return .Nowhere }
-    let i = ((y - a.list.y + s.y) / s.line()).to_u64()
-    if i < s.things.len() && s.things[i].is_folder { return .Line(i.to_u32()) }
+    if s.thing_at(x - a.list.x, y - a.list.y) is .Some(i) { if s.things[i].is_folder { return .Line(i.to_u32()) } }
     // Results and large files are from all over the drive, so between them there is no folder.
     if s.anywhere() || s.closed { .Nowhere } else { .Here }
 }

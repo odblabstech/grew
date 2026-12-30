@@ -252,7 +252,22 @@ static BOOL read_text(const BYTE *head, DWORD n, BOOL more, Preview *p, BYTE **o
     return TRUE;
 }
 
-// `box` says how large it may be. The caller frees `out`.
+// A small picture for among the icons. Windows is asked first: it keeps the ones it made before, so a folder
+// full of photos shows much sooner. Text gets none, and only apps their own icon.
+static BOOL make_small(IWICImagingFactory *wic, HANDLE file, const WCHAR *path, BOOL pdf, const Preview *box, Preview *p, BYTE **out) {
+    IShellItem *item = NULL;
+    BOOL done = FALSE;
+    if (wcslen(path) < MAX_PATH && !points_elsewhere(path) && SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item))) {
+        if (_wcsicmp(PathFindExtensionW(path), L".exe") == 0) done = ask_shell(wic, item, SIIGBF_ICONONLY, box->h * 3 / 5, box->h * 3 / 5, p, out);
+        else done = ask_shell(wic, item, SIIGBF_THUMBNAILONLY, box->w, box->h, p, out);
+        IShellItem_Release(item);
+    }
+    if (!done) done = pdf ? grew_pdf_page(wic, path, box->w, box->h, p, out) : read_picture(wic, file, box, p, out);
+    if (done) p->kind = PICTURE;
+    return done;
+}
+
+// `box` says how large it may be, and what it is for. The caller frees `out`.
 static void make(const WCHAR *path, const Preview *box, Preview *p, BYTE **out) {
     *p = (Preview){ .magic = MAGIC };
     *out = NULL;
@@ -286,6 +301,14 @@ static void make(const WCHAR *path, const Preview *box, Preview *p, BYTE **out) 
     }
     IWICImagingFactory *wic = NULL;
     BOOL done = FALSE, pdf = got >= 5 && memcmp(head, "%PDF-", 5) == 0;
+    if (box->kind == FOR_ICONS) {
+        if (SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wic))) {
+            make_small(wic, file, path, pdf, box, p, out);
+            IWICImagingFactory_Release(wic);
+        }
+        CloseHandle(file);
+        return;
+    }
     if (!pdf) done = read_text(head, got, size.QuadPart > got, p, out);
     if (!done && SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wic))) {
         done = pdf ? grew_pdf_page(wic, path, box->w, box->h, p, out) : read_picture(wic, file, box, p, out);
@@ -340,7 +363,7 @@ static SRWLOCK lock = SRWLOCK_INIT;
 static HANDLE wake, job;
 static HANDLE helper, to_helper, from_helper;
 static WCHAR *wanted;
-static uint32_t wanted_w, wanted_h, wanted_no, working_no, done_no;
+static uint32_t wanted_w, wanted_h, wanted_for, wanted_no, working_no, done_no;
 static ULONGLONG began;
 static Preview done;
 static BYTE *done_data;
@@ -415,7 +438,7 @@ static DWORD WINAPI ask_helper(void *unused) {
         AcquireSRWLockExclusive(&lock);
         WCHAR *path = wanted;
         wanted = NULL;
-        Preview ask = { .magic = MAGIC, .w = wanted_w, .h = wanted_h }, p = {0};
+        Preview ask = { .magic = MAGIC, .kind = wanted_for, .w = wanted_w, .h = wanted_h }, p = {0};
         if (path) {
             working_no = wanted_no;
             began = GetTickCount64();
@@ -461,8 +484,8 @@ int32_t grew_preview_dpi(void) {
 }
 
 // Asks for a preview of a file that fits in this many pixels. Whatever was asked before no longer matters.
-// Returns the question's number, or 0.
-uint32_t grew_preview_ask(const uint16_t *path, uint32_t w, uint32_t h) {
+// `what_for` is one of the numbers in `preview.h`. Returns the question's number, or 0.
+uint32_t grew_preview_ask(const uint16_t *path, uint32_t w, uint32_t h, uint32_t what_for) {
     WCHAR *own = _wcsdup((const WCHAR *)path);
     if (!own || wcslen(own) >= LONGEST - 1 || w == 0 || h == 0) { free(own); return 0; }
     if (!wake) {
@@ -485,6 +508,7 @@ uint32_t grew_preview_ask(const uint16_t *path, uint32_t w, uint32_t h) {
     wanted = own;
     wanted_w = min(w, MOST_SIDE);
     wanted_h = min(h, MOST_SIDE);
+    wanted_for = what_for;
     if (++wanted_no == 0) wanted_no = 1;
     uint32_t no = wanted_no;
     ReleaseSRWLockExclusive(&lock);
@@ -526,9 +550,9 @@ uint32_t grew_preview_helper(void) {
 }
 
 // Makes a preview right here, without the helper. For tests.
-int32_t grew_preview_now(const uint16_t *path, uint32_t w, uint32_t h, uint32_t *out) {
+int32_t grew_preview_now(const uint16_t *path, uint32_t w, uint32_t h, uint32_t what_for, uint32_t *out) {
     HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    Preview box = { .w = w, .h = h }, p;
+    Preview box = { .kind = what_for, .w = w, .h = h }, p;
     BYTE *data = NULL;
     make((const WCHAR *)path, &box, &p, &data);
     if (!data) p.bytes = 0;

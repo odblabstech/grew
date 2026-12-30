@@ -4,6 +4,7 @@ The details behind the [README](../README.md): every key, what Grew changes and 
 keeps on your PC.
 
 - [Use](#use)
+- [Icons](#icons)
 - [Preview](#preview)
 - [Changing files](#changing-files)
 - [How it keeps up](#how-it-keeps-up)
@@ -24,11 +25,22 @@ Rest the mouse on an icon at the top to see its name and its key.
 | Alt+Up | up one folder |
 | Ctrl+H | show or hide hidden files |
 | Alt+P | show or hide the preview |
+| Alt+I | show folders as icons or as a list |
 | F5 | read the folder again |
 | Right-click, Shift+F10 | menu for what is picked, or for the open folder |
 
 The menu can also open a file with another program, copy its path, and show it in Windows Explorer or in
 Windows' Properties window.
+
+## Icons
+
+Folders can be shown as icons next to each other, with small pictures of photos, videos, PDFs and album covers, and
+the icons of apps. Grew remembers the choice. The arrow keys go in all four directions, and a click on Name, Changed or
+Size sorts as in the list. Search results and the largest files stay a list, because it says where each of them is.
+
+Shortcuts get a plain icon: they can point to a picture on another computer, and asking for it would tell that
+computer. What can be shown besides common pictures and PDFs depends on what is installed. The window takes about 20 MB more
+memory with icons.
 
 ## Preview
 
@@ -41,7 +53,8 @@ It may take 10 seconds for a file, and goes away after 15 seconds without work. 
 photo took about 50 ms and a PDF about 250 ms.
 
 The preview only reads. It doesn't download files that are only online, and Grew keeps nothing of what it
-shows. For videos and such, Windows may keep a small picture in its own store, as it does for Windows Explorer.
+shows. For videos and such, and for all pictures among the icons, Windows may keep a small picture in its own store, as it does
+for Windows Explorer.
 
 ## Changing files
 

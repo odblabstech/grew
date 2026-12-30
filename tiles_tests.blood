@@ -1,0 +1,224 @@
+/// Icons next to each other: where they are, the keys and the mouse among them, and their pictures.
+namespace grew
+
+/// Twenty things in a list with room for five next to each other. Every fourth is a folder.
+priv fn sample_tiles() -> State {
+    let things: Vec<Thing> = []
+    for i in 0..20 { things.push(Thing { name: if i % 4 == 0 { "$i" } else { "$i.jpg" }, is_folder: i % 4 == 0 }) }
+    State { only_in: "C:\\play", place: "C:\\play", things: move things, tiles: true, area: ui.Rect.new(228.0, 170.0, 600.0, 400.0), view: 400.0 }
+}
+
+test "icons fill the list, and the mouse finds each of them" {
+    let s = sample_tiles()
+    assert s.across() == 5 && s.rows() == 4
+    for i in 0..20 {
+        let (x, y) = s.corner(i)
+        assert s.thing_at(x + 1.0, y + 1.0) == .Some(i) && s.thing_at(x + 100.0, y + 140.0) == .Some(i)
+    }
+    assert s.thing_at(605.0, 10.0).is_none() && s.thing_at(-1.0, 10.0).is_none() && s.thing_at(10.0, 4.0 * s.line() + 1.0).is_none()
+    // The last row may not be full.
+    s.things.truncate(17)
+    assert s.rows() == 4 && s.thing_at(300.0, 3.0 * s.line() + 5.0).is_none()
+    // Files can be dropped on a folder, and beside it in the open one.
+    let a = Areas { list: s.area }
+    assert s.target_at(a, 230.0, 180.0) == .Line(0) && s.target_at(a, 400.0, 180.0) == .Here
+    s.scroll_to(1.0e6)
+    assert s.y == 4.0 * s.line() - 400.0
+    let (from, until) = s.rows_shown()
+    assert from == 1 && until == 4
+
+    // However narrow the list is, there is one.
+    s.area = ui.Rect.new(0.0, 0.0, 50.0, 400.0)
+    assert s.across() == 1 && s.rows() == 17
+    // Results and large files are always lines.
+    s.searching = true
+    assert !s.tiled() && s.line() == 44.0 && s.across() == 1
+    s.searching = false
+    s.tab = .Files
+    assert !s.tiled()
+}
+
+test "changing between lines and icons keeps the same things in sight" {
+    let s = sample_tiles()
+    for i in 20..400 { s.things.push(Thing { name: "$i.jpg" }) }
+    s.scroll_to(20.0 * s.line())
+    s.switch_tiles()
+    assert !s.tiled() && s.y == 100.0 * s.line()
+    s.picked = .Some(105)
+    s.switch_tiles()
+    assert s.tiled() && s.rows_shown().0 <= 21 && s.rows_shown().1 > 21
+}
+
+test "long names take two lines at most" {
+    assert tile_lines("short.txt", 106.0) == ["short.txt"] && tile_lines("", 106.0) == [""]
+    assert tile_lines("grew-test-folder.txt", 106.0) == ["grew-test-", "folder.txt"]
+    assert tile_lines("Holiday in Italy.jpg", 106.0) == ["Holiday in ", "Italy.jpg"]
+    // Nowhere to cut: anywhere, and nothing gets lost.
+    let whole = tile_lines("abcdefghijklmnopqrstuvwx", 106.0)
+    assert whole.len() == 2 && "${whole[0]}${whole[1]}" == "abcdefghijklmnopqrstuvwx"
+    let long = tile_lines("a very long name of a file that nobody would ever type.docx", 106.0)
+    assert long.len() == 2 && long[0].starts_with("a very") && long[1].contains("…") && long[1].ends_with("ype.docx")
+    // Chinese letters are twice as wide.
+    for part in tile_lines("漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字", 106.0) {
+        let n: u64 = 0
+        for c in part.chars() { n += 1 }
+        assert n <= 9
+    }
+    // However narrow it is.
+    for w in 0..40 { assert tile_lines("漢 wide name.jpg", w.to_f32()).len() == 2 }
+}
+
+/// The library can't run `update` while it handles input, so what it sends waits in `got`.
+priv struct Board { s: State, got: Vec<Msg> = [] }
+
+priv fn body() -> ui.Id { ui.key("window").child("root").child("main").child("middle").child("frame").child("body").child("lines") }
+
+priv fn show_board(mut w: ui.Scene<Msg>, mut a: Board) {
+    // The second time with the width that the first one told.
+    for _ in 0..2 {
+        let sh = ui.FakeShell {}
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a.s, mut v) })
+        if w.rect_of(body()) is .Some(at) {
+            a.s.area = at
+            a.s.view = at.h
+        }
+    }
+}
+
+priv fn give(mut w: ui.Scene<Msg>, mut a: Board, ev: ui.Input) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    w.input_with(mut a, ev, { a, mut v => draw(a.s, mut v) }) { mut a, move msg, move cmds =>
+        a.got.push(move msg)
+        cmds
+    }
+    let cmds = ui.Cmds.new<Msg>()
+    for msg in std.mem.take(mut a.got) { update(mut a.s, msg.clone(), mut cmds) }
+    show_board(mut w, mut a)
+    while cmds.pop() is .Some(e) {
+        if e is .Focus { key } { w.input_with(mut a, .Focus { id: key }, { a, mut v => draw(a.s, mut v) }) { mut a, move msg, move cmds => cmds } }
+    }
+    show_board(mut w, mut a)
+}
+
+priv fn hit(mut w: ui.Scene<Msg>, mut a: Board, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    give(mut w, mut a, .Key { key, mods })
+}
+
+test "keys, clicks and typing a name work among icons" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        std.sys.Fs.make_dir_all("$dir\\play")?
+        std.sys.write_text("$dir\\play\\$TEST_MARK", "")?
+        for i in 10..30 { std.sys.write_text("$dir\\play\\$i.txt", "")? }
+        let play = test_folder("$dir\\play")
+        let a = Board { s: State { dir: "$dir\\data", only_in: play.clone(), place: play.clone(), sort: .Name } }
+        update(mut a.s, .Reload, mut ui.Cmds.new<Msg>())
+        let w = ui.Scene.open<Msg>(4096, 1200.0, 700.0)
+        defer w.close()
+        show_board(mut w, mut a)
+        hit(mut w, mut a, .Char { ch: 'i' }, ui.Mods { opt: true })
+        assert a.s.tiled() && tiles_wanted(a.s.dir)
+
+        // Twenty files and the mark.
+        let across = a.s.across()
+        assert across > 4 && a.s.things.len() == 21
+        let list = body().child("list")
+        let r = w.rect_of(list.index(1).index(across + 1)) ?? ui.Rect.zero()
+        assert r.w > 100.0 && r.h > 100.0
+        let (x, y) = a.s.corner(across + 1)
+        assert std.f32.abs(r.x - a.s.area.x - x) < 1.0 && std.f32.abs(r.y - a.s.area.y - y) < 1.0
+        for ev in [ui.Input.Move { x: r.x + 30.0, y: r.y + 30.0 }, .Down { x: r.x + 30.0, y: r.y + 30.0 }, .Up { x: r.x + 30.0, y: r.y + 30.0 }] { give(mut w, mut a, ev) }
+        let at = (across + 1).to_u32()
+        assert a.s.picked == .Some(at)
+        hit(mut w, mut a, .Right)
+        assert a.s.picked == .Some(at + 1)
+        hit(mut w, mut a, .Up)
+        assert a.s.picked == .Some(2)
+        // There is nothing above the first row.
+        hit(mut w, mut a, .Up)
+        assert a.s.picked == .Some(2)
+        hit(mut w, mut a, .Left)
+        hit(mut w, mut a, .Down)
+        assert a.s.picked == .Some(at)
+        hit(mut w, mut a, .End)
+        assert a.s.picked == .Some(20)
+        hit(mut w, mut a, .Down)
+        assert a.s.picked == .Some(20)
+        hit(mut w, mut a, .Home)
+        hit(mut w, mut a, .Right, ui.Mods { shift: true })
+        hit(mut w, mut a, .Down, ui.Mods { shift: true })
+        assert a.s.count_picked().0 == across + 2
+
+        // The name is typed below its own picture.
+        a.s.sort = .Name
+        hit(mut w, mut a, .Home)
+        while name_of(a.s.path_of((a.s.picked ?? 0).to_u64())) != "12.txt" { hit(mut w, mut a, .Right) }
+        let i = (a.s.picked ?? 0).to_u64()
+        hit(mut w, mut a, .F { n: 2 })
+        let field = list.child("naming").child("edit").child("name")
+        let f = w.rect_of(field) ?? ui.Rect.zero()
+        let (x, y) = a.s.corner(i)
+        assert f.w > 80.0 && w.focused() == field
+        assert f.x >= a.s.area.x + x && std.f32.abs(f.bottom() - a.s.area.y - y - tile_field_end()) < 1.0
+        give(mut w, mut a, .Commit { text: "13" })
+        hit(mut w, mut a, .Enter)
+        assert a.s.is_naming() && a.s.wrong.contains("already")
+        let note = w.rect_of(ui.key("window").child("wrong").child("panel")) ?? ui.Rect.zero()
+        assert note.y >= f.bottom() && note.right() <= 1200.0
+        give(mut w, mut a, .Commit { text: "x" })
+        // Arrows move in the name, not among the icons.
+        hit(mut w, mut a, .Left)
+        assert a.s.is_naming()
+        hit(mut w, mut a, .Enter)
+        assert is_there("$play\\13x.txt") && !is_there("$play\\12.txt")
+
+        hit(mut w, mut a, .Char { ch: 'i' }, ui.Mods { opt: true })
+        assert !a.s.tiled() && !tiles_wanted(a.s.dir)
+    }
+}
+
+test "only what can have a picture is asked for, once" {
+    let s = sample_tiles()
+    s.things = [
+        Thing { name: "folder.jpg", is_folder: true }, Thing { name: "a.txt" }, Thing { name: "b.JPG" }, Thing { name: "c.zip" }
+        Thing { name: "d.pdf" }, Thing { name: "e.exe" }, Thing { name: "f.mp4" }, Thing { name: "g.lnk" }
+    ]
+    let asked: Vec<str> = []
+    while s.next_thumb() is .Some(i) {
+        asked.push(s.things[i].name.clone())
+        // One of them turns out to have none.
+        let image = if i == 4 { ui.ImageId.none() } else { ui.ImageId { raw: i.to_u32() } }
+        s.thumbs.put(Thumb { name: s.things[i].name.clone(), stamp: stamp_of(s.things[i]), image, w: 10.0, h: 10.0 })
+    }
+    assert asked == ["b.JPG", "d.pdf", "e.exe", "f.mp4"]
+    assert s.thumbs.held == 3 && s.thumb_of(s.things[2]).is_some() && s.thumb_of(s.things[4]).is_none() && s.thumb_of(s.things[0]).is_none()
+    // One that changed is asked for again, and shows the old picture until then.
+    s.things[2].size = 99
+    assert s.next_thumb() == .Some(2) && s.thumb_of(s.things[2]).is_some()
+
+    // What is out of sight goes.
+    s.thumbs.place = s.place.clone()
+    s.things = [Thing { name: "e.exe" }, Thing { name: "new.jpg" }]
+    assert s.drop_thumbs() == [ui.ImageId { raw: 2 }, ui.ImageId { raw: 6 }]
+    assert s.thumbs.held == 1 && s.thumbs.all.len() == 1 && s.thumb_of(s.things[0]).is_some()
+}
+
+test "small pictures come from Windows or from the file" {
+    provide { std.sys.Host, Win, Viewer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        std.sys.Fs.write("$dir\\a.bmp", small_bmp(200, 100))?
+        std.sys.write_text("$dir\\text.jpg", "This is only text.")?
+        let answer = Vec.filled<u32>(ANSWER, 0)
+        assert Viewer.now(std.sys.utf8_to_utf16_nul("$dir\\a.bmp"), 104, 80, FOR_ICONS, mut answer) != 0
+        assert answer[1] == 1 && answer[2] <= 104 && answer[3] <= 80 && answer[2] == answer[3] * 2
+        // No text among the icons, whatever the file is called.
+        assert Viewer.now(std.sys.utf8_to_utf16_nul("$dir\\text.jpg"), 104, 80, FOR_ICONS, mut answer) != 0
+        assert answer[1] == 0 && answer[9] == 0
+        assert Viewer.now(std.sys.utf8_to_utf16_nul("$dir\\not there.jpg"), 104, 80, FOR_ICONS, mut answer) != 0
+        assert answer[1] == 5
+    }
+}

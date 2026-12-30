@@ -13,7 +13,7 @@ priv const LIST_MARGIN: f32 = 18.0
 @derive(Copy, Eq)
 pub enum Choice {
     Open, OpenWith, Reveal, Explorer, Cut, Copy, Paste, Rename, Delete
-    NewFolder, Undo, Hidden, Reload, CopyPath, Properties
+    NewFolder, Undo, Icons, Hidden, Reload, CopyPath, Properties
 }
 
 pub struct MenuItem {
@@ -62,6 +62,7 @@ pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
             if s.steps.len() > 0 { out.push(MenuItem { choice: .Undo, label: undo_label(s.steps[s.steps.len() - 1].did), key: "Ctrl+Z", icon: "arrow.uturn.backward" }) }
         }
         out.push(MenuItem { choice: .Reload, label: "Refresh", key: "F5", icon: "arrow.clockwise", group: true })
+        out.push(MenuItem { choice: .Icons, label: if s.tiles { "Show as a list" } else { "Show as icons" }, key: "Alt+I", icon: if s.tiles { "list.bullet" } else { TILES_ICON } })
         out.push(MenuItem { choice: .Hidden, label: if s.show_hidden { "Hide hidden files" } else { "Show hidden files" }, key: "Ctrl+H", icon: if s.show_hidden { "eye.slash" } else { "eye" } })
         out.push(MenuItem { choice: .Explorer, label: "Open in Windows Explorer", icon: "arrow.up.right.square", group: true })
         out.push(MenuItem { choice: .CopyPath, label: "Copy path", icon: "link" })

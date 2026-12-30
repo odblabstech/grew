@@ -5,15 +5,16 @@ namespace grew
 pub shareable extern service Viewer {
     /// How many pixels 96 points take on the window's screen.
     fn dpi() -> i32 = "grew_preview_dpi"
-    /// Asks for a preview in this many pixels at most. Gives the question's number, or 0.
-    fn ask(@ptr path: [u16], w: u32, h: u32) -> u32 = "grew_preview_ask"
+    /// Asks for a preview in this many pixels at most, for the panel or for the icons. Gives the question's
+    /// number, or 0. Whatever was asked before gets no answer any more.
+    fn ask(@ptr path: [u16], w: u32, h: u32, what_for: u32) -> u32 = "grew_preview_ask"
     /// Not 0 when the answer to that question is there. `out` needs room for `ANSWER` numbers.
     fn look(question: u32, @ptr mut out: [u32]) -> i32 = "grew_preview_look"
     fn take(@ptr mut out: [u8], room: u32) -> u32 = "grew_preview_take"
     /// The number of the helper's process, or 0. For tests.
     fn helper() -> u32 = "grew_preview_helper"
     /// The same as asking, but right here and without the helper. For tests.
-    fn now(@ptr path: [u16], w: u32, h: u32, @ptr mut out: [u32]) -> i32 = "grew_preview_now"
+    fn now(@ptr path: [u16], w: u32, h: u32, what_for: u32, @ptr mut out: [u32]) -> i32 = "grew_preview_now"
 }
 
 pub const PREVIEW_WIDTH: f32 = 300.0
@@ -27,7 +28,10 @@ priv const TEXT_LINE: f32 = 15.0
 /// How many letters fit next to each other, all being equally wide.
 priv const TEXT_WIDTH: u64 = 40
 priv const MOST_LINES: u64 = 4000
-priv const ANSWER: u64 = 10
+pub const ANSWER: u64 = 10
+/// What a preview is for; the same numbers are in `preview.h`.
+pub const FOR_PANEL: u32 = 0
+pub const FOR_ICONS: u32 = 1
 /// A file that takes longer than this says so.
 priv const SLOW_NS: u64 = 400_000_000
 /// Its presence means the user turned the preview off.
@@ -88,7 +92,7 @@ pub fn State.previewed(s: State) -> Option<u64> {
 }
 
 /// Changes when the file does.
-priv fn stamp_of(t: Thing) -> u64 { (t.size << 32) ^ (t.size >> 32) ^ t.changed.to_u64() }
+pub fn stamp_of(t: Thing) -> u64 { (t.size << 32) ^ (t.size >> 32) ^ t.changed.to_u64() }
 
 /// Asks about the picked file and takes in the answer. `keep` gets a picture's pixels and size; it returns
 /// false when it can't keep them.
@@ -98,7 +102,9 @@ pub fn State.follow_preview(mut s: State, keep: |[u8], u64, u64| -> bool) needs 
         let path = s.path_of(i)
         if !s.things[i].is_folder && (path != s.asked.path || stamp != s.asked.stamp) {
             let dpi = Viewer.dpi().to_f32()
-            let question = Viewer.ask(std.sys.utf8_to_utf16_nul(path), (ROOM_W * dpi / 96.0).to_u32(), (ROOM_H * dpi / 96.0).to_u32())
+            let question = Viewer.ask(std.sys.utf8_to_utf16_nul(path), (ROOM_W * dpi / 96.0).to_u32(), (ROOM_H * dpi / 96.0).to_u32(), FOR_PANEL)
+            // One that was being made for the icons is asked for again afterwards.
+            s.thumbs.question = 0
             s.asked = Asked { path: move path, stamp, question, since: std.perf.now_ns() }
         }
     }
@@ -137,7 +143,7 @@ pub fn read_answer(answer: [u32], bytes: [u8], dpi: f32) -> Peek {
 }
 
 /// Whether a letter takes the room of two, as Chinese and Japanese ones and most small pictures do.
-priv fn is_broad(c: u32) -> bool {
+pub fn is_broad(c: u32) -> bool {
     (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0x1F300 && c <= 0x1FAFF) || (c >= 0x20000 && c <= 0x3FFFD)
 }
 

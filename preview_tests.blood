@@ -90,7 +90,7 @@ test "the text can't be scrolled out of sight" {
 /// Makes a preview without the helper.
 priv fn peek_at(path: str) -> Peek needs { Viewer } {
     let answer = Vec.filled<u32>(10, 0)
-    assert Viewer.now(std.sys.utf8_to_utf16_nul(path), 272, 400, mut answer) != 0
+    assert Viewer.now(std.sys.utf8_to_utf16_nul(path), 272, 400, FOR_PANEL, mut answer) != 0
     let bytes = Vec.filled<u8>(std.num.max(answer[9], 1).to_u64(), 0)
     let got = Viewer.take(mut bytes, answer[9]).to_u64()
     assert got == answer[9].to_u64()
@@ -100,7 +100,7 @@ priv fn peek_at(path: str) -> Peek needs { Viewer } {
 }
 
 /// A picture of `w` by `h` in the simplest format Windows knows.
-priv fn small_bmp(w: u32, h: u32) -> Vec<u8> {
+pub fn small_bmp(w: u32, h: u32) -> Vec<u8> {
     let out: Vec<u8> = ['B', 'M']
     let row = (w * 3 + 3) / 4 * 4
     for n in [54 + row * h, 0, 54, 40, w, h, 0x0018_0001, 0, row * h, 0, 0, 0, 0] { out.push_u32_le(n) }

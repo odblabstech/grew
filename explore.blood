@@ -15,8 +15,11 @@ priv const ROOM_FOR_DATES: f32 = 420.0
 pub const NAME_SIZE: f32 = 13.5
 /// How far the letters are from the edge of the field for a name.
 priv const NAME_INSET: f32 = 7.0
+pub const FIELD_HEIGHT: f32 = 25.0
 /// The room that the note about a name needs below its line.
 priv const WRONG_ROOM: f32 = 36.0
+/// How wide that note can get.
+priv const WRONG_WIDTH: f32 = 420.0
 /// How many names the question before deleting shows.
 priv const MOST_NAMED: u64 = 5
 /// How many folders of a long path are shown.
@@ -66,8 +69,14 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Ahead)
     v.key(.Up, ui.Mods { opt: true }, .Up)
-    v.key(.Up, none, .Step(-1))
-    v.key(.Down, none, .Step(1))
+    // Among icons these go to the row above and below, and the other two along it.
+    let across = s.across().to_i32()
+    v.key(.Up, none, .Step(-across))
+    v.key(.Down, none, .Step(across))
+    if s.tiled() {
+        v.key(.Left, none, .Step(-1))
+        v.key(.Right, none, .Step(1))
+    }
     v.key(.PageUp, none, .Step(-page(s)))
     v.key(.PageDown, none, .Step(page(s)))
     v.key(.Home, none, .Edge(false))
@@ -78,6 +87,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'h' }, ui.Mods { ctrl: true }, .Hidden)
     v.key(.Char { ch: 'h' }, ui.Mods { cmd: true }, .Hidden)
     v.key(.Char { ch: 'p' }, ui.Mods { opt: true }, .Preview)
+    v.key(.Char { ch: 'i' }, ui.Mods { opt: true }, .Icons)
     v.key(.Char { ch: 'f' }, ui.Mods { ctrl: true }, .Focus)
     v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Focus)
     if !s.only_in.is_empty() {
@@ -86,8 +96,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'n' }, ui.Mods { ctrl: true, shift: true }, .AskFolder)
         v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .AskFolder)
         let shift = ui.Mods { shift: true }
-        v.key(.Up, shift, .StretchBy(-1))
-        v.key(.Down, shift, .StretchBy(1))
+        v.key(.Up, shift, .StretchBy(-across))
+        v.key(.Down, shift, .StretchBy(across))
+        if s.tiled() {
+            v.key(.Left, shift, .StretchBy(-1))
+            v.key(.Right, shift, .StretchBy(1))
+        }
         v.key(.PageUp, shift, .StretchBy(-page(s)))
         v.key(.PageDown, shift, .StretchBy(page(s)))
         v.key(.Home, shift, .StretchTo(false))
@@ -122,7 +136,7 @@ pub fn undo_label(did: Did) -> str {
     }
 }
 
-priv fn page(s: State) -> i32 { std.num.max((s.view / s.line()).to_i32() - 1, 1) }
+priv fn page(s: State) -> i32 { std.num.max((s.view / s.line()).to_i32() - 1, 1) * s.across().to_i32() }
 
 priv fn draw_side(s: State, l: Look, mut v: ui.View<Msg>) {
     v.col("side", ui.Box { w: .Fixed(SIDE_WIDTH), h: .Fill, gap: 2.0 }) { mut v =>
@@ -284,11 +298,16 @@ priv fn draw_column(s: State, l: Look, key: str, name: str, w: ui.Sizing, sort: 
 }
 
 priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
-    let anywhere = s.anywhere()
     let line = s.line()
-    let count = s.things.len()
     v.col("frame", ui.Box { h: .Fill, gap: 4.0, style: if s.drops_on(.Here) { l.list_target } else { l.list } }) { mut v =>
-        if !anywhere {
+        if s.tiled() {
+            // Icons have no columns, but they are sorted the same way.
+            v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 22.0, style: l.columns }) { mut v =>
+                draw_column(s, l, "name", "Name", .Hug, .Name, false, mut v)
+                draw_column(s, l, "changed", "Changed", .Hug, .Changed, false, mut v)
+                draw_column(s, l, "size", "Size", .Hug, .Size, false, mut v)
+            }
+        } else if !s.anywhere() {
             v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, style: l.columns }) { mut v =>
                 v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
                 draw_column(s, l, "name", "Name", .Fill, .Name, false, mut v)
@@ -302,12 +321,13 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
                 // A click below the lines doesn't get past here.
                 if s.is_naming() { v.on_click(.Yes) }
                 // Only the lines on screen are made, however long the list is.
-                let first = std.num.min((s.y / line).to_u64(), count - 1)
-                let end = std.num.min(first + (s.view / line).to_u64() + 3, count)
-                let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * line - s.y, sticky: .None, count }
+                let (first, end) = s.rows_shown()
+                let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * line - s.y, sticky: .None, count: s.rows() }
                 v.list("list", ui.Box { h: .Fill }, at) { mut v =>
                     let naming = s.naming_line()
-                    for i in first..end { if naming == .Some(i) { draw_naming(s, i, l, mut v) } else { draw_line(s, i, l, mut v) } }
+                    for i in first..end {
+                        if s.tiled() { draw_tiles(s, i, naming, l, mut v) } else if naming == .Some(i) { draw_naming(s, i, l, mut v) } else { draw_line(s, i, l, mut v) }
+                    }
                 }
             }
             v.on_input { move e => match e.kind {
@@ -325,7 +345,7 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
 
 /// The scroll bar, shown when the list is longer than its place.
 priv fn draw_track(s: State, l: Look, mut v: ui.View<Msg>) {
-    let whole = s.things.len().to_f32() * s.line()
+    let whole = s.tall()
     if whole <= s.view {
         v.spacer("track", .Fixed(TRACK_WIDTH), .Fill)
         return
@@ -366,10 +386,10 @@ priv fn State.shows_dates(s: State) -> bool {
 }
 
 /// The icon of a file, folder or link.
-pub fn draw_icon(l: Look, t: Thing, faded: bool, mut v: ui.View<Msg>) {
+pub fn draw_icon(l: Look, t: Thing, faded: bool, mut v: ui.View<Msg>, side: f32 = 16.0) {
     let kind = if t.is_link { Kind { icon: "arrow.up.right.square" } } else if t.is_folder { Kind { icon: "folder.fill" } } else { kind_of(t.name) }
     let ink = if faded { l.t.muted } else if t.is_folder { l.folder } else if kind.ink is .Some(rgb) { ui.Color.from_rgb(rgb, 1.0) } else { l.t.muted }
-    mark(mut v, "icon", kind.icon, 16.0, ink)
+    mark(mut v, "icon", kind.icon, side, ink)
 }
 
 pub fn name_face(t: Thing) -> u8 { if t.is_folder { ui.FACE_MEDIUM } else { 0 } }
@@ -381,29 +401,37 @@ priv fn draw_naming(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
         v.on_click(.Pick(i.to_u32()))
         v.row("edit", ui.Box { align: .Center, gap: 12.0 - NAME_INSET }) { mut v =>
             draw_icon(l, t, t.hidden, mut v)
-            let field = v.style(ui.Style {
-                pad: ui.Insets.xy(NAME_INSET, 3.0), radius: 4.0, focus_for: v.scope_id().child("name"), font: ui.Font.sized(NAME_SIZE, name_face(t))
-                bg: .Some(l.t.bg), color: .Some(l.t.text), border_w: 1.0, border: .Some(if s.wrong.is_empty() { l.t.bg } else { l.folder })
-            })
-            v.text_field("name", "Name", s.typed, ui.FieldSpec { w: .Fill, h: .Fixed(25.0), style: field }) { move change => .Typed(move change) }
-            let none = ui.Mods {}
-            v.on_key(.Enter, none, .Yes)
-            v.on_key(.Escape, none, .No)
-            v.on_key(.Tab, none, .Yes)
-            v.on_key(.Tab, ui.Mods { shift: true }, .Yes)
+            draw_field(s, t, l, mut v)
         }
         draw_facts(s, i, l, mut v)
     }
+}
+
+/// The field for a name.
+pub fn draw_field(s: State, t: Thing, l: Look, mut v: ui.View<Msg>) {
+    let field = v.style(ui.Style {
+        pad: ui.Insets.xy(NAME_INSET, 3.0), radius: 4.0, focus_for: v.scope_id().child("name"), font: ui.Font.sized(NAME_SIZE, name_face(t))
+        bg: .Some(l.t.bg), color: .Some(l.t.text), border_w: 1.0, border: .Some(if s.wrong.is_empty() { l.t.bg } else { l.folder })
+    })
+    v.text_field("name", "Name", s.typed, ui.FieldSpec { w: .Fill, h: .Fixed(FIELD_HEIGHT), style: field }) { move change => .Typed(move change) }
+    let none = ui.Mods {}
+    v.on_key(.Enter, none, .Yes)
+    v.on_key(.Escape, none, .No)
+    v.on_key(.Tab, none, .Yes)
+    v.on_key(.Tab, ui.Mods { shift: true }, .Yes)
 }
 
 /// Why the typed name can't be used, next to its field.
 priv fn draw_wrong(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.wrong.is_empty() { return }
     let .Some(i) = s.naming_line() else { return }
-    let top = s.area.y + i.to_f32() * s.line() - s.y
-    let below = top + s.line() + WRONG_ROOM <= s.area.bottom()
-    let left = s.area.x + 10.0 + 16.0 + 12.0 - NAME_INSET
-    let pad = ui.Insets { left, top: if below { top + s.line() + 2.0 } else { 0.0 }, right: std.num.max(v.width() - s.area.right(), 0.0), bottom: if below { 0.0 } else { v.height() - top + 2.0 } }
+    let (x, y) = s.corner(i)
+    let end = s.area.y + y + if s.tiled() { tile_field_end() } else { s.line() }
+    let top = end - if s.tiled() { FIELD_HEIGHT } else { s.line() }
+    let below = end + WRONG_ROOM <= s.area.bottom()
+    // At the right there may be too little room for it under a tile.
+    let left = s.area.x + if s.tiled() { std.num.clamp(x, 0.0, std.num.max(s.area.w - WRONG_WIDTH, 0.0)) } else { 10.0 + 16.0 + 12.0 - NAME_INSET }
+    let pad = ui.Insets { left, top: if below { end + 2.0 } else { 0.0 }, right: std.num.max(v.width() - s.area.right(), 0.0), bottom: if below { 0.0 } else { v.height() - top + 2.0 } }
     let place = v.style(ui.Style { overlay: true, blocks_input: false, pad })
     v.col("wrong", ui.Box { h: .Fill, justify: if below { .Start } else { .End }, style: place }) { mut v =>
         let panel = v.style(ui.Style {
@@ -444,21 +472,29 @@ priv fn draw_delete(s: State, l: Look, mut v: ui.View<Msg>) {
         }
     }
 }
+
+/// Hidden, or waiting to be moved.
+pub fn State.is_faded(s: State, i: u64) -> bool { s.things[i].hidden || (s.cut.len() > 0 && s.cut.lookup(s.path_of(i)).is_some()) }
+
+/// Lets a line or an icon be clicked and dragged.
+pub fn take_mouse(s: State, i: u64, mut v: ui.View<Msg>) {
+    v.on_click(.Pick(i.to_u32()))
+    // With this the library no longer counts a press as a click, so letting go near it picks the line.
+    if s.only_in.is_empty() { return }
+    v.on_drag { e => match e.kind {
+        .Move => if !s.drag.pulled && is_pull(e.dx, e.dy) { .Some(.Pull(i.to_u32())) } else { .None }
+        .End => if s.drag.pulled { .Some(.LetGo) } else if is_pull(e.dx, e.dy) { .None } else { .Some(.Pick(i.to_u32())) }
+        .Cancel => if s.drag.pulled { .Some(.LetGo) } else { .None }
+        _ => .None
+    } }
+}
+
 priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
     let t = s.things[i]
     let anywhere = s.anywhere()
-    let faded = t.hidden || (s.cut.len() > 0 && s.cut.lookup(s.path_of(i)).is_some())
+    let faded = s.is_faded(i)
     v.row_ix(i, ui.Box { h: .Fixed(s.line()), align: .Center, gap: 12.0, style: if s.drops_on(.Line(i.to_u32())) { l.target } else if t.picked { l.picked } else { l.open } }) { mut v =>
-        v.on_click(.Pick(i.to_u32()))
-        // With this the library no longer counts a press as a click, so letting go near it picks the line.
-        if !s.only_in.is_empty() {
-            v.on_drag { e => match e.kind {
-                .Move => if !s.drag.pulled && is_pull(e.dx, e.dy) { .Some(.Pull(i.to_u32())) } else { .None }
-                .End => if s.drag.pulled { .Some(.LetGo) } else if is_pull(e.dx, e.dy) { .None } else { .Some(.Pick(i.to_u32())) }
-                .Cancel => if s.drag.pulled { .Some(.LetGo) } else { .None }
-                _ => .None
-            } }
-        }
+        take_mouse(s, i, mut v)
         v.describe(0, t.name)
         draw_icon(l, t, faded, mut v)
         v.col("name", ui.Box { gap: 1.0 }) { mut v =>

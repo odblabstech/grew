@@ -6,7 +6,7 @@ pub const TOOL: f32 = 32.0
 pub const HINT_WAIT_MS: i64 = 450
 priv const HINT_WIDTH: f32 = 240.0
 /// In a window narrower than this, "New folder" is only an icon too.
-priv const ROOM_FOR_WORDS: f32 = 1000.0
+priv const ROOM_FOR_WORDS: f32 = 1040.0
 /// In one narrower than this, the views and the gaps shrink too.
 priv const NARROW: f32 = 920.0
 
@@ -149,6 +149,9 @@ priv fn draw_tools(s: State, l: Look, mut v: ui.View<Msg>) {
             split(mut v, l, "c")
         }
         tool(s, l, mut v, "hidden", Tool { label: if s.show_hidden { "Hide hidden files" } else { "Show hidden files" }, key: "Ctrl+H", icon: "eye", lit: .Some(s.show_hidden) }, .Hidden)
+        // Results and large files stay lines, which say where each thing is.
+        let icons = Tool { label: if s.tiles { "Show as a list" } else { "Show as icons" }, key: "Alt+I", icon: TILES_ICON, lit: .Some(s.tiled()), off: s.anywhere() }
+        tool(s, l, mut v, "icons", icons, .Icons)
         tool(s, l, mut v, "preview", Tool { label: if s.preview { "Hide preview" } else { "Show preview" }, key: "Alt+P", icon: PANE_ICON, lit: .Some(s.preview) }, .Preview)
     }
 }

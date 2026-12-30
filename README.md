@@ -44,6 +44,7 @@ By week, month or year, and what was freed too.
 
 - **Folder sizes**, right in the list. They keep up by themselves.
 - **Preview** of pictures, text, code, videos and PDFs next to the list.
+- **List or icons**, with small pictures of your photos, videos and PDFs.
 - **Copy, move, rename and delete** to the Recycle Bin, by key, menu or dragging, also to and from Windows Explorer.
 - **Undo** with Ctrl+Z.
 - **Largest files** on the whole drive.
@@ -93,7 +94,7 @@ holds 2.1 million files. It is one PC, so yours will give other numbers.
 
 It needs 64-bit Windows 10 or 11 and a processor with AVX2, which most made since about 2013 have.
 
-Handy keys: **Ctrl+F** search, **Backspace** back, **Alt+P** preview, **Ctrl+H** hidden files. The [guide](docs/guide.md) has them all.
+Handy keys: **Ctrl+F** search, **Backspace** back, **Alt+P** preview, **Alt+I** icons, **Ctrl+H** hidden files. The [guide](docs/guide.md) has them all.
 
 ## Permission and privacy
 

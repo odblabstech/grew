@@ -35,12 +35,23 @@ pub struct Look {
     address: ui.StyleId
     status: ui.StyleId
     news: ui.StyleId
+    /// A file or folder as an icon, and its name and size below the picture.
+    tile: ui.StyleId
+    tile_picked: ui.StyleId
+    tile_target: ui.StyleId
+    tile_name: ui.StyleId
+    tile_folder: ui.StyleId
+    tile_faded: ui.StyleId
+    tile_size: ui.StyleId
+    tile_clear: ui.StyleId
+    tile_dim: ui.StyleId
 }
 
 pub fn look(mut v: ui.View<Msg>) -> Look {
     let t = ui.Theme.dark()
     let amber = ui.Color.from_rgb(0xfbbf24, 1.0)
     let row = ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let tile = ui.Style { radius: 8.0, pad: ui.Insets.all(8.0), clip_children: true }
     let crumb = ui.Style { radius: 5.0, pad: ui.Insets.xy(6.0, 4.0) }
     Look {
         folder: amber, freed: ui.Color.from_rgb(0x4ade80, 1.0)
@@ -73,6 +84,18 @@ pub fn look(mut v: ui.View<Msg>) -> Look {
         status: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, 0) })
         news: v.style(ui.Style { font: ui.Font.aligned(12.0, 0, .Right) })
         track: v.style(ui.Style { corners: .Capsule, bg: .Some(t.border), clip_children: true })
+        tile: v.style(ui.Style {
+            hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+            pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12)), ..tile
+        })
+        tile_picked: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.28)), ..tile })
+        tile_target: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.45)), ..tile })
+        tile_name: v.style(ui.Style { font: ui.Font.aligned(12.5, 0, .Center) })
+        tile_folder: v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center) })
+        tile_faded: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.aligned(12.5, 0, .Center) })
+        tile_size: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.aligned(11.0, 0, .Center) })
+        tile_clear: v.style(ui.Style { radius: 3.0 })
+        tile_dim: v.style(ui.Style { radius: 3.0, opacity: 0.45 })
         t
     }
 }
@@ -101,7 +124,7 @@ pub fn grouped(n: u64) -> str {
 }
 
 pub fn mark(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, color: ui.Color) {
-    if !draw_own(mut v, key, symbol, color) { v.icon(key, symbol, ui.Size { w: side, h: side }, ui.IconSpec { pt_size: side, tint: .Color { color } }) }
+    if !draw_own(mut v, key, symbol, side, color) { v.icon(key, symbol, ui.Size { w: side, h: side }, ui.IconSpec { pt_size: side, tint: .Color { color } }) }
     v.decorative()
 }
 

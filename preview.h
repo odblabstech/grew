@@ -5,6 +5,8 @@
 
 // What a preview is. The same numbers are in `preview.blood`.
 enum { NO_PREVIEW = 0, PICTURE = 1, TEXT_START = 2, ICON = 3, ONLINE_ONLY = 4, CANT_OPEN = 5 };
+// In a question, `kind` says what for: the panel, or a small picture among the icons.
+enum { FOR_PANEL = 0, FOR_ICONS = 1 };
 
 typedef struct {
     uint32_t magic, kind;
