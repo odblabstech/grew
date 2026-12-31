@@ -4,6 +4,8 @@ The details behind the [README](../README.md): every key, what Grew changes and 
 keeps on your PC.
 
 - [Use](#use)
+- [Tabs](#tabs)
+- [The drawer](#the-drawer)
 - [Favourites](#favourites)
 - [Icons](#icons)
 - [Preview](#preview)
@@ -21,6 +23,7 @@ Rest the mouse on an icon at the top to see its name and its key.
 | Keys | |
 |---|---|
 | Ctrl+F | search |
+| Letters | go to the first name that starts with them; the same letter again goes to the next one |
 | Enter | open |
 | Backspace, Alt+Left / Alt+Right | back / forward |
 | Alt+Up | up one folder |
@@ -28,11 +31,34 @@ Rest the mouse on an icon at the top to see its name and its key.
 | Alt+P | show or hide the preview |
 | Alt+I | show folders as icons or as a list |
 | Ctrl+mouse wheel | from the list to small, medium, large and extra large icons, and back |
+| Ctrl+T, middle button on a folder | new tab, or that folder in one behind the open tab |
+| Ctrl+W, middle button on a tab | close the tab |
+| Ctrl+Shift+T | bring back the tab that was closed last |
+| Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1 to 8 | next tab, the one before, or that one; Ctrl+9 is the last |
+| Ctrl+K | keep what is picked in the drawer |
+| Alt+K | show or hide the drawer |
 | F5 | read the folder again |
 | Right-click, Shift+F10 | menu for what is picked, or for the open folder |
 
 The menu can also open a file with another program, copy its path, and show it in Windows Explorer or in
 Windows' Properties window.
+
+## Tabs
+
+The plus next to the path opens a second tab, and the tabs then stand above it. Each keeps its own folder, way back,
+search, order and what was picked. Pull one sideways to move it. Files can be dropped on a tab, and resting them there for a moment opens it,
+so they can go into a folder inside.
+
+Only the open tab is loaded, so the others take almost no memory. There can be 20. They are forgotten when you close Grew.
+
+## The drawer
+
+Collect things from different folders and searches in the drawer: press Ctrl+K, choose "Keep in the drawer" in the menu, or
+drag them onto its icon at the top. Then open a folder and press **Copy here** or **Move here**.
+
+The drawer only remembers where things are. They stay in their folders until you copy or move them, and taking them out of the
+drawer never touches them. After copying they stay in it, for another folder; after moving they are gone from it. It follows what you rename
+or move in Grew. Clicking something in it shows where it is. The drawer is the same in all tabs and is forgotten when you close Grew.
 
 ## Favourites
 

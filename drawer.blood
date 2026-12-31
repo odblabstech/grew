@@ -2,7 +2,6 @@
 /// remembers where they are; nothing changes until they are copied or moved, which goes the same way as a drop.
 namespace grew
 
-pub const DRAWER_ICON: str = "tray"
 priv const HEAD: f32 = 32.0
 priv const CHIP_LINE: f32 = 30.0
 priv const CHIP_WIDTH: f32 = 168.0
@@ -76,7 +75,7 @@ pub fn State.empty_drawer(mut s: State, cut: bool) needs { Win, Writer } {
     }
     if !missing.is_empty() {
         let one = missing.len() == 1
-        s.problem = "${what(missing)} ${if one { "isn't" } else { "aren't" }} there now. Take ${if one { "it" } else { "them" }} out of the drawer, or empty it."
+        s.problem = "${what(missing)} ${if one { "isn't" } else { "aren't" }} there now. Take ${if one { "it" } else { "them" }} out of the drawer, or clear it."
         return
     }
     if paths.is_empty() {
@@ -158,7 +157,8 @@ pub fn draw_drawer(s: State, l: Look, mut v: ui.View<Msg>) {
                 } else if s.work == .Nothing {
                     v.text("open", "Open a folder to copy or move them there.", l.small)
                 }
-                tool(s, l, mut v, "clear", Tool { label: "Take everything out of the drawer", icon: "trash", quiet: true, off: s.drawer.leaving }, .ClearDrawer)
+                // A bin here would look as if it deleted the files.
+                if !s.drawer.leaving { push(mut v, l, "clear", "Clear", false, .ClearDrawer) }
             }
             tool(s, l, mut v, "close", Tool { label: "Hide the drawer", key: "Alt+K", icon: "xmark", quiet: true }, .ShowDrawer)
         }

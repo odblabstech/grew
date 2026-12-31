@@ -100,6 +100,19 @@ test "what is moved out of the drawer leaves it, and what stays behind stays in 
         s.wait_done()
         assert s.work == .Nothing && !s.drawer.leaving && s.drawer.kept.len() == 1
         assert is_there(s.drawer.kept[0].path) && is_there("$play\\three\\sub\\d.txt") && !is_there("$play\\one\\sub")
+        act(mut s, .Undo)
+        s.wait_done()
+        assert is_there("$play\\one\\sub\\d.txt")
+        // Undone, things from two folders are back in each.
+        act(mut s, .ClearDrawer)
+        s.collect("$play\\one", ["c.txt"])
+        s.collect("$play\\two", ["e.txt"])
+        act(mut s, .Go("$play\\three"))
+        act(mut s, .EmptyDrawer(true))
+        s.wait_done()
+        assert s.drawer.kept.is_empty() && !s.drawer.open && s.things.len() == 2
+        act(mut s, .Undo)
+        assert is_there("$play\\one\\c.txt") && is_there("$play\\two\\e.txt") && s.done.contains("where they were")
         // It can't go into itself, and what is here already has nowhere to go.
         act(mut s, .ClearDrawer)
         s.collect(play.clone(), ["two"])

@@ -1237,7 +1237,9 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
                 }
             } else if s.problem.is_empty() {
                 let folder = folder_of(back[0])
-                let where = if folder == s.place { "" } else { " in ${shorten(name_of(folder), 30)}" }
+                let apart = false
+                for p in back { apart = apart || folder_of(p) != folder }
+                let where = if apart { " where they were" } else if folder == s.place { "" } else { " in ${shorten(name_of(folder), 30)}" }
                 let one = back.len() == 1
                 s.done = "Undone: ${if one { what([step.trips[0].from.clone()]) } else { what(back) }} ${if one { "is" } else { "are" }} back$where"
                 s.done.push(if r.renamed == 0 {
