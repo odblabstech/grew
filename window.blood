@@ -11,7 +11,7 @@ priv const MOST_STEPS: u64 = 100
 priv const GIVE_UP_NS: u64 = 120_000_000_000
 priv const SETUP_GIVE_UP_NS: u64 = 30_000_000_000
 /// Two clicks closer together than this open something, as in Windows.
-priv const DOUBLE_CLICK_NS: u64 = 500_000_000
+pub const DOUBLE_CLICK_NS: u64 = 500_000_000
 /// The time between two steps of two lines when dragged files make the list scroll. Each step draws the
 /// window anew, which takes most of the work.
 priv const SCROLL_NS: u64 = 120_000_000
@@ -83,8 +83,10 @@ pub enum Msg {
     Jump(u32)
     /// Tabs by their place in the row: a new one, one with this folder that stays behind, and the thing in the list that the middle button hit.
     NewTab, OpenTab(str), MiddleClick(f32, f32, ui.Rect), PickTab(u64), CloseTab(u64), ReopenTab, StepTab(bool), ShiftTab(u64, u64)
-    /// The drawer: puts what is picked in it, shows or hides it, copies (or with true moves) all of it here, and takes one or all out.
-    Keep, ShowDrawer, EmptyDrawer(bool), LetOut(u64), ClearDrawer, ShowKept(u64), ScrollDrawer(i64, u64)
+    /// The drawer: puts what is picked in the list in it, shows or hides it, and takes what is picked in it or all out.
+    Keep, ShowDrawer, LetOut, ClearDrawer, ShowKept, ScrollDrawer(i64)
+    /// Things in the drawer are picked, dragged (one with all that are picked, or everything) and right-clicked.
+    PickKept(u64), StepKept(i64), PullKept(u64), PullDrawer, KeptMenu(u64, f32, f32, f32)
 }
 
 @derive(Copy)
@@ -685,6 +687,7 @@ pub fn State.pick_only(mut s: State, i: u32) {
 /// Picks all lines from the anchor to `i`, with or without what was picked before.
 priv fn State.pick_stretch(mut s: State, i: u32, more: bool) {
     if s.things.is_empty() { return }
+    s.drawer.unpick()
     let last = s.things.len() - 1
     let from = std.num.min(s.anchor.to_u64(), last)
     let to = std.num.min(i.to_u64(), last)
@@ -841,6 +844,7 @@ pub fn State.follow_drives(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock,
     s.places = find_places()
     s.scroll_side(0.0)
     s.look_for_favourites()
+    s.check_kept()
     s.news = true
     let here = drive_of(s.place)
     if here.is_empty() || changed & (1u32 << (here.byte(0) - 'A').to_u32()) == 0 { return }
@@ -859,6 +863,7 @@ priv fn State.take_news(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, st
     s.live.folders_changed = false
     let again = false
     let paths_changed = s.live.paths_changed
+    if paths_changed { s.check_kept() }
     s.live.paths_changed = false
     if s.searching {
         again = paths_changed
@@ -984,12 +989,38 @@ priv fn State.add_folder(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Win, Writ
 priv fn State.take(mut s: State, cut: bool) needs { Win, Writer } {
     if !s.can_change() { return }
     let paths = if cut { s.to_change() } else { s.picked_paths() }
-    if paths.is_empty() { return }
+    if !paths.is_empty() { let _ = s.to_clipboard(paths, cut) }
+}
+
+/// Puts these on Windows' clipboard. False when that didn't work.
+pub fn State.to_clipboard(mut s: State, paths: Vec<str>, cut: bool) -> bool needs { Win, Writer } {
     s.problem = put_on_clipboard(paths, cut, s.only_in)
-    if !s.problem.is_empty() { return }
+    if !s.problem.is_empty() { return false }
     s.done = "${what(paths)} ${if cut { "cut" } else { "copied" }}. Open a folder and paste."
     s.look_at_clipboard()
     if cut { for p in paths { s.cut.insert(p.clone(), true) } }
+    true
+}
+
+/// Opens the only picked thing of the drawer.
+priv fn State.open_kept(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(i) = s.drawer.single() else { return }
+    let path = s.drawer.kept[i].path.clone()
+    if s.drawer.kept[i].thing.is_folder && is_there(path) {
+        s.go(move path)
+        s.rest()
+    } else {
+        s.problem = if open_file(path, folder_of(path)) { "" } else { "Windows couldn't open ${name_of(path)}." }
+    }
+}
+
+/// Opens the menu for what is picked in the drawer, or for the one clicked when that isn't. `bottom` is where the drawer ends.
+priv fn State.open_kept_menu(mut s: State, i: u64, x: f32, y: f32, bottom: f32) {
+    if i >= s.drawer.kept.len() { return }
+    if !s.drawer.kept[i].picked { let _ = s.pick_kept(i, false, false) }
+    s.drawer.clicked_ns = 0
+    let area = if s.area.w > 0.0 { s.area } else { ui.Rect.new(228.0, 142.0, 780.0, 500.0) }
+    s.menu = place_menu(kept_menu_items(s), x, y, ui.Rect.new(area.x, area.y, area.w, bottom - area.y))
 }
 
 /// Notices when any app puts something else on the clipboard.
@@ -1005,11 +1036,29 @@ priv fn State.look_at_clipboard(mut s: State) needs { Win } {
 priv fn State.paste(mut s: State) needs { Win, Writer } {
     if !s.can_change() || s.tab != .Browse || s.searching || s.closed { return }
     s.look_at_clipboard()
-    s.put(read_clipboard(), s.place.clone())
+    let clip = read_clipboard()
+    let kept = clip.cut && s.drawer.clip != 0 && s.drawer.clip == s.clip_number
+    s.put(clip, s.place.clone())
+    if kept { s.leave_drawer(clip.paths) }
+}
+
+/// Without what is in another of these folders: that moves along with it.
+priv fn outermost(paths: Vec<str>) -> Vec<str> {
+    let all: Set<str> = Set.new()
+    for p in paths { let _ = all.insert(p.lower()) }
+    let out: Vec<str> = []
+    for p in paths {
+        let up = folder_of(p).lower()
+        while !up.is_empty() && !all.contains(up) { up = folder_of(up) }
+        if up.is_empty() { out.push(p.clone()) }
+    }
+    move out
 }
 
 /// Starts copying or moving things into a folder.
-pub fn State.put(mut s: State, clip: Clip, move folder: str) needs { Win, Writer } {
+pub fn State.put(mut s: State, given: Clip, move folder: str) needs { Win, Writer } {
+    let clip = Clip { paths: if given.cut { outermost(given.paths) } else { given.paths.clone() }, cut: given.cut, dropped: given.dropped }
+    s.drawer.leaving = []
     s.problem = if by_itself(clip, folder) { s.begin_own(clip, folder) } else { start_paste(clip, folder, s.only_in) }
     if !s.problem.is_empty() { return }
     s.work = if clip.cut { .Move } else { .Copy }
@@ -1023,6 +1072,7 @@ pub fn State.put(mut s: State, clip: Clip, move folder: str) needs { Win, Writer
 /// Starts dragging what is picked, or the line the mouse pulls at when that isn't.
 priv fn State.pull(mut s: State, i: u32) needs { Win, Writer } {
     s.drag.pulled = true
+    s.drag.kept = false
     if !s.can_change() || i.to_u64() >= s.things.len() { return }
     if !s.things[i.to_u64()].picked { s.pick_only(i) }
     s.picked_ns = 0
@@ -1052,6 +1102,7 @@ pub fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writ
     if !s.drag.over || h.visit != s.drag.visit {
         s.drag.over = true
         s.drag.visit = h.visit
+        s.drag.own = h.own
         s.drag.load = weigh(dragged_files(), s.places, s.only_in)
         s.drag.folder = ""
         s.drag.target = .Nowhere
@@ -1069,6 +1120,7 @@ pub fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writ
         if s.y != old { s.news = true }
     }
     let target = s.target_at(areas, h.x, h.y)
+    if target == .Drawer && s.drags_kept() { target = .Nowhere }
     if target != s.drag.target { s.drag.since = now }
     // Resting on a tab opens it, so the files can go into a folder there.
     if target is .Tab(i) { if h.phase == 1 && i.to_u64() != s.pages.at && now - s.drag.since > TAB_WAIT_NS { s.pick_page(i.to_u64()) } }
@@ -1096,6 +1148,7 @@ pub fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writ
     }
     if s.drag.work == .Nothing { return }
     s.put(Clip { paths: s.drag.load.paths.clone(), cut: s.drag.work == .Move, dropped: true }, s.drag.folder.clone())
+    if s.drag.own && s.drag.kept { s.leave_drawer(s.drag.load.paths.clone()) }
 }
 
 /// One thing by its name, or how many there are.
@@ -1295,7 +1348,7 @@ priv fn State.end_copy(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Cl
     s.menu = Menu {}
     c.tidy_up()
     if c.work != .Copy { s.went(c.made) }
-    s.tidy_drawer(false)
+    s.tidy_drawer([])
     if c.work == .PutBack {
         let left: u64 = 0
         for p in c.roots { if is_there(p) { left += 1 } }
@@ -1343,7 +1396,7 @@ pub fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.C
         if d == .Move { s.went(story) }
         s.remember(d, move story)
     }
-    s.tidy_drawer(work == .Delete)
+    s.tidy_drawer(if work == .Delete { paths.clone() } else { [] })
     s.tell(work, end, paths)
     s.known = Map.new()
     if work == .Uncopy && !s.back_after.is_empty() {
@@ -1365,6 +1418,7 @@ priv fn State.show_pasted(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, 
     }
     // What is new here is what was pasted, so it can be used right away.
     s.refresh()
+    s.drawer.unpick()
     for i in 0..s.things.len() {
         if s.before.lookup(s.things[i].name).is_some() { continue }
         if s.picked.is_none() {
@@ -1509,6 +1563,8 @@ priv fn State.chosen(s: State, choice: Choice, about: str) -> Msg {
         .Reveal => .Reveal(s.picked ?? 0)
         .Explorer => .Explorer
         .Keep => .Keep
+        .LetOut => .LetOut
+        .ShowKept => .ShowKept
         .Cut => .Cut
         .Copy => .Copy
         .Paste => .Paste
@@ -1587,27 +1643,48 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
         .StepTab(on) => s.step_page(on)
         .ShiftTab(from, to) => s.pages.shift(from, to)
         .Keep => if s.anywhere() || s.tab == .Browse { s.keep(s.picked_paths()) }
-        .ShowDrawer => s.drawer.open = !s.drawer.open
-        .EmptyDrawer(cut) => s.empty_drawer(cut)
-        .LetOut(i) => s.let_out(i)
-        .ClearDrawer => s.drawer = Drawer { open: true }
-        .ShowKept(i) => {
-            if i >= s.drawer.kept.len() { return }
+        .ShowDrawer => {
+            s.drawer.open = !s.drawer.open
+            // What can't be seen isn't what a key is meant for.
+            s.drawer.unpick()
+            s.check_kept()
+        }
+        .LetOut => s.let_out()
+        .ClearDrawer => {
+            // Its pictures go back by themselves, now that nothing needs them.
+            s.drawer.kept = []
+            s.drawer.top = 0
+            s.drawer.open = false
+        }
+        .PickKept(i) => {
+            if s.pick_kept(i, Win.key_state(CTRL_KEY) < 0, Win.key_state(SHIFT_KEY) < 0) { s.open_kept() }
+        }
+        .StepKept(by) => s.step_kept(by)
+        .PullKept(i) => s.pull_kept(.Some(i))
+        .PullDrawer => s.pull_kept(.None)
+        .KeptMenu(i, x, y, bottom) => s.open_kept_menu(i, x, y, bottom)
+        .ShowKept => {
+            let .Some(i) = s.drawer.single() else { return }
             let path = s.drawer.kept[i].path.clone()
             s.go(folder_of(path))
             s.pick_name(name_of(path))
             s.rest()
         }
-        .ScrollDrawer(by, fit) => s.scroll_drawer(by, fit)
+        .ScrollDrawer(by) => s.scroll_drawer(by)
         .AskDelete => {
+            // In the drawer this never deletes a file.
+            if s.drawer.count() > 0 {
+                s.let_out()
+                return
+            }
             let paths = s.to_change()
             if paths.is_empty() { return }
             s.question = .Delete(move paths)
             cmds.focus(delete_button())
         }
         .AskRename => s.ask_rename(false, mut cmds)
-        .Copy => s.take(false)
-        .Cut => s.take(true)
+        .Copy => if s.drawer.count() > 0 { s.take_kept(false) } else { s.take(false) }
+        .Cut => if s.drawer.count() > 0 { s.take_kept(true) } else { s.take(true) }
         .Paste => s.paste()
         .Undo => s.undo()
         .RightClick(x, y, area) => s.open_menu(x, y, area)
@@ -1672,6 +1749,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.problem = if ok { "" } else { "Windows couldn't show the properties." }
         }
         .All => {
+            if s.drawer.count() > 0 {
+                s.pick_all_kept()
+                return
+            }
             if !s.can_change() || s.things.is_empty() { return }
             for t in mut s.things { t.picked = true }
             if s.picked.is_none() { s.picked = .Some(0) }
@@ -1732,6 +1813,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             }
             if ctrl {
                 if i.to_u64() >= s.things.len() { return }
+                s.drawer.unpick()
                 s.things[i.to_u64()].picked = !s.things[i.to_u64()].picked
                 s.picked = .Some(i)
                 s.anchor = i
@@ -1747,6 +1829,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             }
         }
         .OpenPicked => {
+            if s.drawer.count() > 0 {
+                s.open_kept()
+                return
+            }
             // Enter in the search box opens the first result.
             let i: Option<u32> = if s.picked.is_none() && s.searching { .Some(0) } else { s.picked }
             if i is .Some(at) { s.open_line(at.to_u64()) }
@@ -1953,7 +2039,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     let looked: u64 = 0
     let host: u64 = 0
     loop {
-        r.set_idle_wait_ms(if s.busy { 1 } else if s.asked.question != 0 || s.thumbs.question != 0 { 8 } else if s.drag.over || s.drag.going { 30 } else if s.work != .Nothing && !s.copier.waits() { 50 } else { 1000 })
+        r.set_idle_wait_ms(if s.busy { 1 } else if s.asked.question != 0 || s.thumbs.question != 0 || s.drawer.thumbs.question != 0 { 8 } else if s.drag.over || s.drag.going { 30 } else if s.work != .Nothing && !s.copier.waits() { 50 } else { 1000 })
         let more = r.next(mut s, { s, mut shell =>
             shell.window(ui.app.MAIN, "Grew", 1200.0, 700.0)
             if s.phase != .Idle { shell.every("tick", std.time.millis(100), .Tick) }
@@ -2011,6 +2097,12 @@ priv fn show_thumbs(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs 
         let _ = r.with_window(ui.app.MAIN) { mut sh => new = sh.replace_image(old, pixels, w, h) }
         new
     }
+    let more = s.follow_faces { old, pixels, w, h =>
+        let new = old
+        let _ = r.with_window(ui.app.MAIN) { mut sh => new = sh.replace_image(old, pixels, w, h) }
+        new
+    }
+    for image in more { gone.push(image) }
     if gone.is_empty() { return }
     let _ = r.with_window(ui.app.MAIN) { mut sh => for image in gone { sh.release_image(image) } }
 }
@@ -2029,6 +2121,7 @@ priv fn measure_list(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) {
                 s.news = true
             }
         }
+        if w.session.scene.rect_of(drawer_box()) is .Some(at) { if at.w > 1.0 { s.drawer.fit = kept_fit(at.w) } }
         let middle = ui.key("window").child("root").child("main").child("middle")
         if w.session.scene.rect_of(middle.child("frame").child("body").child("lines")) is .Some(at) {
             if at.w < 1.0 || at.h < 1.0 { return }
@@ -2064,7 +2157,7 @@ priv fn find_areas(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) -> Areas {
             out.side.push(if end > top { ui.Rect.new(r.x, top, r.w, end - top) } else { none })
         }
         if s.pages.all.len() > 1 { for i in 0..s.pages.all.len() { out.tabs.push(w.session.scene.rect_of(tab_box(s, i)) ?? none) } }
-        for id in [drawer_box(), drawer_tool()] { if w.session.scene.rect_of(id) is .Some(at) { out.drawer.push(at) } }
+        if w.session.scene.rect_of(drawer_box()) is .Some(at) { out.drawer = .Some(at) }
         for i in 0..s.place.split("\\").len() { out.crumbs.push(w.session.scene.rect_of(main.child("head").child("path").child("crumbs").index(i)) ?? none) }
     }
     move out

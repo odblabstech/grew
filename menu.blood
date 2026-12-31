@@ -15,6 +15,8 @@ pub enum Choice {
     Open, OpenWith, Reveal, Explorer, Cut, Copy, Paste, Rename, Delete
     NewFolder, Undo, Icons, Hidden, Reload, CopyPath, Properties
     Favourite, NewTab, Keep
+    /// For things in the drawer.
+    LetOut, ShowKept
     /// For a folder of the sidebar: open it, and move it up or down among the favourites.
     Visit, Higher, Lower
 }

@@ -4,7 +4,7 @@ namespace grew
 pub const TOOL: f32 = 32.0
 /// How long the mouse rests on a tool before its hint shows.
 pub const HINT_WAIT_MS: i64 = 450
-priv const HINT_WIDTH: f32 = 240.0
+pub const HINT_WIDTH: f32 = 240.0
 /// In a window narrower than this, "New folder" is only an icon too.
 priv const ROOM_FOR_WORDS: f32 = 1040.0
 /// In one narrower than this, the views and the gaps shrink too.
@@ -138,12 +138,14 @@ priv fn draw_tools(s: State, l: Look, mut v: ui.View<Msg>) {
             let here = free && s.tab == .Browse && !s.searching && !s.closed
             let (n, _) = s.count_picked()
             let some = free && n > 0
+            // What is picked in the drawer can be cut and copied too.
+            let takes = free && (n > 0 || s.drawer.count() > 0)
             let words = v.width() >= ROOM_FOR_WORDS
             let make = Tool { label: "New folder", key: "Ctrl+Shift+N", icon: NEW_FOLDER_ICON, off: !here }
             draw_tool(s, l, mut v, "folder", make, if words { 108.0 } else { TOOL }, if words { "New folder" } else { "" }, .AskFolder)
             split(mut v, l, "a")
-            tool(s, l, mut v, "cut", Tool { label: "Cut", key: "Ctrl+X", icon: CUT_ICON, off: !some }, .Cut)
-            tool(s, l, mut v, "copy", Tool { label: "Copy", key: "Ctrl+C", icon: "doc.on.doc", off: !some }, .Copy)
+            tool(s, l, mut v, "cut", Tool { label: "Cut", key: "Ctrl+X", icon: CUT_ICON, off: !takes }, .Cut)
+            tool(s, l, mut v, "copy", Tool { label: "Copy", key: "Ctrl+C", icon: "doc.on.doc", off: !takes }, .Copy)
             tool(s, l, mut v, "paste", Tool { label: "Paste", key: "Ctrl+V", icon: "doc.on.clipboard", off: !here || !s.clip_files }, .Paste)
             tool(s, l, mut v, "rename", Tool { label: "Rename", key: "F2", icon: RENAME_ICON, off: !some || n != 1 }, .AskRename)
             tool(s, l, mut v, "delete", Tool { label: "Delete", key: "Del", icon: "trash", off: !some }, .AskDelete)
@@ -151,8 +153,7 @@ priv fn draw_tools(s: State, l: Look, mut v: ui.View<Msg>) {
             let last = if s.steps.is_empty() { "Undo" } else { undo_label(s.steps[s.steps.len() - 1].did) }
             tool(s, l, mut v, "undo", Tool { label: last, key: "Ctrl+Z", icon: "arrow.uturn.backward", off: !free || s.steps.is_empty() }, .Undo)
             split(mut v, l, "c")
-            let over = s.drag.over && s.drag.target == .Drawer
-            tool(s, l, mut v, "drawer", Tool { label: if s.drawer.open { "Hide the drawer" } else { "Show the drawer" }, key: "Alt+K", icon: DRAWER_ICON, lit: .Some(s.drawer.open || over), ink: if over { .Some(l.t.accent) } else { .None } }, .ShowDrawer)
+            tool(s, l, mut v, "drawer", Tool { label: if s.drawer.open { "Hide the drawer" } else { "Show the drawer" }, key: "Alt+K", icon: DRAWER_ICON, lit: .Some(s.drawer.open) }, .ShowDrawer)
         }
         tool(s, l, mut v, "hidden", Tool { label: if s.show_hidden { "Hide hidden files" } else { "Show hidden files" }, key: "Ctrl+H", icon: "eye", lit: .Some(s.show_hidden) }, .Hidden)
         // Results and large files stay lines, which say where each thing is.

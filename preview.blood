@@ -91,20 +91,26 @@ pub fn State.previewed(s: State) -> Option<u64> {
     found
 }
 
+/// What the panel is about, in the list or in the drawer, and its path.
+pub fn State.looked_at(s: State) -> Option<(Thing, str)> {
+    if s.previewing() { if s.drawer.single() is .Some(i) { return .Some((s.drawer.kept[i].thing.clone(), s.drawer.kept[i].path.clone())) } }
+    if s.previewed() is .Some(i) { .Some((s.things[i].clone(), s.path_of(i))) } else { .None }
+}
+
 /// Changes when the file does.
 pub fn stamp_of(t: Thing) -> u64 { (t.size << 32) ^ (t.size >> 32) ^ t.changed.to_u64() }
 
 /// Asks about the picked file and takes in the answer. `keep` gets a picture's pixels and size; it returns
 /// false when it can't keep them.
 pub fn State.follow_preview(mut s: State, keep: |[u8], u64, u64| -> bool) needs { Viewer } {
-    if s.previewed() is .Some(i) {
-        let stamp = stamp_of(s.things[i])
-        let path = s.path_of(i)
-        if !s.things[i].is_folder && (path != s.asked.path || stamp != s.asked.stamp) {
+    if s.looked_at() is .Some((t, path)) {
+        let stamp = stamp_of(t)
+        if !t.is_folder && (path != s.asked.path || stamp != s.asked.stamp) {
             let dpi = Viewer.dpi().to_f32()
             let question = Viewer.ask(std.sys.utf8_to_utf16_nul(path), (ROOM_W * dpi / 96.0).to_u32(), (ROOM_H * dpi / 96.0).to_u32(), FOR_PANEL)
             // One that was being made for the icons is asked for again afterwards.
             s.thumbs.question = 0
+            s.drawer.thumbs.question = 0
             s.asked = Asked { path: move path, stamp, question, since: std.perf.now_ns() }
         }
     }
@@ -232,13 +238,13 @@ pub fn State.scroll_preview(mut s: State, by: f32) {
 pub fn draw_preview(s: State, l: Look, picture: ui.ImageId, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { bg: .Some(l.t.surface), radius: 10.0, border_w: 1.0, border: .Some(l.t.border), pad: ui.Insets.all(PREVIEW_PAD), clip_children: true })
     v.col("preview", ui.Box { w: .Fixed(PREVIEW_WIDTH), h: .Fill, gap: 12.0, style: card }) { mut v =>
-        let .Some(i) = s.previewed() else {
+        let .Some((t, path)) = s.looked_at() else {
             let (n, bytes) = s.count_picked()
-            say(if n > 1 { "${grouped(n)} things, ${file_size(bytes)}" } else { "Pick a file to see it here." }, l, mut v)
+            let kept = s.drawer.count()
+            say(if kept > 1 { "${grouped(kept)} things in the drawer" } else if n > 1 { "${grouped(n)} things, ${file_size(bytes)}" } else { "Pick a file to see it here." }, l, mut v)
             return
         }
-        let t = s.things[i]
-        let mine = s.peek.path == s.path_of(i)
+        let mine = s.peek.path == path
         v.col("about", ui.Box { gap: 4.0 }) { mut v =>
             v.text("name", shorten(t.name, 90), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
             v.text("facts", facts(t, s.peek, mine), l.muted)

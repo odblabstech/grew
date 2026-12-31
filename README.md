@@ -46,7 +46,7 @@ By week, month or year, and what was freed too.
 - **Preview** of pictures, text, code, videos and PDFs next to the list.
 - **List or icons** in four sizes, with pictures of your photos, videos and PDFs.
 - **Tabs** for several folders in one window.
-- **A drawer** to collect files from different folders and searches, and copy or move them together.
+- **A drawer** at the bottom to collect files from different folders and searches, and drag them out together where you need them.
 - **Favourites:** a star puts any folder at the top of the sidebar.
 - **Copy, move, rename and delete** to the Recycle Bin, by key, menu or dragging, also to and from Windows Explorer.
 - **Undo** with Ctrl+Z.

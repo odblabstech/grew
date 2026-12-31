@@ -28,9 +28,9 @@ priv const TILE_PAD: f32 = 8.0
 /// The space between a picture and its name.
 priv const FACE_GAP: f32 = 5.0
 /// With this many pictures of medium size, or as much of other sizes, those out of sight go, and with the second number there are no more: the library
-/// has room for 256.
+/// has room for 256, and the drawer and the preview need some too.
 priv const MANY_THUMBS: u64 = 120
-priv const MOST_THUMBS: u64 = 240
+priv const MOST_THUMBS: u64 = 220
 /// The time between two times that new pictures are shown. Each draws the window anew.
 priv const SHOW_NS: u64 = 100_000_000
 /// Its presence means the user wants to see icons.
@@ -287,7 +287,7 @@ pub fn State.follow_thumbs(mut s: State, keep: |ui.ImageId, [u8], u64, u64| -> u
             s.thumbs.put(move t)
         }
         // The panel's file goes first: that is what the user just clicked.
-        if s.asked.question != 0 { break }
+        if s.asked.question != 0 || s.drawer.thumbs.question != 0 { break }
         if s.thumbs.held >= many { for image in s.drop_thumbs() { gone.push(image) } }
         if s.thumbs.held >= MOST_THUMBS { break }
         let .Some(i) = s.next_thumb() else { break }

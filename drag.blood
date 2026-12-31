@@ -20,7 +20,7 @@ priv const PULL: f32 = 5.0
 pub enum Target { Nowhere, Here, Line(u32), Side(u32), Crumb(u32), Tab(u32), Drawer }
 
 /// Where things are in the window, in points.
-pub struct Areas { list: ui.Rect = ui.Rect.zero(), side: Vec<ui.Rect> = [], crumbs: Vec<ui.Rect> = [], tabs: Vec<ui.Rect> = [], drawer: Vec<ui.Rect> = [] }
+pub struct Areas { list: ui.Rect = ui.Rect.zero(), side: Vec<ui.Rect> = [], crumbs: Vec<ui.Rect> = [], tabs: Vec<ui.Rect> = [], drawer: Option<ui.Rect> = .None }
 
 /// The files being dragged, and why they can't be moved, if so.
 pub struct Load { paths: Vec<str> = [], folders: Vec<str> = [], stuck: str = "" }
@@ -48,6 +48,8 @@ pub struct Drag {
     why: str = ""
     /// A drag that began here is going on, maybe over another app.
     going: bool = false
+    /// It began in the drawer.
+    kept: bool = false
     /// The mouse button is down and this press has become a drag.
     pulled: bool = false
     scrolled_ns: u64 = 0
@@ -120,7 +122,7 @@ pub fn State.target_at(s: State, a: Areas, x: f32, y: f32) -> Target {
     for i in 0..a.side.len() { if a.side[i].contains(x, y) { return .Side(i.to_u32()) } }
     for i in 0..a.crumbs.len() { if a.crumbs[i].contains(x, y) { return .Crumb(i.to_u32()) } }
     for i in 0..a.tabs.len() { if a.tabs[i].contains(x, y) { return .Tab(i.to_u32()) } }
-    for r in a.drawer { if r.contains(x, y) { return .Drawer } }
+    if a.drawer is .Some(r) { if r.contains(x, y) { return .Drawer } }
     if !a.list.contains(x, y) || !(s.anywhere() || s.tab == .Browse) { return .Nowhere }
     if s.thing_at(x - a.list.x, y - a.list.y) is .Some(i) { if s.things[i].is_folder { return .Line(i.to_u32()) } }
     // Results and large files are from all over the drive, so between them there is no folder.

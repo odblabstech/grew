@@ -87,7 +87,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let across = s.across().to_i32()
     v.key(.Up, none, .Step(-across))
     v.key(.Down, none, .Step(across))
-    if s.tiled() {
+    if s.drawer.count() > 0 {
+        v.key(.Left, none, .StepKept(-1))
+        v.key(.Right, none, .StepKept(1))
+    } else if s.tiled() {
         v.key(.Left, none, .Step(-1))
         v.key(.Right, none, .Step(1))
     }

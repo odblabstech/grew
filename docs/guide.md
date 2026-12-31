@@ -53,12 +53,16 @@ Only the open tab is loaded, so the others take almost no memory. There can be 2
 
 ## The drawer
 
-Collect things from different folders and searches in the drawer: press Ctrl+K, choose "Keep in the drawer" in the menu, or
-drag them onto its icon at the top. Then open a folder and press **Copy here** or **Move here**.
+The drawer collects things from different folders and searches. It opens at the bottom as soon as you drag files, so
+drop them there, or press Ctrl+K for what is picked. Then open the folder where you need them and drag them out of the drawer, or
+copy or cut them there and paste. Dragging works as everywhere in Grew: it moves on the same drive, and copies while you hold Ctrl.
 
-The drawer only remembers where things are. They stay in their folders until you copy or move them, and taking them out of the
-drawer never touches them. After copying they stay in it, for another folder; after moving they are gone from it. It follows what you rename
-or move in Grew. Clicking something in it shows where it is. The drawer is the same in all tabs and is forgotten when you close Grew.
+Pick several with Ctrl+click, Shift+click or Ctrl+A. Dragging the drawer's title takes everything. A double click opens something, and a
+right-click can show it in its folder. Delete only takes it out of the drawer, and so does Clear for all.
+
+The drawer only remembers where things are: they stay in their folders until you move them. What you copied stays in it, for
+another folder; what you moved leaves it. It follows what you rename or move in Grew, and what isn't there at the moment is grey.
+The drawer is the same in all tabs and is forgotten when you close Grew.
 
 ## Favourites
 

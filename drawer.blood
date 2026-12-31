@@ -1,206 +1,498 @@
-/// The drawer: things from several folders and searches, collected to be copied or moved together. It only
-/// remembers where they are; nothing changes until they are copied or moved, which goes the same way as a drop.
+/// The drawer at the bottom: things from several folders and searches, kept at hand to be dragged or pasted
+/// somewhere together. It only remembers where they are. They are picked, dragged and copied like those in the
+/// list, and what then happens to the files goes the same way as from there.
 namespace grew
 
-priv const HEAD: f32 = 32.0
-priv const CHIP_LINE: f32 = 30.0
-priv const CHIP_WIDTH: f32 = 168.0
-priv const CHIP_GAP: f32 = 6.0
-priv const PAD: f32 = 10.0
-/// The room behind the last one that shows, for how many there are more.
-priv const REST_WIDTH: f32 = 84.0
+/// A thing in the drawer as an icon, with its picture and two lines for the name.
+priv const KEPT_WIDTH: f32 = 104.0
+priv const KEPT_HEIGHT: f32 = 112.0
+priv const KEPT_GAP: f32 = 4.0
+/// The most room a picture gets, and the size of an icon. Whole times 16 keeps our own icons sharp.
+priv const FACE_W: f32 = 88.0
+priv const FACE_H: f32 = 56.0
+priv const FACE_ICON: f32 = 48.0
+priv const HEAD: f32 = 28.0
+priv const PAD: f32 = 8.0
+/// The same with and without things in it, so nothing moves when the first one is dropped.
+pub const DRAWER_HEIGHT: f32 = 160.0
 /// The window's edges, and the sidebar with the space next to it.
 priv const AROUND_IT: f32 = 238.0
+/// The library has room for 256 pictures, and the icons of the list need most of it.
+priv const MOST_FACES: u64 = 32
+priv const HIDDEN_FOLDER_LINK: u64 = 0x410
 
-pub struct Kept { path: str, is_folder: bool }
+pub struct Kept {
+    path: str
+    /// What it was at the last look.
+    thing: Thing
+    picked: bool = false
+    /// It wasn't there at the last look. It may be on a USB stick, so it stays.
+    gone: bool = false
+}
 
 pub struct Drawer {
     open: bool = false
     kept: Vec<Kept> = []
-    /// The first one that shows.
+    /// The first one that shows, and how many fit next to each other.
     top: u64 = 0
-    /// These are being moved out of it. What is gone afterwards leaves the drawer.
-    leaving: bool = false
+    fit: u64 = 8
+    /// The one clicked last and when, and where picking a stretch starts.
+    at: u64 = 0
+    clicked_ns: u64 = 0
+    anchor: u64 = 0
+    /// The clipboard's number when something was cut here.
+    clip: u32 = 0
+    /// These are being moved out of it, in small letters. What is gone afterwards leaves the drawer.
+    leaving: Vec<str> = []
+    /// The small pictures, by path.
+    thumbs: Thumbs = Thumbs {}
+}
+
+/// What there is to know about a file or folder. `.None` when it isn't there.
+priv fn kept_thing(path: str) -> Option<Thing> needs { Win, std.sys.Clock } {
+    let (a, size, changed) = file_facts(path)
+    if a == 0 { return .None }
+    let is_folder = facts_say_folder(a)
+    .Some(Thing {
+        name: name_of(path), is_folder, is_link: a & HIDDEN_FOLDER_LINK == HIDDEN_FOLDER_LINK, hidden: a & 2 != 0, size: if is_folder { 0 } else { size }
+        sized: !is_folder, changed, when: if changed == 0 { "" } else { local_time(changed.to_u64()) }
+    })
 }
 
 /// Puts things in the drawer that aren't in it yet, and opens it.
-pub fn State.keep(mut s: State, paths: Vec<str>) needs { Win } {
+pub fn State.keep(mut s: State, paths: Vec<str>) needs { Win, std.sys.Clock } {
     if paths.is_empty() { return }
     let known: Set<str> = Set.new()
     for k in s.drawer.kept { let _ = known.insert(k.path.lower()) }
     let added: Vec<str> = []
     for p in paths {
-        if !known.insert(p.lower()) || !is_there(p) { continue }
-        s.drawer.kept.push(Kept { path: p.clone(), is_folder: facts_say_folder(file_facts(p).0) })
+        if !known.insert(p.lower()) { continue }
+        let .Some(thing) = kept_thing(p) else { continue }
+        s.drawer.kept.push(Kept { path: p.clone(), thing: move thing })
         added.push(p.clone())
     }
     s.drawer.open = true
     s.problem = ""
-    s.done = if added.is_empty() { "Already in the drawer." } else { "${what(added)} ${if added.len() == 1 { "is" } else { "are" }} in the drawer, and still where ${if added.len() == 1 { "it was" } else { "they were" }}." }
+    let one = added.len() == 1
+    s.done = if added.is_empty() { "Already in the drawer." } else { "${what(added)} ${if one { "is" } else { "are" }} in the drawer, and still where ${if one { "it was" } else { "they were" }}." }
+    if !added.is_empty() { s.scroll_drawer(s.drawer.kept.len().to_i64()) }
 }
 
-/// Takes one thing out of the drawer. The thing itself stays where it is.
-pub fn State.let_out(mut s: State, i: u64) {
-    if i < s.drawer.kept.len() { let _ = try s.drawer.kept.remove(i) }
-    s.scroll_drawer(0, 1)
-}
-
-/// `fit` is how many show at once.
-pub fn State.scroll_drawer(mut s: State, by: i64, fit: u64) {
-    let n = s.drawer.kept.len()
-    let last = if n > fit { n - fit } else { 0 }
-    s.drawer.top = std.num.clamp(s.drawer.top.to_i64() + by, 0, last.to_i64()).to_u64()
-}
-
-/// Whether there is an open folder that the drawer can be emptied into now.
-pub fn State.can_empty(s: State) -> bool { s.can_change() && s.tab == .Browse && !s.searching && !s.closed }
-
-/// Copies or moves everything in the drawer into the open folder. After copying it stays in the drawer, for
-/// another folder.
-pub fn State.empty_drawer(mut s: State, cut: bool) needs { Win, Writer } {
-    if !s.can_empty() { return }
-    let all: Set<str> = Set.new()
-    for k in s.drawer.kept { let _ = all.insert(k.path.lower()) }
-    let (paths, missing): (Vec<str>, Vec<str>) = ([], [])
-    for k in s.drawer.kept {
-        if !is_there(k.path) {
-            missing.push(k.path.clone())
-            continue
+/// Looks again at what is in the drawer: whether it is there, and whether it changed.
+pub fn State.check_kept(mut s: State) needs { Win, std.sys.Clock } {
+    if !s.drawer.open { return }
+    for k in mut s.drawer.kept {
+        let now = kept_thing(k.path)
+        if k.gone != now.is_none() {
+            k.gone = now.is_none()
+            s.news = true
         }
-        if folder_of(k.path).lower() == s.place.lower() { continue }
-        // What is in a folder that moves goes along with it.
-        let above = folder_of(k.path)
-        while cut && !above.is_empty() && !all.contains(above.lower()) { above = folder_of(above) }
-        if !cut || above.is_empty() { paths.push(k.path.clone()) }
+        if move now is .Some(t) {
+            if stamp_of(t) != stamp_of(k.thing) || t.is_folder != k.thing.is_folder {
+                k.thing = move t
+                s.news = true
+            }
+        }
     }
-    if !missing.is_empty() {
-        let one = missing.len() == 1
-        s.problem = "${what(missing)} ${if one { "isn't" } else { "aren't" }} there now. Take ${if one { "it" } else { "them" }} out of the drawer, or clear it."
-        return
-    }
-    if paths.is_empty() {
-        if !s.drawer.kept.is_empty() { s.done = "Everything in the drawer is already here." }
-        return
-    }
-    // The same answer that dropping them here would get.
-    let (work, why) = drop_work(weigh(paths.clone(), s.places, s.only_in), s.place, if cut { SHIFT_HELD } else { CTRL_HELD }, true, s.only_in)
-    if work == .Nothing {
-        s.problem = move why
-        return
-    }
-    s.put(Clip { paths: move paths, cut, dropped: true }, s.place.clone())
-    s.drawer.leaving = cut && s.problem.is_empty()
 }
 
-/// The things in the drawer follow renames and moves, but what was moved out of it is done with.
-pub fn State.move_kept(mut s: State, trips: Vec<Trip>) needs { Win } {
-    if s.drawer.kept.is_empty() || trips.is_empty() || s.drawer.leaving { return }
-    let at = trips_by_start(trips)
-    for i in 0..s.drawer.kept.len() { if went_to(s.drawer.kept[i].path, trips, at) is .Some(to) { s.drawer.kept[i].path = move to } }
+pub fn State.scroll_drawer(mut s: State, by: i64) {
+    let n = s.drawer.kept.len()
+    let last = if n > s.drawer.fit { n - s.drawer.fit } else { 0 }
+    s.drawer.top = std.num.clamp(std.num.min(s.drawer.top, last).to_i64() + by, 0, last.to_i64()).to_u64()
 }
 
-/// After something was moved or deleted: what left the drawer, or is in the Recycle Bin, goes out of it.
-pub fn State.tidy_drawer(mut s: State, deleted: bool) needs { Win } {
-    if !s.drawer.leaving && !deleted { return }
-    // What was in that folder before the rest came is there too.
-    let done_in = if s.drawer.leaving { s.pasting_in.lower() } else { "" }
-    s.drawer.leaving = false
+// ---- Picking. Only one of the list and the drawer has things picked, so it is clear what a key is for.
+
+pub fn Drawer.count(d: Drawer) -> u64 {
+    let n: u64 = 0
+    for k in d.kept { if k.picked { n += 1 } }
+    n
+}
+
+pub fn Drawer.unpick(mut d: Drawer) { for k in mut d.kept { k.picked = false } }
+
+/// The only one that is picked.
+pub fn Drawer.single(d: Drawer) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..d.kept.len() {
+        if !d.kept[i].picked { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn State.unpick_list(mut s: State) {
+    for t in mut s.things { t.picked = false }
+    s.picked = .None
+    s.picked_ns = 0
+}
+
+/// A click on one. True when it was the second one in a row, which opens it.
+pub fn State.pick_kept(mut s: State, i: u64, ctrl: bool, shift: bool) -> bool {
+    if i >= s.drawer.kept.len() { return false }
+    let some = s.drawer.count() > 0
+    s.unpick_list()
+    let now = std.perf.now_ns()
+    let again = !ctrl && !shift && some && s.drawer.at == i && now - s.drawer.clicked_ns < DOUBLE_CLICK_NS
+    s.drawer.clicked_ns = if again || ctrl || shift { 0 } else { now }
+    s.drawer.at = i
+    if ctrl {
+        s.drawer.kept[i].picked = !s.drawer.kept[i].picked
+        s.drawer.anchor = i
+        return false
+    }
+    if !shift || !some { s.drawer.anchor = i }
+    let from = std.num.min(s.drawer.anchor, i)
+    let to = std.num.max(s.drawer.anchor, i)
+    for k in 0..s.drawer.kept.len() { s.drawer.kept[k].picked = k >= from && k <= to }
+    again
+}
+
+/// Goes to the one before or behind the one picked last.
+pub fn State.step_kept(mut s: State, by: i64) {
+    let n = s.drawer.kept.len()
+    if n == 0 { return }
+    let to = std.num.clamp(s.drawer.at.to_i64() + by, 0, n.to_i64() - 1).to_u64()
+    let _ = s.pick_kept(to, false, false)
+    s.drawer.clicked_ns = 0
+    if to < s.drawer.top { s.scroll_drawer(to.to_i64() - s.drawer.top.to_i64()) } else if to >= s.drawer.top + s.drawer.fit { s.scroll_drawer((to + 1 - s.drawer.top - s.drawer.fit).to_i64()) }
+}
+
+pub fn State.pick_all_kept(mut s: State) { for k in mut s.drawer.kept { k.picked = true } }
+
+/// The picked ones that are there, or with `all` every one. Tells it when there are none.
+priv fn State.kept_paths(mut s: State, all: bool) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    let missing: Vec<str> = []
+    for k in s.drawer.kept { if all || k.picked { if is_there(k.path) { out.push(k.path.clone()) } else { missing.push(k.path.clone()) } } }
+    s.problem = if out.is_empty() && !missing.is_empty() { "${what(missing)} ${if missing.len() == 1 { "isn't" } else { "aren't" }} there now." } else { "" }
+    move out
+}
+
+// ---- Out of the drawer
+
+/// Takes the picked ones out of the drawer. The files stay where they are.
+pub fn State.let_out(mut s: State) {
+    let gone: Vec<str> = []
     let kept: Vec<Kept> = []
-    for k in std.mem.take(mut s.drawer.kept) { if folder_of(k.path).lower() != done_in && is_there(k.path) { kept.push(Kept { path: k.path.clone(), is_folder: k.is_folder }) } }
+    for k in std.mem.take(mut s.drawer.kept) { if k.picked { gone.push(k.path.clone()) } else { kept.push(k.clone()) } }
+    s.drawer.kept = move kept
+    s.scroll_drawer(0)
+    if !gone.is_empty() { s.done = "${what(gone)} ${if gone.len() == 1 { "is" } else { "are" }} out of the drawer, and still where ${if gone.len() == 1 { "it was" } else { "they were" }}." }
+}
+
+/// Copies or cuts the picked ones, to be pasted in Grew or in another app.
+pub fn State.take_kept(mut s: State, cut: bool) needs { Win, Writer } {
+    if s.only_in.is_empty() || s.work != .Nothing { return }
+    let paths = s.kept_paths(false)
+    if paths.is_empty() { return }
+    if cut {
+        s.problem = weigh(paths.clone(), s.places, s.only_in).stuck
+        if !s.problem.is_empty() { return }
+    }
+    if s.to_clipboard(paths, cut) && cut { s.drawer.clip = s.clip_number }
+}
+
+/// Starts dragging the picked ones, or the one the mouse pulls at when that isn't. Without a number it is
+/// everything in the drawer.
+pub fn State.pull_kept(mut s: State, i: Option<u64>) needs { Win, Writer } {
+    s.drag.pulled = true
+    if s.only_in.is_empty() || s.work != .Nothing { return }
+    if i is .Some(k) {
+        if k >= s.drawer.kept.len() { return }
+        if !s.drawer.kept[k].picked { let _ = s.pick_kept(k, false, false) }
+    }
+    s.drawer.clicked_ns = 0
+    let paths = s.kept_paths(i.is_none())
+    if paths.is_empty() { return }
+    let load = weigh(paths.clone(), s.places, s.only_in)
+    s.drag.kept = true
+    s.drag.going = start_drag(paths, load.stuck.is_empty(), s.only_in)
+    if !s.drag.going { s.problem = "Windows couldn't start dragging this." }
+}
+
+/// Notes that what is being moved now came from the drawer.
+pub fn State.leave_drawer(mut s: State, paths: Vec<str>) {
+    s.drawer.leaving = []
+    if !s.problem.is_empty() || s.work != .Move { return }
+    for p in paths { s.drawer.leaving.push(p.lower()) }
+}
+
+/// The things in the drawer follow renames and moves, but what is moved out of it is done with.
+pub fn State.move_kept(mut s: State, trips: Vec<Trip>) needs { Win } {
+    if s.drawer.kept.is_empty() || trips.is_empty() { return }
+    let done: Set<str> = Set.new()
+    for p in s.drawer.leaving { let _ = done.insert(p.clone()) }
+    let at = trips_by_start(trips)
+    for k in mut s.drawer.kept {
+        if done.contains(k.path.lower()) { continue }
+        if went_to(k.path, trips, at) is .Some(to) {
+            k.thing.name = name_of(to)
+            k.path = move to
+            k.gone = false
+        }
+    }
+}
+
+/// After something was moved or deleted: what left the drawer, or is among these that were deleted, goes out of it.
+pub fn State.tidy_drawer(mut s: State, deleted: Vec<str>) needs { Win } {
+    if s.drawer.leaving.is_empty() && deleted.is_empty() { return }
+    let done: Set<str> = Set.new()
+    for p in std.mem.take(mut s.drawer.leaving) { let _ = done.insert(p.clone()) }
+    for p in deleted { let _ = done.insert(p.lower()) }
+    let here = s.pasting_in.lower()
+    let kept: Vec<Kept> = []
+    for k in std.mem.take(mut s.drawer.kept) {
+        let up = k.path.lower()
+        while !up.is_empty() && !done.contains(up) { up = folder_of(up) }
+        // What was in that folder before the rest came is there too.
+        if up.is_empty() || (is_there(k.path) && (!deleted.is_empty() || folder_of(k.path).lower() != here)) { kept.push(k.clone()) }
+    }
     if kept.is_empty() { s.drawer.open = false }
     s.drawer.kept = move kept
-    s.scroll_drawer(0, 1)
+    s.scroll_drawer(0)
+}
+
+// ---- The pictures
+
+/// The ones on screen.
+priv fn State.kept_shown(s: State) -> (u64, u64) {
+    let n = s.drawer.kept.len()
+    if !s.drawer.open { return (0, 0) }
+    let top = std.num.min(s.drawer.top, if n > s.drawer.fit { n - s.drawer.fit } else { 0 })
+    (top, std.num.min(top + s.drawer.fit, n))
+}
+
+/// The next one on screen to ask for.
+pub fn State.next_face(mut s: State) -> Option<u64> {
+    let (from, until) = s.kept_shown()
+    for i in from..std.num.min(until, from + MOST_FACES) {
+        let k = s.drawer.kept[i]
+        if k.gone || k.thing.is_folder { continue }
+        let stamp = stamp_of(k.thing)
+        if s.drawer.thumbs.at.lookup(k.path) is .Some(at) { if s.drawer.thumbs.all[at].stamp == stamp { continue } }
+        if may_have_thumb(k.thing) { return .Some(i) }
+    }
+    .None
+}
+
+/// Gives back the pictures of what isn't on screen.
+pub fn State.drop_faces(mut s: State) -> Vec<ui.ImageId> {
+    let gone: Vec<ui.ImageId> = []
+    if s.drawer.thumbs.all.is_empty() { return move gone }
+    let (from, until) = s.kept_shown()
+    let keep: Set<str> = Set.new()
+    for i in from..until { let _ = keep.insert(s.drawer.kept[i].path.clone()) }
+    let all = true
+    for t in s.drawer.thumbs.all { all = all && keep.contains(t.name) }
+    if all { return move gone }
+    let old = std.mem.take(mut s.drawer.thumbs.all)
+    s.drawer.thumbs.at = Map.new()
+    s.drawer.thumbs.held = 0
+    for t in move old { if keep.contains(t.name) { s.drawer.thumbs.put(move t) } else if !t.image.is_none() { gone.push(t.image) } }
+    move gone
+}
+
+/// Asks for the pictures on screen, one after the other. The preview and the list go first: there is one helper
+/// for all. Works like `follow_thumbs`.
+pub fn State.follow_faces(mut s: State, keep: |ui.ImageId, [u8], u64, u64| -> ui.ImageId) -> Vec<ui.ImageId> needs { Viewer } {
+    let gone = s.drop_faces()
+    let dpi = Viewer.dpi().to_f32()
+    loop {
+        if s.drawer.thumbs.question != 0 {
+            let answer = Vec.filled<u32>(ANSWER, 0)
+            if Viewer.look(s.drawer.thumbs.question, mut answer) == 0 { break }
+            s.drawer.thumbs.question = 0
+            let t = Thumb { name: s.drawer.thumbs.name.clone(), stamp: s.drawer.thumbs.stamp }
+            let old = if s.drawer.thumbs.at.lookup(t.name) is .Some(i) { s.drawer.thumbs.all[i].image } else { ui.ImageId.none() }
+            if answer[1] == 1 {
+                let bytes = Vec.filled<u8>(std.num.max(answer[9], 1).to_u64(), 0)
+                let got = Viewer.take(mut bytes, answer[9]).to_u64()
+                t.image = keep(old, bytes.view_of()[0..got], answer[2].to_u64(), answer[3].to_u64())
+                t.w = answer[2].to_f32() * 96.0 / dpi
+                t.h = answer[3].to_f32() * 96.0 / dpi
+            }
+            if t.image.is_none() && !old.is_none() { gone.push(old) }
+            s.drawer.thumbs.put(move t)
+            s.news = true
+        }
+        if s.asked.question != 0 || s.thumbs.question != 0 { break }
+        let .Some(i) = s.next_face() else { break }
+        s.drawer.thumbs.name = s.drawer.kept[i].path.clone()
+        s.drawer.thumbs.stamp = stamp_of(s.drawer.kept[i].thing)
+        s.drawer.thumbs.question = Viewer.ask(std.sys.utf8_to_utf16_nul(s.drawer.kept[i].path), (FACE_W * dpi / 96.0).to_u32(), (FACE_H * dpi / 96.0).to_u32(), FOR_ICONS)
+        // It can't be asked at all, so it isn't tried again and again.
+        if s.drawer.thumbs.question == 0 { s.drawer.thumbs.put(Thumb { name: s.drawer.thumbs.name.clone(), stamp: s.drawer.thumbs.stamp }) }
+    }
+    if !gone.is_empty() { s.news = true }
+    move gone
 }
 
 // ---- What it looks like
 
-/// Where the drawer is drawn when it is open.
+/// Where the drawer is drawn when it shows.
 pub fn drawer_box() -> ui.Id { ui.key("window").child("root").child("main").child("drawer") }
 
-/// The tool that opens it. Things can be dropped on that too.
-pub fn drawer_tool() -> ui.Id { ui.key("window").child("root").child("main").child("bar").child("tools").child("drawer") }
+/// Where a thing in it is drawn.
+pub fn kept_box(i: u64) -> ui.Id { drawer_box().child("things").index(i) }
 
-/// How many things show at once in a window this wide.
-priv fn chips_fit(window: f32, n: u64) -> u64 {
-    let room = window - AROUND_IT - 2.0 * PAD + CHIP_GAP
-    let all = std.num.max(room / (CHIP_WIDTH + CHIP_GAP), 1.0).to_u64()
-    if n <= all { all } else { std.num.max((room - REST_WIDTH) / (CHIP_WIDTH + CHIP_GAP), 1.0).to_u64() }
-}
+/// Whether the files being dragged came out of the drawer.
+pub fn State.drags_kept(s: State) -> bool { s.drag.kept && (s.drag.own || !s.drag.over) }
+
+/// Whether files are being dragged that could go in the drawer.
+priv fn State.may_drop_in(s: State) -> bool { (s.drag.over || s.drag.going) && !s.drags_kept() }
+
+/// It also shows while files are dragged, as the place to drop them.
+pub fn State.shows_drawer(s: State) -> bool { !s.only_in.is_empty() && (s.drawer.open || s.may_drop_in()) }
+
+/// How many things fit next to each other in a drawer this wide.
+pub fn kept_fit(width: f32) -> u64 { std.num.max((width - 2.0 * PAD + KEPT_GAP) / (KEPT_WIDTH + KEPT_GAP), 1.0).to_u64() }
 
 /// What is in it, for people.
 priv fn drawer_words(d: Drawer) -> str {
     let folders: Set<str> = Set.new()
     for k in d.kept { let _ = folders.insert(folder_of(k.path).lower()) }
     let n = d.kept.len()
-    "${grouped(n)} ${if n == 1 { "thing" } else { "things" }}${if folders.len() > 1 { " from ${grouped(folders.len())} folders" } else { "" }}"
+    let all = "${grouped(n)} ${if n == 1 { "thing" } else { "things" }}"
+    let picked = d.count()
+    if picked > 0 { "${grouped(picked)} of $all picked" } else if folders.len() > 1 { "$all from ${grouped(folders.len())} folders" } else { move all }
 }
 
 pub fn draw_drawer(s: State, l: Look, mut v: ui.View<Msg>) {
-    if !s.drawer.open || s.only_in.is_empty() { return }
+    if !s.shows_drawer() { return }
     let n = s.drawer.kept.len()
+    let offers = s.may_drop_in()
     let over = s.drag.over && s.drag.target == .Drawer
     let look = v.style(ui.Style {
-        bg: .Some(if over { ui.Color.over_srgb(l.t.surface, l.t.accent, 0.2) } else { l.t.surface }), radius: 10.0, border_w: 1.0
-        border: .Some(if over { l.t.accent } else { l.t.border }), pad: ui.Insets.xy(PAD, 6.0), clip_children: true
+        bg: .Some(if over { ui.Color.over_srgb(l.t.surface, l.t.accent, 0.16) } else { l.t.surface }), radius: 10.0, border_w: 1.0
+        border: .Some(if over { l.t.accent } else if offers { ui.Color.over_srgb(l.t.surface, l.t.accent, 0.5) } else { l.t.border })
+        pad: ui.Insets.all(PAD), clip_children: true
     })
-    v.col("drawer", ui.Box { gap: 4.0, style: look }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0 }) { mut v =>
-            mark(mut v, "icon", DRAWER_ICON, 16.0, l.t.muted)
-            v.text("name", "Drawer", l.name)
-            if n == 0 {
-                v.text_box("words", "Drag things here, or pick some and press Ctrl+K.", .Fill, .Hug, l.muted)
-            } else {
-                v.text_box("words", drawer_words(s.drawer), .Fill, .Hug, l.muted)
-                if s.can_empty() {
-                    push(mut v, l, "copy", "Copy here", false, .EmptyDrawer(false))
-                    push(mut v, l, "move", "Move here", false, .EmptyDrawer(true))
-                } else if s.work == .Nothing {
-                    v.text("open", "Open a folder to copy or move them there.", l.small)
-                }
-                // A bin here would look as if it deleted the files.
-                if !s.drawer.leaving { push(mut v, l, "clear", "Clear", false, .ClearDrawer) }
-            }
-            tool(s, l, mut v, "close", Tool { label: "Hide the drawer", key: "Alt+K", icon: "xmark", quiet: true }, .ShowDrawer)
+    v.col("drawer", ui.Box { h: .Fixed(DRAWER_HEIGHT), gap: 4.0, style: look }) { mut v =>
+        if n == 0 {
+            draw_empty_drawer(s, l, offers, over, mut v)
+            return
         }
-        if n > 0 {
-            let fit = chips_fit(v.width(), n)
-            v.row("things", ui.Box { h: .Fixed(CHIP_LINE), align: .Center, gap: CHIP_GAP }) { mut v =>
-                let top = std.num.min(s.drawer.top, if n > fit { n - fit } else { 0 })
-                let end = std.num.min(top + fit, n)
-                for i in top..end { draw_chip(s, i, fit, l, mut v) }
-                if n > fit { v.text_box("rest", "${grouped(top + 1)}–${grouped(end)} of ${grouped(n)}", .Fill, .Hug, l.small) }
+        let fit = kept_fit(v.width() - AROUND_IT)
+        let top = std.num.min(s.drawer.top, if n > fit { n - fit } else { 0 })
+        let end = std.num.min(top + fit, n)
+        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 6.0 }) { mut v =>
+            draw_grip(s, l, offers, mut v)
+            if n > fit {
+                v.text("part", "${grouped(top + 1)}–${grouped(end)} of ${grouped(n)}", l.small)
+                tool(s, l, mut v, "before", Tool { label: "Show the ones before", icon: "chevron.left", quiet: true, side: 26.0, off: top == 0 }, .ScrollDrawer(-fit.to_i64()))
+                tool(s, l, mut v, "after", Tool { label: "Show the next ones", icon: "chevron.right", quiet: true, side: 26.0, off: end == n }, .ScrollDrawer(fit.to_i64()))
             }
-            v.on_input { move e => match e.kind {
-                .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.ScrollDrawer(if dy > 0.0 { 1 } else { -1 }, fit)) }
-                _ => .Pass
-            } }
+            if s.drawer.leaving.is_empty() { v.button_styled("clear", "Clear", l.crumb, .ClearDrawer) }
+            tool(s, l, mut v, "close", Tool { label: "Hide the drawer", key: "Alt+K", icon: "xmark", quiet: true, side: 26.0 }, .ShowDrawer)
+        }
+        v.row("things", ui.Box { h: .Fixed(KEPT_HEIGHT), gap: KEPT_GAP }) { mut v => for i in top..end { draw_kept(s, i, l, mut v) } }
+        v.on_input { move e => match e.kind {
+            .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.ScrollDrawer(if dy > 0.0 { 1 } else { -1 })) }
+            _ => .Pass
+        } }
+    }
+}
+
+/// The left of its title. Pulling at it takes everything.
+priv fn draw_grip(s: State, l: Look, offers: bool, mut v: ui.View<Msg>) {
+    v.row("grip", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0 }) }) { mut v =>
+        v.on_drag { e => match e.kind {
+            .Move => if !s.drag.pulled && is_pull(e.dx, e.dy) { .Some(.PullDrawer) } else { .None }
+            .End => if s.drag.pulled { .Some(.LetGo) } else { .None }
+            .Cancel => if s.drag.pulled { .Some(.LetGo) } else { .None }
+            _ => .None
+        } }
+        mark(mut v, "icon", DRAWER_ICON, 16.0, l.t.muted)
+        v.text("name", "Drawer", l.name)
+        v.text_box("words", if offers { "Drop here to keep it at hand" } else { drawer_words(s.drawer) }, .Fill, .Hug, l.muted)
+    }
+    let hint = "Drag this to take everything out"
+    v.on_input { move e => match e.kind {
+        .Move => if s.hint.text == hint { .Pass } else { .Send(.Point(hint.clone(), "", ui.Rect.new(e.rect.x, e.rect.y, HINT_WIDTH, e.rect.h))) }
+        .Leave => .Send(.PointAway)
+        _ => .Pass
+    } }
+}
+
+priv fn draw_empty_drawer(s: State, l: Look, offers: bool, over: bool, mut v: ui.View<Msg>) {
+    v.stack("nothing", ui.Box { h: .Fill }) { mut v =>
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+            mark(mut v, "icon", DRAWER_ICON, 32.0, if over { l.t.text } else { l.t.muted })
+            v.spacer("space", .Fixed(1.0), .Fixed(3.0))
+            v.text("title", if offers { "Drop here to keep it at hand" } else { "The drawer is empty" }, l.name)
+            v.text("info", if offers { "It stays where it is until you drag it out again." } else { "Drag files here, or pick some and press Ctrl+K. Then drag them out in any folder." }, l.muted)
+        }
+        if !offers {
+            v.row("corner", ui.Box { h: .Fixed(26.0), justify: .End }) { mut v =>
+                tool(s, l, mut v, "close", Tool { label: "Hide the drawer", key: "Alt+K", icon: "xmark", quiet: true, side: 26.0 }, .ShowDrawer)
+            }
         }
     }
 }
 
-/// One thing in the drawer. A click shows where it is.
-priv fn draw_chip(s: State, i: u64, fit: u64, l: Look, mut v: ui.View<Msg>) {
+/// One thing in the drawer. It looks and works like an icon of the list.
+priv fn draw_kept(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
     let k = s.drawer.kept[i]
-    let name = name_of(k.path)
-    let look = v.style(ui.Style {
-        bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.06)), hover_bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.11))
-        radius: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 4.0, bottom: 0.0 }, clip_children: true
-    })
-    v.row_ix(i, ui.Box { w: .Fixed(CHIP_WIDTH), h: .Fixed(CHIP_LINE), align: .Center, gap: 7.0, style: look }) { mut v =>
-        v.on_click(.ShowKept(i))
-        v.describe(0, name)
-        draw_icon(l, Thing { name: name.clone(), is_folder: k.is_folder }, false, mut v)
-        v.text_box("name", shorten(name, 14), .Fill, .Hug, l.file)
-        if !s.drawer.leaving { tool(s, l, mut v, "out", Tool { label: "Take out of the drawer", icon: "xmark", quiet: true, side: 22.0 }, .LetOut(i)) }
+    let t = k.thing
+    let faded = k.gone || t.hidden || (s.cut.len() > 0 && s.cut.lookup(k.path).is_some())
+    v.col_ix(i, ui.Box { w: .Fixed(KEPT_WIDTH), h: .Fixed(KEPT_HEIGHT), align: .Center, gap: 5.0, style: if k.picked { l.tile_picked } else { l.tile } }) { mut v =>
+        v.on_click(.PickKept(i))
+        v.on_drag { e => match e.kind {
+            .Move => if !s.drag.pulled && is_pull(e.dx, e.dy) { .Some(.PullKept(i)) } else { .None }
+            .End => if s.drag.pulled { .Some(.LetGo) } else if is_pull(e.dx, e.dy) { .None } else { .Some(.PickKept(i)) }
+            .Cancel => if s.drag.pulled { .Some(.LetGo) } else { .None }
+            _ => .None
+        } }
+        v.describe(if k.picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, t.name)
+        v.col("face", ui.Box { h: .Fixed(FACE_H), align: .Center, justify: .Center }) { mut v =>
+            let face: Option<u64> = if s.drawer.thumbs.at.lookup(k.path) is .Some(at) { if s.drawer.thumbs.all[at].image.is_none() { .None } else { .Some(at.clone()) } } else { .None }
+            if face is .Some(at) {
+                let p = s.drawer.thumbs.all[at]
+                v.image_styled("picture", ui.Size { w: p.w, h: p.h }, p.image, if faded { l.tile_dim } else { l.tile_clear })
+                v.decorative()
+            } else {
+                draw_icon(l, t, faded, mut v, FACE_ICON)
+            }
+        }
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            let ink = if faded { l.tile_faded } else if t.is_folder { l.tile_folder } else { l.tile_name }
+            let lines = tile_lines(t.name, (KEPT_WIDTH - 16.0) * if t.is_folder { 0.95 } else { 1.0 })
+            for j in 0..lines.len() { v.text_box(if j == 0 { "n" } else { "m" }, lines[j], .Fill, .Hug, ink) }
+        }
     }
-    let hint = shorten(k.path, 36)
+    let hint = if k.gone { "Not there now: ${shorten(k.path, 24)}" } else { shorten(k.path, 36) }
     v.on_input { move e => match e.kind {
         .Move => if s.hint.text == hint { .Pass } else { .Send(.Point(hint.clone(), "", e.rect)) }
         .Leave => .Send(.PointAway)
+        .Down { button, .. } => if button == .Left { .Pass } else { .Take }
+        .Up { button } => match button {
+            .Right => .Send(.KeptMenu(i, e.rect.x + e.x, e.rect.y + e.y, e.rect.bottom()))
+            .Middle => if t.is_folder { .Send(.OpenTab(k.path.clone())) } else { .Pass }
+            _ => .Pass
+        }
         // The wheel goes only to what is right under the mouse.
-        .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.ScrollDrawer(if dy > 0.0 { 1 } else { -1 }, fit)) }
+        .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.ScrollDrawer(if dy > 0.0 { 1 } else { -1 })) }
         _ => .Pass
     } }
+}
+
+/// What there is to do with the picked things of the drawer.
+pub fn kept_menu_items(s: State) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    if s.drawer.single() is .Some(i) {
+        let t = s.drawer.kept[i].thing
+        out.push(MenuItem { choice: .Open, label: "Open", key: "Enter", icon: if t.is_folder { "folder" } else { kind_of(t.name).icon } })
+        out.push(MenuItem { choice: .ShowKept, label: "Show in its folder", icon: "folder" })
+    }
+    if s.work == .Nothing {
+        out.push(MenuItem { choice: .Cut, label: "Cut", key: "Ctrl+X", icon: CUT_ICON, group: true })
+        out.push(MenuItem { choice: .Copy, label: "Copy", key: "Ctrl+C", icon: "doc.on.doc" })
+    }
+    out.push(MenuItem { choice: .LetOut, label: "Take out of the drawer", key: "Del", icon: "xmark", group: true })
+    move out
 }
 
 /// The keys for it. Windows' Ctrl is `cmd` to the library.
