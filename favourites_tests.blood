@@ -185,19 +185,19 @@ test "the star, the sidebar and its menu" {
         assert a.s.menu.is_open() && a.s.menu.about == "$play\\two"
         let labels: Vec<str> = []
         for m in a.s.menu.items { labels.push(m.label.clone()) }
-        assert labels == ["Open", "Move up", "Remove from favourites"]
-        update(mut a.s, .Choose(1), mut ui.Cmds.new<Msg>())
+        assert labels == ["Open", "Open in a new tab", "Move up", "Remove from favourites"]
+        update(mut a.s, .Choose(2), mut ui.Cmds.new<Msg>())
         assert paths_of(a.s) == ["$play\\two", "$play\\one"] && !a.s.menu.is_open()
         side_show(mut w, a)
         side_right(mut w, mut a, 1)
-        update(mut a.s, .Choose(2), mut ui.Cmds.new<Msg>())
+        update(mut a.s, .Choose(3), mut ui.Cmds.new<Msg>())
         assert paths_of(a.s) == ["$play\\one"] && is_there("$play\\two")
 
         // One of Windows' own folders can be one too.
         side_show(mut w, a)
         side_right(mut w, mut a, 0)
-        assert a.s.menu.about == "C:\\Users" && a.s.menu.items.len() == 2
-        update(mut a.s, .Choose(1), mut ui.Cmds.new<Msg>())
+        assert a.s.menu.about == "C:\\Users" && a.s.menu.items.len() == 3
+        update(mut a.s, .Choose(2), mut ui.Cmds.new<Msg>())
         assert paths_of(a.s) == ["$play\\one", "C:\\Users"]
 
         // From the list: a picked folder, but not a file.

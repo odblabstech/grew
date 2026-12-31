@@ -1,0 +1,300 @@
+/// Several folders open in one window. Only the tab on screen has its files loaded: the others are no more than
+/// their place, their history and what was picked, and are read again when they are opened.
+namespace grew
+
+pub const TAB_LINE: f32 = 32.0
+priv const TAB_GAP: f32 = 4.0
+priv const TAB_WIDTH: f32 = 190.0
+/// Below this a tab shows no button to close it, unless it is the open one.
+priv const TAB_ROOM: f32 = 84.0
+priv const TAB_CLOSE: f32 = 22.0
+/// The window's edges, and the sidebar with the space next to it.
+priv const AROUND: f32 = 32.0
+priv const BESIDE: f32 = 206.0
+/// More would be too narrow to tell apart.
+priv const MOST_TABS: u64 = 20
+priv const MOST_CLOSED: u64 = 20
+/// How long dragged files rest on a tab before it opens.
+pub const TAB_WAIT_NS: u64 = 600_000_000
+
+/// A tab. The one on screen lives in `State` itself; its page here is what it was when it was last left.
+pub struct Page {
+    id: u64
+    place: str
+    back: Vec<str> = []
+    ahead: Vec<str> = []
+    view: Tab = .Browse
+    query: str = ""
+    y: f32 = 0.0
+    sort: Sort = .Changed
+    reversed: bool = false
+    /// The paths of what is picked, the one used last, and where a stretch starts.
+    picked: Vec<str> = []
+    used: str = ""
+    anchor: str = ""
+}
+
+/// A closed tab, and where it was.
+pub struct Shut { at: u64, page: Page }
+
+pub struct TabRow {
+    /// Empty until there was a second tab.
+    all: Vec<Page> = []
+    /// The one on screen.
+    at: u64 = 0
+    last_id: u64 = 0
+    shut: Vec<Shut> = []
+}
+
+/// How many tabs there are.
+pub fn TabRow.count(p: TabRow) -> u64 { std.num.max(p.all.len(), 1) }
+
+priv fn State.new_page_id(mut s: State) -> u64 {
+    s.pages.last_id += 1
+    s.pages.last_id
+}
+
+/// Writes down how the open tab is now.
+priv fn State.keep_page(mut s: State) {
+    let id = if s.pages.all.is_empty() { s.new_page_id() } else { s.pages.all[s.pages.at].id }
+    let page = Page {
+        id, place: s.place.clone(), back: s.back.clone(), ahead: s.ahead.clone(), view: s.tab, query: s.query.clone(), y: s.y, sort: s.sort, reversed: s.reversed
+        picked: s.picked_paths(), used: if s.picked is .Some(i) { s.path_of(i.to_u64()) } else { "" }
+        anchor: if s.anchor.to_u64() < s.things.len() { s.path_of(s.anchor.to_u64()) } else { "" }
+    }
+    if s.pages.all.is_empty() { s.pages.all.push(move page) } else { s.pages.all[s.pages.at] = move page }
+}
+
+/// Puts a tab on screen. The one that was there has to be written down before.
+priv fn State.show_page(mut s: State, i: u64) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    s.pages.at = i
+    let p = s.pages.all[i].clone()
+    s.place = p.place.clone()
+    s.back = p.back.clone()
+    s.ahead = p.ahead.clone()
+    s.tab = p.view
+    s.query = p.query.clone()
+    s.sort = p.sort
+    s.reversed = p.reversed
+    s.y = p.y
+    s.anchor = 0
+    s.picked_ns = 0
+    s.problem = ""
+    s.jump.word = []
+    s.question = .Nothing
+    s.menu = Menu {}
+    s.refresh()
+    let picked: Map<str, bool> = Map.new()
+    for path in p.picked { picked.insert(path.clone(), true) }
+    s.pick_again(picked, p.used, p.anchor)
+    s.rest()
+    s.news = true
+}
+
+pub fn State.pick_page(mut s: State, i: u64) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if i >= s.pages.all.len() || i == s.pages.at { return }
+    s.keep_page()
+    s.show_page(i)
+}
+
+/// Goes to the next tab or the one before, around the ends too.
+pub fn State.step_page(mut s: State, on: bool) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let n = s.pages.count()
+    s.pick_page((s.pages.at + if on { 1 } else { n - 1 }) % n)
+}
+
+/// Opens a folder in a tab of its own, at the end. With `show` false the open tab stays on screen.
+pub fn State.open_page(mut s: State, path: str, show: bool) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if path.is_empty() { return }
+    if s.pages.count() >= MOST_TABS {
+        s.problem = "There is no room for more than $MOST_TABS tabs."
+        return
+    }
+    s.keep_page()
+    s.pages.all.push(Page { id: s.new_page_id(), place: path.clone(), sort: s.sort, reversed: s.reversed })
+    if show { s.show_page(s.pages.all.len() - 1) }
+}
+
+/// The folder that a new tab opens: the same as in a new window.
+pub fn State.first_place(s: State) -> str { if s.places.is_empty() { s.place.clone() } else { s.places[0].path.clone() } }
+
+/// Closes a tab. The last one stays.
+pub fn State.close_page(mut s: State, i: u64) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if s.pages.all.len() < 2 || i >= s.pages.all.len() { return }
+    if i == s.pages.at { s.keep_page() }
+    let .Some(page) = (try s.pages.all.remove(i)).ok() else { return }
+    s.pages.shut.push(Shut { at: i, page: move page })
+    if s.pages.shut.len() > MOST_CLOSED { let _ = try s.pages.shut.remove(0) }
+    if i < s.pages.at { s.pages.at -= 1 } else if i == s.pages.at { s.show_page(std.num.min(i, s.pages.all.len() - 1)) }
+}
+
+/// Brings back the tab that was closed last, where it was.
+pub fn State.reopen_page(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if s.pages.count() >= MOST_TABS { return }
+    let .Some(shut) = (try s.pages.shut.pop()).ok() else { return }
+    s.keep_page()
+    let at = std.num.min(shut.at, s.pages.all.len())
+    s.pages.all.push(shut.page.clone())
+    s.pages.shift(s.pages.all.len() - 1, at)
+    s.show_page(at)
+}
+
+/// Moves a tab to another place among them. The open one stays open.
+pub fn TabRow.shift(mut p: TabRow, from: u64, to: u64) {
+    if from >= p.all.len() || to >= p.all.len() { return }
+    let open = p.all[p.at].id
+    let i = from
+    while i != to {
+        let next = if to > i { i + 1 } else { i - 1 }
+        let other = p.all[next].clone()
+        p.all[next] = p.all[i].clone()
+        p.all[i] = move other
+        i = next
+    }
+    for k in 0..p.all.len() { if p.all[k].id == open { p.at = k } }
+}
+
+// ---- Folders that get another name or place
+
+/// Trips by where they started, so that many paths can be looked up in them.
+pub fn trips_by_start(trips: Vec<Trip>) -> Map<str, u64> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..trips.len() { at.insert(trips[i].from.lower(), i) }
+    move at
+}
+
+/// Where a path is after these trips, or `.None` when they didn't concern it.
+pub fn went_to(path: str, trips: Vec<Trip>, at: Map<str, u64>) -> Option<str> needs { Win } {
+    let up = path.clone()
+    while !up.is_empty() {
+        if at.lookup(up.lower()) is .Some(i) {
+            let t = trips[i]
+            // Part of it stayed where it was. Only another spelling of the same name is there under the old one too.
+            if !same_path(t.from, t.to) && is_there(t.from) { return .None }
+            return moved_path(path, t)
+        }
+        up = folder_of(up)
+    }
+    .None
+}
+
+/// The tabs go along with folders that Grew renames or moves.
+pub fn State.move_pages(mut s: State, trips: Vec<Trip>) needs { Win } {
+    if s.pages.all.is_empty() || trips.is_empty() { return }
+    let at = trips_by_start(trips)
+    for i in 0..s.pages.all.len() {
+        // The open one is written down when it is left.
+        if i == s.pages.at { continue }
+        if went_to(s.pages.all[i].place, trips, at) is .Some(to) { s.pages.all[i].place = move to }
+        for k in 0..s.pages.all[i].back.len() { if went_to(s.pages.all[i].back[k], trips, at) is .Some(to) { s.pages.all[i].back[k] = move to } }
+        for k in 0..s.pages.all[i].ahead.len() { if went_to(s.pages.all[i].ahead[k], trips, at) is .Some(to) { s.pages.all[i].ahead[k] = move to } }
+    }
+}
+
+// ---- What they look like
+
+/// What a tab is called.
+priv fn page_title(view: Tab, query: str, place: str) -> str {
+    let words = std.text.trim(query)
+    if !words.is_empty() { return "“$words”" }
+    match view {
+        .Browse => if folder_of(place).is_empty() { "Drive $place" } else { name_of(place) }
+        .Growth => "What grew"
+        .Files => "Largest files"
+        .Settings => "Settings"
+    }
+}
+
+pub fn State.page_name(s: State, i: u64) -> str {
+    if i == s.pages.at { return page_title(s.tab, s.query, s.place) }
+    page_title(s.pages.all[i].view, s.pages.all[i].query, s.pages.all[i].place)
+}
+
+/// The folder that is open in a tab, or empty when it shows something else.
+pub fn State.page_folder(s: State, i: u64) -> str {
+    if i >= s.pages.all.len() { return "" }
+    if i == s.pages.at { return if s.tab == .Browse && !s.searching && !s.closed { s.place.clone() } else { "" } }
+    let p = s.pages.all[i]
+    if p.view == .Browse && std.text.trim(p.query).is_empty() { p.place.clone() } else { "" }
+}
+
+pub fn tab_strip() -> ui.Id { ui.key("window").child("root").child("main").child("tabs") }
+
+/// Where a tab is drawn.
+pub fn tab_box(s: State, i: u64) -> ui.Id { tab_strip().index(s.pages.all[i].id) }
+
+/// How wide each tab is in a window this wide.
+priv fn tab_width(window: f32, n: u64) -> f32 {
+    let room = window - AROUND - BESIDE - TOOL - TAB_GAP
+    std.num.min((room + TAB_GAP) / n.to_f32() - TAB_GAP, TAB_WIDTH)
+}
+
+/// The tabs, once there is more than one.
+pub fn draw_tabs(s: State, l: Look, mut v: ui.View<Msg>) {
+    let n = s.pages.all.len()
+    if n < 2 { return }
+    let width = tab_width(v.width(), n)
+    v.row("tabs", ui.Box { h: .Fixed(TAB_LINE), align: .Center, gap: TAB_GAP }) { mut v =>
+        for i in 0..n { draw_tab(s, i, width, l, mut v) }
+        tool(s, l, mut v, "more", Tool { label: "New tab", key: "Ctrl+T", icon: "plus", quiet: true }, .NewTab)
+    }
+}
+
+priv fn draw_tab(s: State, i: u64, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let id = s.pages.all[i].id
+    let here = i == s.pages.at
+    let over = s.drag.over && s.drag.target == .Tab(i.to_u32())
+    let closes = here || width >= TAB_ROOM
+    let ground = ui.Color.over_srgb(l.t.bg, l.t.text, 0.1)
+    let shape = ui.Style { radius: 7.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0 }, clip_children: true }
+    let look = if over {
+        v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.t.surface, l.t.accent, 0.45)), ..shape })
+    } else if here {
+        v.style(ui.Style { bg: .Some(ground), ..shape })
+    } else {
+        v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.over_srgb(l.t.bg, l.t.text, 0.05)), ..shape })
+    }
+    let name = s.page_name(i)
+    v.row_ix(id, ui.Box { w: .Fixed(width), h: .Fixed(TAB_LINE), align: .Center, gap: 6.0, style: look }) { mut v =>
+        v.on_click(.PickTab(i))
+        // Pulling one sideways moves it past its neighbours.
+        v.on_drag { e => match e.kind {
+            .Move => {
+                if !is_pull(e.dx, 0.0) { return .None }
+                let to = std.num.clamp(((e.rect.x + e.dx - AROUND / 2.0 - BESIDE) / (width + TAB_GAP) + 0.5).to_i64(), 0, s.pages.all.len().to_i64() - 1).to_u64()
+                if to == i { .None } else { .Some(.ShiftTab(i, to)) }
+            }
+            .End => if is_pull(e.dx, e.dy) { .None } else { .Some(.PickTab(i)) }
+            _ => .None
+        } }
+        v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, name)
+        let room = std.num.max((width - 15.0 - if closes { TAB_CLOSE + 6.0 } else { 0.0 }) / 7.4, 1.0).to_u64()
+        v.text_box("name", shorten(name, room), .Fill, .Hug, if here { l.name } else { l.tab })
+        if closes { tool(s, l, mut v, "close", Tool { label: "Close tab", key: "Ctrl+W", icon: "xmark", quiet: true, side: TAB_CLOSE }, .CloseTab(i)) }
+    }
+    // The name may be cut, and two folders may have the same one.
+    let hint = if s.page_folder(i).is_empty() { name.clone() } else { shorten(s.page_folder(i), 36) }
+    v.on_input { move e => match e.kind {
+        .Move => if s.hint.text == hint { .Pass } else { .Send(.Point(hint.clone(), "", e.rect)) }
+        .Leave => .Send(.PointAway)
+        .Down { button, .. } => if button == .Middle { .Take } else { .Pass }
+        .Up { button } => if button == .Middle { .Send(.CloseTab(i)) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+/// The keys for tabs. Windows' Ctrl is `cmd` to the library.
+pub fn tab_keys(s: State, mut v: ui.View<Msg>) {
+    for held in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+        let back = ui.Mods { shift: true, ..held }
+        v.key(.Char { ch: 't' }, held, .NewTab)
+        v.key(.Char { ch: 't' }, back, .ReopenTab)
+        if s.pages.all.len() < 2 { continue }
+        v.key(.Char { ch: 'w' }, held, .CloseTab(s.pages.at))
+        v.key(.Tab, held, .StepTab(true))
+        v.key(.Tab, back, .StepTab(false))
+        for i in 0..std.num.min(s.pages.all.len(), 8) { v.key(.Char { ch: '1' + i.to_u32() }, held, .PickTab(i)) }
+        // Like in browsers: the last one, however many there are.
+        v.key(.Char { ch: '9' }, held, .PickTab(s.pages.all.len() - 1))
+    }
+}

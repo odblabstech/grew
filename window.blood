@@ -79,6 +79,10 @@ pub enum Msg {
     Favour(str), Shift(str, bool)
     /// A right-click on a folder of the sidebar, and the wheel over them.
     SideMenu(u32, f32, f32), SideWheel(f32, f32)
+    /// A letter typed at the list.
+    Jump(u32)
+    /// Tabs by their place in the row: a new one, one with this folder that stays behind, and the thing in the list that the middle button hit.
+    NewTab, OpenTab(str), MiddleClick(f32, f32, ui.Rect), PickTab(u64), CloseTab(u64), ReopenTab, StepTab(bool), ShiftTab(u64, u64)
 }
 
 @derive(Copy)
@@ -106,6 +110,7 @@ pub struct State {
     place: str = "C:"
     back: Vec<str> = []
     ahead: Vec<str> = []
+    pages: TabRow = TabRow {}
     /// Windows doesn't let the user open this folder.
     closed: bool = false
     tab: Tab = .Browse
@@ -122,6 +127,8 @@ pub struct State {
     picked_ns: u64 = 0
     /// Where picking a stretch of lines starts.
     anchor: u32 = 0
+    /// The name being typed to go to it.
+    jump: Jump = Jump {}
     /// How far down the list is, and how much of it shows, in points.
     y: f32 = 0.0
     view: f32 = FIRST_VIEW
@@ -311,7 +318,7 @@ priv fn State.follow_name(mut s: State) {
 }
 
 /// Fills the list again for what is open now.
-priv fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let words = search_words(s.query)
     s.searching = !words.is_empty()
     s.picked = .None
@@ -334,6 +341,7 @@ priv fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.
     }
     s.largest = 1
     for t in s.things { s.largest = std.num.max(s.largest, t.size) }
+    s.jump.letters = letters_of(s.things)
     s.date_things()
     s.scroll_to(s.y)
     if !s.searching { s.look_for_favourites() }
@@ -666,7 +674,7 @@ priv fn State.arrive(mut s: State, move path: str) needs { Win, std.sys.Fs, std.
 }
 
 /// Picks one line and nothing else.
-priv fn State.pick_only(mut s: State, i: u32) {
+pub fn State.pick_only(mut s: State, i: u32) {
     s.anchor = i
     s.pick_stretch(i, false)
 }
@@ -754,7 +762,7 @@ priv fn State.edge(mut s: State, last: bool, stretch: bool) {
 }
 
 /// Frees what a search read, once it is closed.
-priv fn State.rest(mut s: State) {
+pub fn State.rest(mut s: State) {
     if s.searching { return }
     s.live.slim()
     s.narrow = .None
@@ -885,16 +893,26 @@ pub fn State.refresh_kept(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, 
     let used: Option<str> = if s.picked is .Some(i) { .Some(s.path_of(i.to_u64())) } else { .None }
     let anchor = if s.anchor.to_u64() < s.things.len() { s.path_of(s.anchor.to_u64()) } else { "" }
     s.refresh()
-    if used is .Some(last) {
-        for i in 0..s.things.len() {
-            let path = s.path_of(i)
-            if picked.lookup(path).is_some() { s.things[i].picked = true }
-            if path == anchor { s.anchor = i.to_u32() }
-            if path == last { s.picked = .Some(i.to_u32()) }
-        }
-    }
+    if used is .Some(last) { s.pick_again(picked, last, anchor) }
     s.follow_name()
     s.news = true
+}
+
+/// Picks what was picked before the list was read again, by path. `last` is the one used last.
+pub fn State.pick_again(mut s: State, picked: Map<str, bool>, last: str, anchor: str) {
+    if last.is_empty() { return }
+    for i in 0..s.things.len() {
+        let path = s.path_of(i)
+        if picked.lookup(path).is_some() { s.things[i].picked = true }
+        if path == anchor { s.anchor = i.to_u32() }
+        if path == last { s.picked = .Some(i.to_u32()) }
+    }
+}
+
+/// Everything that remembers folders follows those that Grew renamed or moved.
+pub fn State.went(mut s: State, trips: Vec<Trip>) needs { Win, std.sys.Fs } {
+    s.move_favourites(trips)
+    s.move_pages(trips)
 }
 
 /// Scans without being asked when only that helps. It needs the permission, so Windows never asks.
@@ -1014,7 +1032,7 @@ priv fn State.pull(mut s: State, i: u32) needs { Win, Writer } {
 pub fn State.drops_on(s: State, target: Target) -> bool { s.drag.over && s.drag.work != .Nothing && s.drag.target == target }
 
 /// Keeps up with files that are dragged over the window, and takes them in when they are dropped.
-priv fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writer } {
+pub fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if s.drag.going != h.dragging {
         s.drag.going = h.dragging
         s.news = true
@@ -1046,6 +1064,9 @@ priv fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Wri
         if s.y != old { s.news = true }
     }
     let target = s.target_at(areas, h.x, h.y)
+    if target != s.drag.target { s.drag.since = now }
+    // Resting on a tab opens it, so the files can go into a folder there.
+    if target is .Tab(i) { if h.phase == 1 && i.to_u64() != s.pages.at && now - s.drag.since > TAB_WAIT_NS { s.pick_page(i.to_u64()) } }
     let folder = s.folder_at(target)
     if target != s.drag.target || folder != s.drag.folder || h.keys != s.drag.keys {
         let (work, why) = if s.work == .Nothing { drop_work(s.drag.load, folder, h.keys, h.can_move, s.only_in) } else { (Work.Nothing, "") }
@@ -1120,7 +1141,7 @@ priv fn State.finish_name(mut s: State) -> bool needs { Win, Writer, std.sys.Fs 
         }
         if s.line_of(path) is .Some(i) { s.things[i].name = name.clone() }
         s.known = Map.new()
-        s.move_favourites([Trip { from: path.clone(), to: to.clone() }])
+        s.went([Trip { from: path.clone(), to: to.clone() }])
         let last = s.steps.len()
         if fresh && last > 0 {
             // Making and naming a folder is one step to undo.
@@ -1167,7 +1188,7 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
             s.problem = rename(step.trips[0].to, name_of(old), s.only_in)
             if s.problem.is_empty() {
                 s.done = "Undone: it is called ${shorten(name_of(old), 40)} again."
-                s.move_favourites([Trip { from: step.trips[0].to.clone(), to: old.clone() }])
+                s.went([Trip { from: step.trips[0].to.clone(), to: old.clone() }])
                 back.push(move old)
             }
         }
@@ -1193,7 +1214,7 @@ priv fn State.undo(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock,
         .Move | .Delete => {
             let r = bring_home(step.trips, step.did == .Move, s.only_in)
             s.problem = r.problem.clone()
-            s.move_favourites(r.went)
+            s.went(r.went)
             for t in step.replaced { s.back_after.push(Trip { from: t.from.clone(), to: t.to.clone() }) }
             for p in r.placed { back.push(p.clone()) }
             if !r.far.is_empty() {
@@ -1262,7 +1283,7 @@ priv fn State.end_copy(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Cl
     s.news = true
     s.menu = Menu {}
     c.tidy_up()
-    if c.work != .Copy { s.move_favourites(c.made) }
+    if c.work != .Copy { s.went(c.made) }
     if c.work == .PutBack {
         let left: u64 = 0
         for p in c.roots { if is_there(p) { left += 1 } }
@@ -1307,7 +1328,7 @@ pub fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.C
     let did: Option<Did> = match work { .Delete => .Some(.Delete), .Copy => .Some(.Copy), .Move => .Some(.Move), _ => .None }
     if did is .Some(d) {
         let story = work_story()
-        if d == .Move { s.move_favourites(story) }
+        if d == .Move { s.went(story) }
         s.remember(d, move story)
     }
     s.tell(work, end, paths)
@@ -1466,6 +1487,7 @@ priv fn State.copy_paths(mut s: State) needs { Win } {
 priv fn State.chosen(s: State, choice: Choice, about: str) -> Msg {
     match choice {
         .Visit => .Go(about.clone())
+        .NewTab => .OpenTab(if about.is_empty() { s.favourite_target() } else { about.clone() })
         .Favourite => .Favour(if about.is_empty() { s.favourite_target() } else { about.clone() })
         .Higher => .Shift(about.clone(), true)
         .Lower => .Shift(about.clone(), false)
@@ -1537,7 +1559,19 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
         if s.is_naming() && !s.finish_name() { return }
         s.question = .Nothing
     }
+    if !(msg is .Jump) && !keeps_question(msg) { s.jump.word = [] }
     match move msg {
+        .Jump(letter) => s.jump_to(letter)
+        .NewTab => s.open_page(s.first_place(), true)
+        .OpenTab(path) => s.open_page(path, false)
+        .MiddleClick(x, y, area) => {
+            if s.thing_at(x - area.x, y - area.y) is .Some(i) { if s.things[i].is_folder { s.open_page(s.path_of(i), false) } }
+        }
+        .PickTab(i) => s.pick_page(i)
+        .CloseTab(i) => s.close_page(i)
+        .ReopenTab => s.reopen_page()
+        .StepTab(on) => s.step_page(on)
+        .ShiftTab(from, to) => s.pages.shift(from, to)
         .AskDelete => {
             let paths = s.to_change()
             if paths.is_empty() { return }
@@ -2002,6 +2036,7 @@ priv fn find_areas(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) -> Areas {
             let (top, end) = (std.num.max(r.y, seen.y), std.num.min(r.bottom(), seen.bottom()))
             out.side.push(if end > top { ui.Rect.new(r.x, top, r.w, end - top) } else { none })
         }
+        if s.pages.all.len() > 1 { for i in 0..s.pages.all.len() { out.tabs.push(w.session.scene.rect_of(tab_box(s, i)) ?? none) } }
         for i in 0..s.place.split("\\").len() { out.crumbs.push(w.session.scene.rect_of(main.child("head").child("path").child("crumbs").index(i)) ?? none) }
     }
     move out

@@ -1,0 +1,246 @@
+/// Tabs: what each remembers, how they open, close and move, and what the mouse does with them. The window is drawn
+/// without showing it, and files change only in folders made for the test.
+namespace grew
+
+priv struct Strip { s: State, got: Vec<Msg> = [] }
+
+priv fn strip_show(mut w: ui.Scene<Msg>, a: Strip) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a.s, mut v) })
+}
+
+priv fn strip_send(mut w: ui.Scene<Msg>, mut a: Strip, ev: ui.Input) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    w.input_with(mut a, ev, { a, mut v => draw(a.s, mut v) }) { mut a, move msg, move cmds =>
+        a.got.push(move msg)
+        cmds
+    }
+    for msg in std.mem.take(mut a.got) { do_it(mut a.s, msg.clone()) }
+    strip_show(mut w, a)
+}
+
+priv fn do_it(mut s: State, move msg: Msg) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { update(mut s, move msg, mut ui.Cmds.new<Msg>()) }
+
+/// A folder with `one`, `two`, `one\sub` and three files that may change.
+priv fn make_strip(dir: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir\\play\\one\\sub")?
+    std.sys.Fs.make_dir_all("$dir\\play\\two")?
+    for f in [TEST_MARK, "a.txt", "b.txt", "one\\c.txt"] { std.sys.write_text("$dir\\play\\$f", f)? }
+    let play = test_folder("$dir\\play")
+    let s = State { dir: "$dir\\kept", only_in: play.clone(), place: play.clone(), sort: .Name, places: [Place { name: "Home", path: "$play\\two", icon: "house" }] }
+    do_it(mut s, .Reload)
+    s
+}
+
+priv fn tab_names(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.pages.all.len() { out.push(s.page_name(i)) }
+    move out
+}
+
+test "each tab keeps its own folder, history, order and picks" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_strip(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        assert s.pages.count() == 1 && s.pages.all.is_empty()
+        do_it(mut s, .Go("$play\\one"))
+        do_it(mut s, .Back)
+        s.pick_only((s.line_of("$play\\b.txt") ?? 99).to_u32())
+        // A new one opens like a new window does.
+        do_it(mut s, .NewTab)
+        assert s.pages.count() == 2 && s.pages.at == 1 && s.place == "$play\\two" && s.back.is_empty() && s.ahead.is_empty() && s.things.is_empty()
+        do_it(mut s, .SortBy(.Size))
+        do_it(mut s, .Go("$play\\one"))
+        do_it(mut s, .StepTab(true))
+        assert s.pages.at == 0 && s.place == play && s.sort == .Name && s.ahead == ["$play\\one"] && s.picked_paths() == ["$play\\b.txt"]
+        assert s.picked == .Some((s.line_of("$play\\b.txt") ?? 99).to_u32())
+        do_it(mut s, .StepTab(false))
+        assert s.pages.at == 1 && s.place == "$play\\one" && s.sort == .Size && s.back == ["$play\\two"] && s.things.len() == 2
+        // A search and another view belong to their tab too.
+        do_it(mut s, .Show(.Settings))
+        do_it(mut s, .PickTab(0))
+        assert s.tab == .Browse && s.things.len() == 5
+        assert tab_names(s) == ["play", "Settings"] && s.page_folder(0) == play && s.page_folder(1).is_empty()
+        do_it(mut s, .PickTab(7))
+        assert s.pages.at == 0
+    }
+}
+
+test "tabs close, come back where they were, and the last one stays" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_strip(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        do_it(mut s, .CloseTab(0))
+        do_it(mut s, .ReopenTab)
+        assert s.pages.count() == 1 && s.place == play
+        do_it(mut s, .OpenTab("$play\\one"))
+        do_it(mut s, .OpenTab("$play\\two"))
+        do_it(mut s, .OpenTab("$play\\one\\sub"))
+        // They stay behind the open one.
+        assert s.pages.at == 0 && s.place == play && tab_names(s) == ["play", "one", "two", "sub"]
+        do_it(mut s, .PickTab(2))
+        // One before the open one goes: that one stays open.
+        do_it(mut s, .CloseTab(1))
+        assert tab_names(s) == ["play", "two", "sub"] && s.pages.at == 1 && s.place == "$play\\two"
+        do_it(mut s, .CloseTab(1))
+        assert tab_names(s) == ["play", "sub"] && s.pages.at == 1 && s.place == "$play\\one\\sub"
+        do_it(mut s, .CloseTab(1))
+        do_it(mut s, .CloseTab(0))
+        assert tab_names(s) == ["play"] && s.place == play
+        for _ in 0..5 { do_it(mut s, .ReopenTab) }
+        assert tab_names(s) == ["play", "one", "two", "sub"] && s.place == "$play\\one"
+        // Moving them doesn't change which one is open.
+        s.pages.shift(1, 3)
+        assert tab_names(s) == ["play", "two", "sub", "one"] && s.pages.at == 3
+        s.pages.shift(2, 0)
+        assert tab_names(s) == ["sub", "play", "two", "one"] && s.pages.at == 3
+        s.pages.shift(3, 9)
+        for _ in 0..30 { do_it(mut s, .OpenTab(play.clone())) }
+        assert s.pages.count() == 20 && s.problem.contains("20 tabs")
+    }
+}
+
+test "tabs follow a folder that gets another name or place, and say when it is gone" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_strip(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        do_it(mut s, .OpenTab("$play\\one"))
+        do_it(mut s, .PickTab(1))
+        do_it(mut s, .Go("$play\\one\\sub"))
+        do_it(mut s, .PickTab(0))
+        s.pick_only((s.line_of("$play\\one") ?? 99).to_u32())
+        do_it(mut s, .AskRename)
+        s.typed.set("first")
+        do_it(mut s, .Yes)
+        assert is_there("$play\\first\\sub") && s.page_folder(1) == "$play\\first\\sub" && s.pages.all[1].back == ["$play\\first"]
+        s.put(Clip { paths: ["$play\\first"], cut: true, dropped: true }, "$play\\two")
+        for _ in 0..500 {
+            s.check_work()
+            if s.work == .Nothing { break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert s.page_folder(1) == "$play\\two\\first\\sub"
+        do_it(mut s, .Undo)
+        assert s.page_folder(1) == "$play\\first\\sub"
+        assert Writer.remove_folder(wide_path("$play\\first\\sub")) != 0
+        do_it(mut s, .PickTab(1))
+        assert s.closed && s.things.is_empty()
+        do_it(mut s, .Back)
+        assert !s.closed && s.place == "$play\\first" && s.things.len() == 1
+    }
+}
+
+test "the mouse opens, closes, moves and picks tabs" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = Strip { s: make_strip(t.path().replace("/", "\\"))? }
+        let play = a.s.place.clone()
+        let w = ui.Scene.open<Msg>(1024, 1200.0, 700.0)
+        defer w.close()
+        strip_show(mut w, a)
+        let head = ui.key("window").child("root").child("main").child("head")
+        let before = w.rect_of(head) ?? ui.Rect.zero()
+        assert before.y == 16.0 && w.rect_of(tab_strip()).is_none()
+        let plus = w.rect_of(head.child("tab")) ?? ui.Rect.zero()
+        assert plus.w == TOOL
+        for ev in [ui.Input.Move { x: plus.x + 9.0, y: plus.y + 9.0 }, .Down { x: plus.x + 9.0, y: plus.y + 9.0 }, .Up { x: plus.x + 9.0, y: plus.y + 9.0 }] { strip_send(mut w, mut a, ev) }
+        assert a.s.pages.count() == 2 && a.s.place == "$play\\two"
+        do_it(mut a.s, .OpenTab("$play\\one"))
+        strip_show(mut w, a)
+        assert (w.rect_of(head) ?? ui.Rect.zero()).y == 16.0 + TAB_LINE + 12.0 && w.rect_of(head.child("tab")).is_none()
+        let first = w.rect_of(tab_box(a.s, 0)) ?? ui.Rect.zero()
+        let third = w.rect_of(tab_box(a.s, 2)) ?? ui.Rect.zero()
+        assert first.w == 190.0 && first.x == before.x && third.x > first.right()
+
+        for ev in [ui.Input.Move { x: first.x + 30.0, y: 30.0 }, .Down { x: first.x + 30.0, y: 30.0 }, .Up { x: first.x + 31.0, y: 30.0 }] { strip_send(mut w, mut a, ev) }
+        assert a.s.pages.at == 0 && a.s.place == play && a.s.hint.text == shorten(play, 36)
+
+        // Pulled past both others, it ends behind them, still open.
+        strip_send(mut w, mut a, .Down { x: first.x + 30.0, y: 30.0 })
+        for x in [60.0f32, 200.0, 330.0, 420.0] { strip_send(mut w, mut a, .Move { x: first.x + x, y: 32.0 }) }
+        strip_send(mut w, mut a, .Up { x: first.x + 420.0, y: 32.0 })
+        assert tab_names(a.s) == ["two", "one", "play"] && a.s.pages.at == 2 && a.s.place == play
+
+        // The cross closes, and doesn't open the tab on the way.
+        let cross = w.rect_of(tab_box(a.s, 0).child("close")) ?? ui.Rect.zero()
+        assert cross.w > 0.0
+        for ev in [ui.Input.Move { x: cross.x + 9.0, y: cross.y + 9.0 }, .Down { x: cross.x + 9.0, y: cross.y + 9.0 }, .Up { x: cross.x + 9.0, y: cross.y + 9.0 }] { strip_send(mut w, mut a, ev) }
+        assert tab_names(a.s) == ["one", "play"] && a.s.place == play
+
+        // As many as there can be still fit in a small window, with the button for a new one.
+        while a.s.pages.count() < 20 { do_it(mut a.s, .OpenTab("$play\\two")) }
+        strip_send(mut w, mut a, .Resize { width: 900.0, height: 600.0 })
+        let last = w.rect_of(tab_box(a.s, 19)) ?? ui.Rect.zero()
+        let more = w.rect_of(tab_strip().child("more")) ?? ui.Rect.zero()
+        assert last.w > 20.0 && more.x >= last.right() && more.right() <= 900.0 - 16.0 + 0.5
+    }
+}
+
+test "the middle button opens folders behind the open tab, not files" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_strip(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        let area = ui.Rect.new(228.0, 142.0, 780.0, 500.0)
+        for name in ["one", "a.txt"] {
+            let (x, y) = s.corner(s.line_of("$play\\$name") ?? 99)
+            do_it(mut s, .MiddleClick(area.x + x + 20.0, area.y + y + 5.0, area))
+        }
+        do_it(mut s, .MiddleClick(area.x + 20.0, area.y + 480.0, area))
+        assert tab_names(s) == ["play", "one"] && s.pages.at == 0
+        // The same from the menus.
+        s.pick_only((s.line_of("$play\\two") ?? 99).to_u32())
+        s.menu = Menu { items: menu_items(s, true) }
+        for i in 0..s.menu.items.len() { if s.menu.items[i].choice == .NewTab { s.menu.at = .Some(i) } }
+        do_it(mut s, .MenuEnter)
+        assert tab_names(s) == ["play", "one", "two"]
+        do_it(mut s, .SideMenu(0, 40.0, 40.0))
+        do_it(mut s, .Choose(1))
+        assert tab_names(s) == ["play", "one", "two", "two"] && s.place == play
+    }
+}
+
+test "dragged files that rest on a tab open it, and can be dropped on one" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_strip(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        do_it(mut s, .OpenTab("$play\\one"))
+        do_it(mut s, .OpenTab("$play\\two"))
+        do_it(mut s, .PickTab(2))
+        do_it(mut s, .Show(.Settings))
+        do_it(mut s, .PickTab(0))
+        let areas = Areas { list: ui.Rect.new(228.0, 180.0, 700.0, 400.0), tabs: [ui.Rect.new(222.0, 16.0, 100.0, 32.0), ui.Rect.new(330.0, 16.0, 100.0, 32.0), ui.Rect.new(440.0, 16.0, 100.0, 32.0)] }
+        assert s.target_at(areas, 340.0, 20.0) == .Tab(1) && s.folder_at(.Tab(1)) == "$play\\one" && s.folder_at(.Tab(0)) == play
+        // A tab with something else than a folder takes no files.
+        assert s.folder_at(.Tab(2)).is_empty() && s.folder_at(.Tab(8)).is_empty()
+
+        // As `follow_drag` finds it while the files are over the window.
+        s.drag.over = true
+        s.drag.visit = 1
+        s.drag.load = weigh(["$play\\a.txt"], s.places, s.only_in)
+        let on = Hover { phase: 1, x: 340.0, y: 20.0, can_move: true, own: true, visit: 1, dragging: true }
+        s.follow_drag(on, areas)
+        assert s.pages.at == 0 && s.drag.target == .Tab(1) && s.drag.work == .Move && s.drag.folder == "$play\\one"
+        s.drag.since = 1
+        s.follow_drag(on, areas)
+        assert s.pages.at == 1 && s.place == "$play\\one" && s.drag.over && s.drag.work == .Move
+        // Let go in the list of that tab.
+        s.follow_drag(Hover { phase: 2, x: 400.0, y: 500.0, can_move: true, own: true, visit: 1, dragging: true }, areas)
+        for _ in 0..500 {
+            s.check_work()
+            if s.work == .Nothing { break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert is_there("$play\\one\\a.txt") && !is_there("$play\\a.txt") && s.line_of("$play\\one\\a.txt").is_some()
+    }
+}

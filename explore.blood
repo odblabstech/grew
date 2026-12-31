@@ -44,6 +44,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             if s.is_naming() { v.on_click(.Yes) }
             draw_side(s, l, mut v)
             v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                draw_tabs(s, l, mut v)
                 draw_head(s, l, mut v)
                 draw_top(s, l, mut v)
                 draw_problem(s, l, mut v)
@@ -74,6 +75,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Enter, none, .Yes)
         return
     }
+    jump_keys(s, mut v)
+    tab_keys(s, mut v)
     v.key(.Backspace, none, .Back)
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Ahead)
@@ -221,8 +224,8 @@ priv fn draw_folders(s: State, l: Look, mut v: ui.View<Msg>) {
                 v.text_box("name", p.name, .Fill, .Hug, if here { l.name } else { l.file })
             }
             v.on_input { move e => match e.kind {
-                .Down { button, .. } => if button == .Right { .Take } else { .Pass }
-                .Up { button } => if button == .Right { .Send(.SideMenu(n, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+                .Down { button, .. } => if button == .Left { .Pass } else { .Take }
+                .Up { button } => match button { .Right => .Send(.SideMenu(n, e.rect.x + e.x, e.rect.y + e.y)), .Middle => .Send(.OpenTab(p.path.clone())), _ => .Pass }
                 // The wheel goes only to what is right under the mouse.
                 .Wheel { dy, .. } => .Send(.SideWheel(dy, s.side_view))
                 _ => .Pass
@@ -254,8 +257,8 @@ priv fn draw_favourite(s: State, i: u64, here: bool, l: Look, mut v: ui.View<Msg
     v.on_input { move e => match e.kind {
         .Move => if s.hint.text == hint { .Pass } else { .Send(.Point(hint.clone(), "", e.rect)) }
         .Leave => .Send(.PointAway)
-        .Down { button, .. } => if button == .Right { .Take } else { .Pass }
-        .Up { button } => if button == .Right { .Send(.SideMenu(n, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+        .Down { button, .. } => if button == .Left { .Pass } else { .Take }
+        .Up { button } => match button { .Right => .Send(.SideMenu(n, e.rect.x + e.x, e.rect.y + e.y)), .Middle => .Send(.OpenTab(f.path.clone())), _ => .Pass }
         // The wheel goes only to what is right under the mouse.
         .Wheel { dy, .. } => .Send(.SideWheel(dy, s.side_view))
         _ => .Pass
@@ -325,6 +328,8 @@ priv fn draw_head(s: State, l: Look, mut v: ui.View<Msg>) {
             tool(s, l, mut v, "up", Tool { label: "Up one folder", key: "Alt+Up", icon: "arrow.up", off: s.anywhere() || s.tab != .Browse || folder_of(s.place).is_empty() }, .Up)
         }
         draw_path(s, l, mut v)
+        // With more tabs this button is behind the last one.
+        if s.pages.count() < 2 { tool(s, l, mut v, "tab", Tool { label: "New tab", key: "Ctrl+T", icon: "plus", quiet: true }, .NewTab) }
         v.stack("find", ui.Box { w: .Fixed(240.0), h: .Fixed(TOOL) }) { mut v =>
             let id = v.scope_id().child("search")
             let field = v.style(ui.Style {
@@ -368,6 +373,11 @@ priv fn draw_crumbs(s: State, l: Look, mut v: ui.View<Msg>) {
                 let last = i + 1 == parts.len()
                 v.button_styled("part", shorten(parts[i], if last { 30 } else { 16 }), if s.drops_on(.Crumb(i.to_u32())) { l.crumb_target } else if last { l.crumb_here } else { l.crumb }, .Go(path.clone()))
             }
+            v.on_input { move e => match e.kind {
+                .Down { button, .. } => if button == .Middle { .Take } else { .Pass }
+                .Up { button } => if button == .Middle { .Send(.OpenTab(crumb_path(s.place, i))) } else { .Pass }
+                _ => .Pass
+            } }
         }
     }
 }
@@ -469,8 +479,8 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
                 .Wheel { dy, .. } => if e.mods.cmd || e.mods.ctrl { .Send(.Zoom(dy)) } else { .Send(.Wheel(s.wheel_way(dy), e.rect.h)) }
                 .Move => if std.f32.abs(e.rect.h - s.view) > 1.0 || e.rect.y != s.area.y || e.rect.w != s.area.w { .Send(.Fit(e.rect)) } else { .Pass }
                 // On the way up, like Windows. Taking the press makes sure the release comes here.
-                .Down { button, .. } => if button == .Right { .Take } else { .Pass }
-                .Up { button } => if button == .Right { .Send(.RightClick(e.rect.x + e.x, e.rect.y + e.y, e.rect)) } else { .Pass }
+                .Down { button, .. } => if button == .Left { .Pass } else { .Take }
+                .Up { button } => match button { .Right => .Send(.RightClick(e.rect.x + e.x, e.rect.y + e.y, e.rect)), .Middle => .Send(.MiddleClick(e.rect.x + e.x, e.rect.y + e.y, e.rect)), _ => .Pass }
                 _ => .Pass
             } }
             draw_track(s, l, mut v)

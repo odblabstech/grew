@@ -1,0 +1,110 @@
+/// Typing the start of a name goes to it in the list, as in Windows Explorer.
+namespace grew
+
+/// Letters typed closer together than this belong to one name.
+priv const JUMP_NS: u64 = 1_000_000_000
+/// Names in Chinese and the like have thousands of different letters. Each is a key the library has to know.
+priv const MOST_LETTERS: u64 = 400
+
+pub struct Jump {
+    /// What was typed so far, in plain letters, and when the last of it was.
+    word: Vec<u8> = []
+    last_ns: u64 = 0
+    /// The letters of the names in the list: the keys that do something.
+    letters: Vec<u32> = []
+}
+
+/// A name without capitals and accents.
+priv fn plain_name(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_plain(mut out, std.bytes.of_str(name.lower()))
+    move out
+}
+
+/// All letters in these names, as capitals and not, and without their accents.
+pub fn letters_of(things: Vec<Thing>) -> Vec<u32> {
+    let seen: Set<u32> = Set.new()
+    let out: Vec<u32> = []
+    // Almost all letters are among these, and looking there is quicker.
+    let common = Vec.filled<bool>(0x250, false)
+    for t in things {
+        for c in t.name.chars() {
+            let n: u32 = c
+            if n < 0x250 {
+                if common[n.to_u64()] { continue }
+                common[n.to_u64()] = true
+            } else if !seen.insert(n) {
+                continue
+            }
+            if n <= 32 { continue }
+            let one = std.text.from_scalar(n)
+            for form in [one.clone(), one.lower(), one.upper()] {
+                for x in form.chars() {
+                    let u: u32 = x
+                    if !out.contains(u) { out.push(u) }
+                }
+            }
+            for b in plain_name(one) {
+                if b >= 128 { continue }
+                if !out.contains(b.to_u32()) { out.push(b.to_u32()) }
+                if b >= 'a' && b <= 'z' && !out.contains(b.to_u32() - 32) { out.push(b.to_u32() - 32) }
+            }
+            if out.len() >= MOST_LETTERS { return move out }
+        }
+    }
+    move out
+}
+
+/// The first line from `from` on whose name starts with this, going on at the top after the last.
+priv fn State.starts_with(s: State, word: Vec<u8>, from: u64) -> Option<u64> {
+    let n = s.things.len()
+    for k in 0..n {
+        let i = (from + k) % n
+        let name = plain_name(s.things[i].name)
+        if name.len() >= word.len() && std.bytes.cmp(name.view_of()[0..word.len()], word) == .Equal { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a word is only this letter, over and over.
+priv fn repeats(word: Vec<u8>, letter: Vec<u8>) -> bool {
+    if letter.is_empty() || word.len() % letter.len() != 0 { return false }
+    for i in 0..word.len() { if word[i] != letter[i % letter.len()] { return false } }
+    true
+}
+
+/// A letter was typed while the list has the keys. A letter that fits no name does nothing.
+pub fn State.jump_to(mut s: State, letter: u32) {
+    if s.things.is_empty() { return }
+    let now = std.perf.now_ns()
+    let fresh = s.jump.word.is_empty() || now - s.jump.last_ns > JUMP_NS
+    // A name can't start with a space.
+    if fresh && letter == 32 { return }
+    s.jump.last_ns = now
+    let typed = plain_name(std.text.from_scalar(letter))
+    let word: Vec<u8> = if fresh { [] } else { s.jump.word.clone() }
+    word.append_copy(typed)
+    let at: Option<u64> = if s.picked is .Some(p) { .Some(p.to_u64()) } else { .None }
+    // The first letter goes on to the next name. With more of them the one it is at may still be right.
+    let found = s.starts_with(word, if at is .Some(p) { if fresh { p + 1 } else { p } } else { 0 })
+    // The same letter again goes through all names that start with it.
+    if found.is_none() && repeats(word, typed) { found = s.starts_with(typed, (at ?? 0) + 1) }
+    if fresh { s.jump.word = [] }
+    let .Some(i) = found else { return }
+    s.jump.word = move word
+    s.picked_ns = 0
+    s.pick_only(i.to_u32())
+    s.reveal_line(i)
+}
+
+/// The keys for it. A field that is being typed in gets its letters first.
+pub fn jump_keys(s: State, mut v: ui.View<Msg>) {
+    if s.things.is_empty() || !(s.anywhere() || s.tab == .Browse) { return }
+    let shift = ui.Mods { shift: true }
+    for ch in s.jump.letters {
+        v.key(.Char { ch }, ui.Mods {}, .Jump(ch))
+        v.key(.Char { ch }, shift, .Jump(ch))
+    }
+    // Otherwise the space bar presses the button that has the focus.
+    if !s.jump.word.is_empty() { v.key(.Space, ui.Mods {}, .Jump(32)) }
+}

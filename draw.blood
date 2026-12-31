@@ -10,6 +10,8 @@ pub struct Look {
     name: ui.StyleId
     file: ui.StyleId
     faded: ui.StyleId
+    /// The name of a tab that isn't open.
+    tab: ui.StyleId
     muted: ui.StyleId
     small: ui.StyleId
     /// Small, but not grey.
@@ -59,6 +61,7 @@ pub fn look(mut v: ui.View<Msg>) -> Look {
         name: v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM) })
         file: v.style(ui.Style { font: ui.Font.sized(13.5, 0) })
         faded: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.5, 0) })
+        tab: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, 0) })
         muted: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.5, 0) })
         small: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0) })
         fresh: v.style(ui.Style { font: ui.Font.sized(11.0, 0) })

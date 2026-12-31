@@ -18,7 +18,7 @@ pub struct Favourite {
 
 pub fn Favourite.missing(f: Favourite) -> bool { f.gone || f.away }
 
-priv fn same_path(a: str, b: str) -> bool { a.lower() == b.lower() }
+pub fn same_path(a: str, b: str) -> bool { a.lower() == b.lower() }
 
 /// `C:\Users` or `\\server\share`. The file can be changed by hand, so anything may be in it.
 priv fn is_path(text: str) -> bool {

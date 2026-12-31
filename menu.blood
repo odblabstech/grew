@@ -14,7 +14,7 @@ priv const LIST_MARGIN: f32 = 18.0
 pub enum Choice {
     Open, OpenWith, Reveal, Explorer, Cut, Copy, Paste, Rename, Delete
     NewFolder, Undo, Icons, Hidden, Reload, CopyPath, Properties
-    Favourite
+    Favourite, NewTab
     /// For a folder of the sidebar: open it, and move it up or down among the favourites.
     Visit, Higher, Lower
 }
@@ -60,7 +60,7 @@ priv fn favourite_item(s: State, path: str) -> MenuItem {
 
 /// What there is to do with a folder of the sidebar.
 pub fn side_menu_items(s: State, path: str) -> Vec<MenuItem> {
-    let out: Vec<MenuItem> = [MenuItem { choice: .Visit, label: "Open", icon: "folder" }]
+    let out: Vec<MenuItem> = [MenuItem { choice: .Visit, label: "Open", icon: "folder" }, MenuItem { choice: .NewTab, label: "Open in a new tab", icon: "plus" }]
     if s.favourite_at(path) is .Some(i) {
         if i > 0 { out.push(MenuItem { choice: .Higher, label: "Move up", icon: "arrow.up", group: true }) }
         if i + 1 < s.favourites.len() { out.push(MenuItem { choice: .Lower, label: "Move down", icon: "arrow.down", group: i == 0 }) }
@@ -97,7 +97,7 @@ pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
         for t in s.things {
             if !t.picked { continue }
             out.push(MenuItem { choice: .Open, label: "Open", key: "Enter", icon: if t.is_folder { "folder" } else { kind_of(t.name).icon } })
-            if !t.is_folder { out.push(MenuItem { choice: .OpenWith, label: "Open with…", icon: "ellipsis" }) }
+            out.push(if t.is_folder { MenuItem { choice: .NewTab, label: "Open in a new tab", icon: "plus" } } else { MenuItem { choice: .OpenWith, label: "Open with…", icon: "ellipsis" } })
         }
         if s.anywhere() { out.push(MenuItem { choice: .Reveal, label: "Show in its folder", icon: "folder" }) }
         out.push(MenuItem { choice: .Explorer, label: "Show in Windows Explorer", icon: "arrow.up.right.square" })
