@@ -1,4 +1,4 @@
-// Draws the first page of a PDF with Windows' own reader, so Grew needs none. Only the helper of preview.c
+// Draws a page of a PDF with Windows' own reader, so Grew needs none. Only the helper of preview.c
 // runs this. The functions are looked up by name, because the window shouldn't load what they are in.
 #define COBJMACROS
 #include "preview.h"
@@ -67,7 +67,7 @@ static HRESULT finish(IUnknown *going) {
     return hr;
 }
 
-BOOL grew_pdf_page(IWICImagingFactory *wic, const WCHAR *path, uint32_t most_w, uint32_t most_h, Preview *p, BYTE **out) {
+BOOL grew_pdf_page(IWICImagingFactory *wic, const WCHAR *path, uint32_t at, uint32_t most_w, uint32_t most_h, Preview *p, BYTE **out) {
     if (!get_factory && !find_functions()) return FALSE;
     Pdf *pdf = NULL;
     Stream *file = NULL, *drawn = NULL;
@@ -91,7 +91,7 @@ BOOL grew_pdf_page(IWICImagingFactory *wic, const WCHAR *path, uint32_t most_w, 
     if (SUCCEEDED(hr)) hr = finish((IUnknown *)loading);
     if (SUCCEEDED(hr)) hr = loading->lpVtbl->GetResults(loading, &document);
     if (SUCCEEDED(hr)) hr = document->lpVtbl->get_PageCount(document, &pages);
-    if (SUCCEEDED(hr)) hr = document->lpVtbl->GetPage(document, 0, &page);
+    if (SUCCEEDED(hr)) hr = document->lpVtbl->GetPage(document, pages ? min(at, pages - 1) : 0, &page);
     if (SUCCEEDED(hr)) hr = page->lpVtbl->get_Size(page, &size);
     if (SUCCEEDED(hr) && !(size.Width > 0 && size.Height > 0)) hr = E_FAIL;
     if (SUCCEEDED(hr)) hr = new_thing(L"Windows.Data.Pdf.PdfPageRenderOptions", &OPTIONS_ID, (void **)&options);

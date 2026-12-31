@@ -5,7 +5,8 @@ namespace grew
 pub shareable extern service Viewer {
     /// How many pixels 96 points take on the window's screen.
     fn dpi() -> i32 = "grew_preview_dpi"
-    /// Asks for a preview in this many pixels at most, for the panel or for the icons. Gives the question's
+    /// Asks for a preview in this many pixels at most, for the panel or for the icons, plus 256 for each page of a
+    /// PDF to skip. Gives the question's
     /// number, or 0. Whatever was asked before gets no answer any more.
     fn ask(@ptr path: [u16], w: u32, h: u32, what_for: u32) -> u32 = "grew_preview_ask"
     /// Not 0 when the answer to that question is there. `out` needs room for `ANSWER` numbers.
@@ -59,10 +60,13 @@ pub struct Peek {
     lines: Vec<str> = []
     /// How far down the text is, in points.
     y: f32 = 0.0
+    /// The room it was made for, and how many points a pixel is.
+    room_w: f32 = 0.0
+    point: f32 = 1.0
 }
 
 /// What the helper was asked last. `question` is 0 once it answered.
-pub struct Asked { path: str = "", stamp: u64 = 0, question: u32 = 0, since: u64 = 0, slow: bool = false }
+pub struct Asked { path: str = "", stamp: u64 = 0, question: u32 = 0, since: u64 = 0, slow: bool = false, room_w: f32 = 0.0, room_h: f32 = 0.0, page: u32 = 0 }
 
 pub fn preview_wanted(dir: str) -> bool needs { Win } { !is_there("$dir\\$PREVIEW_OFF") }
 
@@ -93,6 +97,7 @@ pub fn State.previewed(s: State) -> Option<u64> {
 
 /// What the panel is about, in the list or in the drawer, and its path.
 pub fn State.looked_at(s: State) -> Option<(Thing, str)> {
+    if s.big.open { return s.big_target() }
     if s.previewing() { if s.drawer.single() is .Some(i) { return .Some((s.drawer.kept[i].thing.clone(), s.drawer.kept[i].path.clone())) } }
     if s.previewed() is .Some(i) { .Some((s.things[i].clone(), s.path_of(i))) } else { .None }
 }
@@ -105,14 +110,24 @@ pub fn stamp_of(t: Thing) -> u64 { (t.size << 32) ^ (t.size >> 32) ^ t.changed.t
 pub fn State.follow_preview(mut s: State, keep: |[u8], u64, u64| -> bool) needs { Viewer } {
     if s.looked_at() is .Some((t, path)) {
         let stamp = stamp_of(t)
-        if !t.is_folder && (path != s.asked.path || stamp != s.asked.stamp) {
+        let room = if s.big.open { big_room(s.window_w, s.window_h) } else { (ROOM_W, ROOM_H) }
+        if s.big.open && s.big.path != path {
+            s.big.path = path.clone()
+            s.big.page = 0
+        }
+        let page = s.big.page
+        if !t.is_folder && (path != s.asked.path || stamp != s.asked.stamp || room.0 != s.asked.room_w || room.1 != s.asked.room_h || page != s.asked.page) {
             let dpi = Viewer.dpi().to_f32()
-            let question = Viewer.ask(std.sys.utf8_to_utf16_nul(path), (ROOM_W * dpi / 96.0).to_u32(), (ROOM_H * dpi / 96.0).to_u32(), FOR_PANEL)
+            let question = Viewer.ask(std.sys.utf8_to_utf16_nul(path), (room.0 * dpi / 96.0).to_u32(), (room.1 * dpi / 96.0).to_u32(), FOR_PANEL + 256 * page)
             // One that was being made for the icons is asked for again afterwards.
             s.thumbs.question = 0
             s.drawer.thumbs.question = 0
-            s.asked = Asked { path: move path, stamp, question, since: std.perf.now_ns() }
+            s.asked = Asked { path: move path, stamp, question, since: std.perf.now_ns(), room_w: room.0, room_h: room.1, page }
         }
+    } else if s.big.open {
+        // The file is gone.
+        s.close_big()
+        s.news = true
     }
     if s.asked.question == 0 { return }
     let answer = Vec.filled<u32>(ANSWER, 0)
@@ -125,12 +140,14 @@ pub fn State.follow_preview(mut s: State, keep: |[u8], u64, u64| -> bool) needs 
     }
     let bytes = Vec.filled<u8>(std.num.max(answer[9], 1).to_u64(), 0)
     let got = Viewer.take(mut bytes, answer[9]).to_u64()
-    let p = read_answer(answer, bytes.view_of()[0..got], Viewer.dpi().to_f32())
+    let letters = if s.big.open { big_letters(s.asked.room_w) } else { TEXT_WIDTH }
+    let p = read_answer(answer, bytes.view_of()[0..got], Viewer.dpi().to_f32(), letters)
+    p.room_w = s.asked.room_w
     if p.shows == .Picture || p.shows == .Icon {
         if !keep(bytes.view_of()[0..got], answer[2].to_u64(), answer[3].to_u64()) { p.shows = .Nothing }
     }
     // The same file a moment later: stay where the user was reading.
-    if s.peek.path == s.asked.path { p.y = s.peek.y }
+    if s.peek.path == s.asked.path && s.peek.room_w == p.room_w { p.y = s.peek.y }
     p.path = s.asked.path.clone()
     p.stamp = s.asked.stamp
     s.asked.question = 0
@@ -139,12 +156,12 @@ pub fn State.follow_preview(mut s: State, keep: |[u8], u64, u64| -> bool) needs 
 }
 
 /// Makes sense of the ten numbers from `preview.c` and what came with them.
-pub fn read_answer(answer: [u32], bytes: [u8], dpi: f32) -> Peek {
+pub fn read_answer(answer: [u32], bytes: [u8], dpi: f32, letters: u64 = TEXT_WIDTH) -> Peek {
     let shows: Shows = match answer[1] { 1 => .Picture, 2 => .Text, 3 => .Icon, 4 => .Online, 5 => .Closed, _ => .Nothing }
     Peek {
         shows, full_w: answer[4], full_h: answer[5], seconds: answer[6], pages: answer[7], more: answer[8] != 0
-        w: answer[2].to_f32() * 96.0 / dpi, h: answer[3].to_f32() * 96.0 / dpi
-        lines: if shows == .Text { wrap_text(std.text.from_utf8_lossy(bytes), TEXT_WIDTH) } else { [] }
+        point: 96.0 / dpi, w: answer[2].to_f32() * 96.0 / dpi, h: answer[3].to_f32() * 96.0 / dpi
+        lines: if shows == .Text { wrap_text(std.text.from_utf8_lossy(bytes), letters) } else { [] }
     }
 }
 
@@ -232,7 +249,8 @@ pub fn facts(t: Thing, k: Peek, mine: bool) -> str {
 priv fn text_room(s: State) -> f32 { std.num.max(s.view - 90.0, 5.0 * TEXT_LINE) }
 
 pub fn State.scroll_preview(mut s: State, by: f32) {
-    s.peek.y = std.num.clamp(s.peek.y + by, 0.0, std.num.max(s.peek.lines.len().to_f32() * TEXT_LINE - text_room(s), 0.0))
+    let (line, room) = if s.big.open { (BIG_LINE, big_room(s.window_w, s.window_h).1 - BIG_LINE) } else { (TEXT_LINE, text_room(s)) }
+    s.peek.y = std.num.clamp(s.peek.y + by, 0.0, std.num.max(s.peek.lines.len().to_f32() * line - room, 0.0))
 }
 
 pub fn draw_preview(s: State, l: Look, picture: ui.ImageId, mut v: ui.View<Msg>) {
@@ -245,6 +263,7 @@ pub fn draw_preview(s: State, l: Look, picture: ui.ImageId, mut v: ui.View<Msg>)
             return
         }
         let mine = s.peek.path == path
+        v.on_click(.ShowBig)
         v.col("about", ui.Box { gap: 4.0 }) { mut v =>
             v.text("name", shorten(t.name, 90), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
             v.text("facts", facts(t, s.peek, mine), l.muted)
@@ -261,7 +280,7 @@ pub fn draw_preview(s: State, l: Look, picture: ui.ImageId, mut v: ui.View<Msg>)
         match s.peek.shows {
             .Picture => {
                 v.col("middle", ui.Box { align: .Center }) { mut v =>
-                    v.image("picture", ui.Size { w: s.peek.w, h: s.peek.h }, picture)
+                    v.image("picture", fit_in(s.peek, ROOM_W, ROOM_H, false), picture)
                     v.describe_image("Preview of ${t.name}")
                 }
             }
@@ -274,7 +293,7 @@ pub fn draw_preview(s: State, l: Look, picture: ui.ImageId, mut v: ui.View<Msg>)
             }
             .Icon => {
                 v.col("middle", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
-                    v.image("picture", ui.Size { w: s.peek.w, h: s.peek.h }, picture)
+                    v.image("picture", fit_in(s.peek, ROOM_W, ROOM_H, false), picture)
                     v.decorative()
                     // Of music there is nothing to see, but how long it plays is told above.
                     if s.peek.seconds == 0 { v.text("why", "No preview for this kind of file.", l.muted) }

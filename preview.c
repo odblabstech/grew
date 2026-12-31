@@ -262,7 +262,7 @@ static BOOL make_small(IWICImagingFactory *wic, HANDLE file, const WCHAR *path, 
         else done = ask_shell(wic, item, SIIGBF_THUMBNAILONLY, box->w, box->h, p, out);
         IShellItem_Release(item);
     }
-    if (!done) done = pdf ? grew_pdf_page(wic, path, box->w, box->h, p, out) : read_picture(wic, file, box, p, out);
+    if (!done) done = pdf ? grew_pdf_page(wic, path, 0, box->w, box->h, p, out) : read_picture(wic, file, box, p, out);
     if (done) p->kind = PICTURE;
     return done;
 }
@@ -311,7 +311,7 @@ static void make(const WCHAR *path, const Preview *box, Preview *p, BYTE **out) 
     }
     if (!pdf) done = read_text(head, got, size.QuadPart > got, p, out);
     if (!done && SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wic))) {
-        done = pdf ? grew_pdf_page(wic, path, box->w, box->h, p, out) : read_picture(wic, file, box, p, out);
+        done = pdf ? grew_pdf_page(wic, path, box->pages, box->w, box->h, p, out) : read_picture(wic, file, box, p, out);
         if (done) p->kind = PICTURE;
     }
     CloseHandle(file);
@@ -319,7 +319,8 @@ static void make(const WCHAR *path, const Preview *box, Preview *p, BYTE **out) 
     IShellItem *item = NULL;
     if (!done && wic && n < MAX_PATH && !points_elsewhere(path) && SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item))) {
         if (ask_shell(wic, item, SIIGBF_THUMBNAILONLY, box->w, box->h, p, out)) p->kind = PICTURE;
-        else if (ask_shell(wic, item, SIIGBF_ICONONLY, box->w / 3, box->w / 3, p, out)) p->kind = ICON;
+        // Windows has none larger than 256.
+        else if (ask_shell(wic, item, SIIGBF_ICONONLY, min(box->w / 3, 256), min(box->w / 3, 256), p, out)) p->kind = ICON;
         IShellItem_Release(item);
         read_media_facts(path, p);
     }
@@ -438,7 +439,7 @@ static DWORD WINAPI ask_helper(void *unused) {
         AcquireSRWLockExclusive(&lock);
         WCHAR *path = wanted;
         wanted = NULL;
-        Preview ask = { .magic = MAGIC, .kind = wanted_for, .w = wanted_w, .h = wanted_h }, p = {0};
+        Preview ask = { .magic = MAGIC, .kind = wanted_for & 0xFF, .pages = wanted_for >> 8, .w = wanted_w, .h = wanted_h }, p = {0};
         if (path) {
             working_no = wanted_no;
             began = GetTickCount64();
@@ -484,7 +485,7 @@ int32_t grew_preview_dpi(void) {
 }
 
 // Asks for a preview of a file that fits in this many pixels. Whatever was asked before no longer matters.
-// `what_for` is one of the numbers in `preview.h`. Returns the question's number, or 0.
+// `what_for` is one of the numbers in `preview.h`, plus 256 for each page of a PDF to skip. Returns the question's number, or 0.
 uint32_t grew_preview_ask(const uint16_t *path, uint32_t w, uint32_t h, uint32_t what_for) {
     WCHAR *own = _wcsdup((const WCHAR *)path);
     if (!own || wcslen(own) >= LONGEST - 1 || w == 0 || h == 0) { free(own); return 0; }
@@ -552,7 +553,7 @@ uint32_t grew_preview_helper(void) {
 // Makes a preview right here, without the helper. For tests.
 int32_t grew_preview_now(const uint16_t *path, uint32_t w, uint32_t h, uint32_t what_for, uint32_t *out) {
     HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    Preview box = { .kind = what_for, .w = w, .h = h }, p;
+    Preview box = { .kind = what_for & 0xFF, .pages = what_for >> 8, .w = w, .h = h }, p;
     BYTE *data = NULL;
     make((const WCHAR *)path, &box, &p, &data);
     if (!data) p.bytes = 0;

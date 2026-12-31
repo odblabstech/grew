@@ -1,0 +1,274 @@
+/// The big preview: Space shows the picked file large, over the window. It is the same preview as in the panel, asked
+/// for in a larger size, and only one of the two is there at a time.
+namespace grew
+
+/// The space around it, inside its edge, and between its title and the file.
+priv const BIG_MARGIN: f32 = 28.0
+priv const BIG_PAD: f32 = 16.0
+priv const BIG_HEAD: f32 = 32.0
+priv const BIG_GAP: f32 = 12.0
+pub const BIG_LINE: f32 = 18.0
+/// About how wide a letter of its text is. All are equally wide.
+priv const BIG_LETTER: f32 = 7.7
+/// Longer lines are hard to read.
+priv const BIG_LETTERS: f32 = 150.0
+priv const BIG_ICON: f32 = 96.0
+
+pub struct Big {
+    open: bool = false
+    /// The page of a PDF, from 0, and the file that is about.
+    page: u32 = 0
+    path: str = ""
+    /// How far the wheel turned since the last page.
+    turned: f32 = 0.0
+}
+
+/// How much room a file gets in a window of this size.
+pub fn big_room(w: f32, h: f32) -> (f32, f32) {
+    let around = 2.0 * (BIG_MARGIN + BIG_PAD)
+    (std.num.max(w - around, 100.0), std.num.max(h - around - BIG_HEAD - BIG_GAP, 100.0))
+}
+
+/// How many letters of text fit next to each other.
+pub fn big_letters(w: f32) -> u64 { std.num.clamp(w / BIG_LETTER, 10.0, BIG_LETTERS).to_u64() }
+
+/// The line of the list it is about: the one used last, if that is picked, or else the first that is.
+priv fn State.big_line(s: State) -> Option<u64> {
+    if s.picked is .Some(i) { if i.to_u64() < s.things.len() { if s.things[i.to_u64()].picked { return .Some(i.to_u64()) } } }
+    for i in 0..s.things.len() { if s.things[i].picked { return .Some(i) } }
+    .None
+}
+
+/// The same in the drawer.
+priv fn State.big_kept(s: State) -> Option<u64> {
+    let d = s.drawer
+    if d.at < d.kept.len() { if d.kept[d.at].picked { return .Some(d.at) } }
+    for i in 0..d.kept.len() { if d.kept[i].picked { return .Some(i) } }
+    .None
+}
+
+/// What it shows or would show, and its path. Of several picked things it is one after the other.
+pub fn State.big_target(s: State) -> Option<(Thing, str)> {
+    if s.big_kept() is .Some(i) { return .Some((s.drawer.kept[i].thing.clone(), s.drawer.kept[i].path.clone())) }
+    if !(s.anywhere() || s.tab == .Browse) { return .None }
+    if s.big_line() is .Some(i) { .Some((s.things[i].clone(), s.path_of(i))) } else { .None }
+}
+
+pub fn State.open_big(mut s: State) {
+    if s.big_target().is_none() { return }
+    s.big = Big { open: true }
+    s.peek.y = 0.0
+}
+
+pub fn State.close_big(mut s: State) {
+    s.big = Big {}
+    s.peek.y = 0.0
+}
+
+/// The next of these numbers that is picked, `by` steps on, or the same one at the ends.
+priv fn next_picked(at: u64, by: i64, n: u64, picked: |u64| -> bool) -> u64 {
+    let i = at.to_i64()
+    let step: i64 = if by < 0 { -1 } else { 1 }
+    loop {
+        i += step
+        if i < 0 || i >= n.to_i64() { return at }
+        if picked(i.to_u64()) { return i.to_u64() }
+    }
+}
+
+/// Goes to another file. With several picked it stays among those, and they stay picked.
+pub fn State.step_big(mut s: State, by: i64) {
+    if s.big_kept() is .Some(at) {
+        if s.drawer.count() > 1 {
+            s.drawer.at = next_picked(at, by, s.drawer.kept.len(), { i => s.drawer.kept[i].picked })
+        } else {
+            s.step_kept(if by < 0 { -1 } else { 1 })
+        }
+        return
+    }
+    let .Some(at) = s.big_line() else { return }
+    if s.count_picked().0 > 1 {
+        let to = next_picked(at, by, s.things.len(), { i => s.things[i].picked })
+        s.picked = .Some(to.to_u32())
+        s.reveal_line(to)
+    } else {
+        s.step(by, false)
+    }
+}
+
+priv fn has_beside(at: u64, by: i64, n: u64) -> bool { if by < 0 { at > 0 } else { at + 1 < n } }
+
+/// Whether there is another file that way.
+pub fn State.can_step_big(s: State, by: i64) -> bool {
+    if s.big_kept() is .Some(at) {
+        let n = s.drawer.kept.len()
+        return if s.drawer.count() > 1 { next_picked(at, by, n, { i => s.drawer.kept[i].picked }) != at } else { has_beside(at, by, n) }
+    }
+    let .Some(at) = s.big_line() else { return false }
+    if s.count_picked().0 > 1 { next_picked(at, by, s.things.len(), { i => s.things[i].picked }) != at } else { has_beside(at, by, s.things.len()) }
+}
+
+/// Whether the PDF on screen has other pages.
+priv fn State.has_pages(s: State) -> bool { s.big.open && s.peek.path == s.big.path && s.peek.shows == .Picture && s.peek.pages > 1 }
+
+pub fn State.turn_page(mut s: State, by: i64) {
+    if !s.has_pages() { return }
+    s.big.page = std.num.clamp(s.big.page.to_i64() + by, 0, s.peek.pages.to_i64() - 1).to_u32()
+}
+
+/// How much of a text shows, less a line or two so that it is easy to go on reading.
+priv fn text_page(s: State) -> f32 { std.num.max(big_room(s.window_w, s.window_h).1 - 2.0 * BIG_LINE, BIG_LINE) }
+
+/// A page further in a PDF or in a text.
+pub fn State.page_big(mut s: State, by: i64) { if s.has_pages() { s.turn_page(by) } else { s.scroll_preview(by.to_f32() * text_page(s)) } }
+
+/// The wheel: through a text, or from page to page. `notch` is how many points one notch is, or 0 when each event is one.
+pub fn State.wheel_big(mut s: State, dy: f32, notch: f32) {
+    if !s.has_pages() {
+        s.scroll_preview(dy)
+        return
+    }
+    // Turning back starts anew. Touchpads send little at a time, so that adds up.
+    if s.big.turned * dy < 0.0 { s.big.turned = 0.0 }
+    s.big.turned += dy
+    if notch > 0.0 && std.f32.abs(s.big.turned) < notch { return }
+    s.big.turned = 0.0
+    s.turn_page(if dy > 0.0 { 1 } else { -1 })
+}
+
+/// How large a picture is drawn in this room. While only the one of the panel is there, that is stretched to what
+/// the large one will be, so it only gets sharper.
+pub fn fit_in(p: Peek, room_w: f32, room_h: f32, grow: bool) -> ui.Size {
+    if p.w <= 0.0 || p.h <= 0.0 { return ui.Size { w: 1.0, h: 1.0 } }
+    let by = std.num.min(room_w / p.w, room_h / p.h)
+    if !grow || p.room_w >= room_w - 1.0 {
+        by = std.num.min(by, 1.0)
+    } else if p.full_w > 0 && p.full_h > 0 {
+        // Never larger than it really is.
+        by = std.num.max(std.num.min(by, p.full_w.to_f32() * p.point / p.w), 1.0)
+        by = std.num.min(by, std.num.min(room_w / p.w, room_h / p.h))
+    }
+    ui.Size { w: p.w * by, h: p.h * by }
+}
+
+pub fn draw_big(s: State, l: Look, mut v: ui.View<Msg>) {
+    if !s.big.open { return }
+    let .Some((t, path)) = s.big_target() else { return }
+    let (room_w, room_h) = big_room(v.width(), v.height())
+    let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.8)) })
+    v.stack("big", ui.Box { h: .Fill, style: back }) { mut v =>
+        big_keys(s, mut v)
+        // A click beside it closes it.
+        v.rect("back", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseBig)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets.all(BIG_MARGIN) }) { mut v =>
+            let look = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(l.t.surface), border_w: 1.0, border: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.18)), radius: 12.0
+                pad: ui.Insets.all(BIG_PAD), clip_children: true
+            })
+            v.col("panel", ui.Box { h: .Fill, gap: BIG_GAP, style: look }) { mut v =>
+                v.describe_dialog()
+                draw_big_head(s, l, t, path, mut v)
+                v.col("body", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    draw_big_body(s, l, t, path, room_w, room_h, mut v)
+                }
+                v.on_input { move e => match e.kind {
+                    .Wheel { dy, .. } => .Send(.WheelBig(dy))
+                    _ => .Pass
+                } }
+            }
+        }
+    }
+}
+
+priv fn draw_big_head(s: State, l: Look, t: Thing, path: str, mut v: ui.View<Msg>) {
+    let mine = s.peek.path == path
+    v.row("head", ui.Box { h: .Fixed(BIG_HEAD), align: .Center, gap: 10.0 }) { mut v =>
+        draw_icon(l, t, false, mut v)
+        let room = std.num.clamp((v.width() - 560.0) / 8.0, 16.0, 90.0).to_u64()
+        v.text("name", shorten(t.name, room), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+        v.text_box("facts", facts(t, s.peek, mine), .Fill, .Hug, l.muted)
+        if s.has_pages() {
+            v.text("page", "Page ${s.big.page + 1} of ${s.peek.pages}", l.muted)
+            tool(s, l, mut v, "less", Tool { label: "Page before", key: "Page Up", icon: "chevron.up", quiet: true, side: 28.0, off: s.big.page == 0 }, .PageBig(-1))
+            tool(s, l, mut v, "more", Tool { label: "Next page", key: "Page Down", icon: "chevron.down", quiet: true, side: 28.0, off: s.big.page + 1 >= s.peek.pages }, .PageBig(1))
+        }
+        tool(s, l, mut v, "before", Tool { label: "File before", key: "Left", icon: "chevron.left", side: 28.0, off: !s.can_step_big(-1) }, .StepBig(-1))
+        tool(s, l, mut v, "after", Tool { label: "Next file", key: "Right", icon: "chevron.right", side: 28.0, off: !s.can_step_big(1) }, .StepBig(1))
+        push(mut v, l, "open", "Open", false, .OpenBig)
+        tool(s, l, mut v, "close", Tool { label: "Close", key: "Space", icon: "xmark", side: 28.0 }, .CloseBig)
+    }
+}
+
+priv fn draw_big_body(s: State, l: Look, t: Thing, path: str, room_w: f32, room_h: f32, mut v: ui.View<Msg>) {
+    if t.is_folder {
+        draw_large_icon(l, t, "", mut v)
+        return
+    }
+    let p = s.peek
+    let mine = p.path == path
+    if !mine && s.asked.slow {
+        v.text("say", "Opening…", l.muted)
+        return
+    }
+    // The one before stays for the moment that the next one takes, so going through photos doesn't flicker.
+    if p.shows == .Picture {
+        v.image("picture", fit_in(p, room_w, room_h, true), s.picture)
+        v.describe_image("Preview of ${t.name}")
+        return
+    }
+    if !mine { return }
+    match p.shows {
+        .Text => {
+            if p.lines.is_empty() {
+                v.text("say", "This file is empty.", l.muted)
+                return
+            }
+            draw_big_text(p, l, room_h, mut v)
+        }
+        .Online => draw_large_icon(l, t, "This file is only online. Grew doesn't download files to show them.", mut v)
+        .Closed => draw_large_icon(l, t, "Windows doesn't let Grew read this file now.", mut v)
+        .Icon => if s.picture.is_none() { draw_large_icon(l, t, "No preview for this kind of file.", mut v) } else {
+            v.col("middle", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                v.image("picture", fit_in(p, room_w, room_h - 60.0, false), s.picture)
+                v.decorative()
+                if p.seconds == 0 { v.text("why", "No preview for this kind of file.", l.muted) }
+            }
+        }
+        _ => draw_large_icon(l, t, "No preview for this file.", mut v)
+    }
+}
+
+priv fn draw_large_icon(l: Look, t: Thing, why: str, mut v: ui.View<Msg>) {
+    v.col("middle", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
+        draw_icon(l, t, false, mut v, BIG_ICON)
+        if !why.is_empty() { v.text("why", why, l.muted) } else if !t.when.is_empty() { v.text("why", "Changed ${t.when}", l.muted) }
+    }
+}
+
+priv fn draw_big_text(p: Peek, l: Look, room_h: f32, mut v: ui.View<Msg>) {
+    let code = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    let from = std.num.min((p.y / BIG_LINE).to_u64(), p.lines.len() - 1)
+    let end = std.num.min(from + (room_h / BIG_LINE).to_u64() + 1, p.lines.len())
+    v.col("text", ui.Box { h: .Fill }) { mut v =>
+        for i in from..end { v.row_ix(i, ui.Box { h: .Fixed(BIG_LINE), align: .Center }) { mut v => v.text("line", p.lines[i], code) } }
+        if end == p.lines.len() && p.more { v.text("more", "Only the beginning is shown.", l.small) }
+    }
+}
+
+/// While it is open only these keys work.
+priv fn big_keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.Space, none, .CloseBig)
+    v.key(.Escape, none, .CloseBig)
+    v.key(.Enter, none, .OpenBig)
+    v.key(.Left, none, .StepBig(-1))
+    v.key(.Right, none, .StepBig(1))
+    // Up and down go where they go in the list below, which moves along.
+    let across = s.across().to_i64()
+    v.key(.Up, none, .StepBig(-across))
+    v.key(.Down, none, .StepBig(across))
+    v.key(.PageUp, none, .PageBig(-1))
+    v.key(.PageDown, none, .PageBig(1))
+}

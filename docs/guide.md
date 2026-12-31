@@ -28,6 +28,7 @@ Rest the mouse on an icon at the top to see its name and its key.
 | Backspace, Alt+Left / Alt+Right | back / forward |
 | Alt+Up | up one folder |
 | Ctrl+H | show or hide hidden files |
+| Space | show the picked file large, and close it again |
 | Alt+P | show or hide the preview |
 | Alt+I | show folders as icons or as a list |
 | Ctrl+mouse wheel | from the list to small, medium, large and extra large icons, and back |
@@ -89,6 +90,11 @@ memory with icons.
 Pick a file and its preview appears on the right, with its size in pixels, length or number of pages. Windows' own
 readers do the work, so what else can be shown, such as HEIC photos or a cover of an Office file, depends on
 what is installed. Text shows its first 64 KB; scroll with the mouse wheel.
+
+Press Space, or click the preview, to see the file large over the window. Left and Right go to the file before and the next one; with several
+picked, only through those. Page Up, Page Down and the mouse wheel turn the pages of a PDF or scroll a text. Enter opens the file in its own app, and
+Space, Escape or a click beside it closes it. It also works with the panel hidden, in search results and in the drawer.
+While you type a name that has a space, Space belongs to the name.
 
 A hidden second Grew opens the file and hands over only pixels or text, so a broken file can't harm the window.
 It may take 10 seconds for a file, and goes away after 15 seconds without work. On the test PC a 12-megapixel

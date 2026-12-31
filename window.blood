@@ -79,6 +79,8 @@ pub enum Msg {
     Favour(str), Shift(str, bool)
     /// A right-click on a folder of the sidebar, and the wheel over them.
     SideMenu(u32, f32, f32), SideWheel(f32, f32)
+    /// The big preview: the space bar, opening it, closing it, the file in its own app, another file, another page, and the wheel.
+    Space, ShowBig, CloseBig, OpenBig, StepBig(i64), PageBig(i64), WheelBig(f32)
     /// A letter typed at the list.
     Jump(u32)
     /// Tabs by their place in the row: a new one, one with this folder that stays behind, and the thing in the list that the middle button hit.
@@ -146,6 +148,10 @@ pub struct State {
     preview: bool = false
     peek: Peek = Peek {}
     asked: Asked = Asked {}
+    big: Big = Big {}
+    /// How large the window is, once it was drawn.
+    window_w: f32 = 1200.0
+    window_h: f32 = 700.0
     /// The picture in the preview, as the UI library knows it.
     picture: ui.ImageId = ui.ImageId.none()
     /// Folders are shown as icons, and the small pictures there are.
@@ -745,7 +751,7 @@ priv fn State.open_line(mut s: State, i: u64) needs { Win, std.sys.Fs, std.sys.C
 }
 
 /// Moves the highlight by some lines, or to the first or last.
-priv fn State.step(mut s: State, by: i64, stretch: bool) {
+pub fn State.step(mut s: State, by: i64, stretch: bool) {
     if s.things.is_empty() { return }
     let last = s.things.len().to_i64() - 1
     let at = if s.picked is .Some(p) { p.to_i64() + by } else if by < 0 { last } else { 0 }
@@ -1103,6 +1109,8 @@ pub fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writ
         s.drag.over = true
         s.drag.visit = h.visit
         s.drag.own = h.own
+        // It would cover where the files can go.
+        s.close_big()
         s.drag.load = weigh(dragged_files(), s.places, s.only_in)
         s.drag.folder = ""
         s.drag.target = .Nowhere
@@ -1563,6 +1571,7 @@ priv fn State.chosen(s: State, choice: Choice, about: str) -> Msg {
         .Reveal => .Reveal(s.picked ?? 0)
         .Explorer => .Explorer
         .Keep => .Keep
+        .Big => .ShowBig
         .LetOut => .LetOut
         .ShowKept => .ShowKept
         .Cut => .Cut
@@ -1629,9 +1638,26 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
         if s.is_naming() && !s.finish_name() { return }
         s.question = .Nothing
     }
-    if !(msg is .Jump) && !keeps_question(msg) { s.jump.word = [] }
+    if !(msg is .Jump | .Space) && !keeps_question(msg) { s.jump.word = [] }
     match move msg {
         .Jump(letter) => s.jump_to(letter)
+        .Space => {
+            if s.takes_space() {
+                s.jump_to(32)
+                return
+            }
+            s.jump.word = []
+            s.open_big()
+        }
+        .ShowBig => s.open_big()
+        .CloseBig => s.close_big()
+        .OpenBig => {
+            s.close_big()
+            update(mut s, .OpenPicked, mut cmds)
+        }
+        .StepBig(by) => s.step_big(by)
+        .PageBig(by) => s.page_big(by)
+        .WheelBig(dy) => s.wheel_big(dy, wheel_notch())
         .NewTab => s.open_page(s.first_place(), true)
         .OpenTab(path) => s.open_page(path, false)
         .MiddleClick(x, y, area) => {
@@ -2082,7 +2108,7 @@ priv fn show_preview(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs
         !picture.is_none()
     }
     s.picture = picture
-    if s.preview || s.picture.is_none() { return }
+    if s.preview || s.big.open || s.picture.is_none() { return }
     // Turned off: its memory goes back.
     let _ = r.with_window(ui.app.MAIN) { mut sh => sh.release_image(picture) }
     s.picture = ui.ImageId.none()
@@ -2114,6 +2140,12 @@ priv fn measure_list(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) {
     let leased = r.take_slot(ix)
     if move leased is .Some(w) {
         defer r.restore_slot(ix, move w)
+        if w.session.scene.rect_of(ui.key("window")) is .Some(at) {
+            if at.w > 1.0 && at.h > 1.0 {
+                s.window_w = at.w
+                s.window_h = at.h
+            }
+        }
         if w.session.scene.rect_of(side_folders()) is .Some(at) {
             if at.h >= 1.0 && std.f32.abs(at.h - s.side_view) > 1.0 {
                 s.side_view = at.h

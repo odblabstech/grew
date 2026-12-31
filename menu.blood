@@ -14,7 +14,7 @@ priv const LIST_MARGIN: f32 = 18.0
 pub enum Choice {
     Open, OpenWith, Reveal, Explorer, Cut, Copy, Paste, Rename, Delete
     NewFolder, Undo, Icons, Hidden, Reload, CopyPath, Properties
-    Favourite, NewTab, Keep
+    Favourite, NewTab, Keep, Big
     /// For things in the drawer.
     LetOut, ShowKept
     /// For a folder of the sidebar: open it, and move it up or down among the favourites.
@@ -101,6 +101,7 @@ pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
             out.push(MenuItem { choice: .Open, label: "Open", key: "Enter", icon: if t.is_folder { "folder" } else { kind_of(t.name).icon } })
             out.push(if t.is_folder { MenuItem { choice: .NewTab, label: "Open in a new tab", icon: "plus" } } else { MenuItem { choice: .OpenWith, label: "Open with…", icon: "ellipsis" } })
         }
+        out.push(MenuItem { choice: .Big, label: "Show large", key: "Space", icon: "magnifyingglass" })
         if s.anywhere() { out.push(MenuItem { choice: .Reveal, label: "Show in its folder", icon: "folder" }) }
         out.push(MenuItem { choice: .Explorer, label: "Show in Windows Explorer", icon: "arrow.up.right.square" })
         for i in 0..s.things.len() { if s.things[i].picked && s.things[i].is_folder { out.push(favourite_item(s, s.path_of(i))) } }

@@ -1,0 +1,194 @@
+/// The big preview: its keys, going through files, pages of a PDF, and how large things are drawn.
+namespace grew
+
+priv fn big_box() -> ui.Id { ui.key("window").child("big").child("place").child("panel") }
+
+/// A folder with `a.txt`, `b.txt`, `my song.txt` and `sub`.
+priv fn make_big(dir: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir\\play\\sub")?
+    for f in ["a.txt", "b.txt", "my song.txt"] { std.sys.write_text("$dir\\play\\$f", f)? }
+    std.sys.write_text("$dir\\play\\$TEST_MARK", "")?
+    open_play(test_folder("$dir\\play"), "a.txt")
+}
+
+priv fn big_name(s: State) -> str { if s.big_target() is .Some((t, _)) { t.name } else { "" } }
+
+test "the space bar shows the picked file large, and only its own keys work then" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = Shown { s: make_big(t.path().replace("/", "\\"))? }
+        let w = ui.Scene.open<Msg>(2048, 1200.0, 700.0)
+        defer w.close()
+        see(mut w, mut a)
+        assert w.rect_of(big_box()).is_none()
+        press(mut w, mut a, .Space)
+        assert a.s.big.open && big_name(a.s) == "a.txt"
+        let at = w.rect_of(big_box()) ?? ui.Rect.zero()
+        assert at.w > 1100.0 && at.h > 600.0
+        // Nothing behind it can be changed, and typing doesn't leave the file.
+        press(mut w, mut a, .Delete)
+        press(mut w, mut a, .F { n: 2 })
+        press(mut w, mut a, .Char { ch: 'b' })
+        press(mut w, mut a, .Backspace)
+        assert a.s.big.open && a.s.question == .Nothing && big_name(a.s) == "a.txt"
+        // The list goes along.
+        press(mut w, mut a, .Right)
+        assert big_name(a.s) == "b.txt" && a.s.picked_only() == "b.txt"
+        press(mut w, mut a, .Up)
+        assert big_name(a.s) == "a.txt"
+        press(mut w, mut a, .Space)
+        assert !a.s.big.open && w.rect_of(big_box()).is_none() && a.s.picked_only() == "a.txt"
+        press(mut w, mut a, .Space)
+        press(mut w, mut a, .Escape)
+        assert !a.s.big.open
+        // A click on it stays, one beside it closes it.
+        press(mut w, mut a, .Space)
+        click(mut w, mut a, 600.0, 400.0)
+        assert a.s.big.open
+        click(mut w, mut a, 8.0, 400.0)
+        assert !a.s.big.open && a.s.picked_only() == "a.txt"
+        // Its tools.
+        press(mut w, mut a, .Space)
+        let next = w.rect_of(big_box().child("head").child("after")) ?? ui.Rect.zero()
+        assert next.w > 0.0
+        click(mut w, mut a, next.x + 5.0, next.y + 5.0)
+        assert a.s.big.open && big_name(a.s) == "b.txt"
+    }
+}
+
+test "a space still belongs to a name being typed" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_big(t.path().replace("/", "\\"))?
+        let none = ui.Cmds.new<Msg>()
+        for c in "my".chars() { update(mut s, .Jump(c), mut none) }
+        update(mut s, .Space, mut none)
+        assert !s.big.open && s.picked_only() == "my song.txt" && s.jump.word.len() == 3
+        // No name goes on with a space here, so it is for the preview.
+        s.jump.last_ns = 0
+        for c in "b".chars() { update(mut s, .Jump(c), mut none) }
+        update(mut s, .Space, mut none)
+        assert s.big.open && big_name(s) == "b.txt" && s.jump.word.is_empty()
+    }
+}
+
+test "of several picked files it shows one after the other, also in the drawer" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_big(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        if s.line_of("$play\\my song.txt") is .Some(i) { s.things[i].picked = true }
+        s.open_big()
+        assert big_name(s) == "a.txt"
+        s.step_big(1)
+        assert big_name(s) == "my song.txt" && s.picked_paths().len() == 2
+        assert !s.can_step_big(1) && s.can_step_big(-1)
+        s.step_big(1)
+        assert big_name(s) == "my song.txt"
+        s.step_big(-1)
+        assert big_name(s) == "a.txt"
+        s.close_big()
+
+        let none = ui.Cmds.new<Msg>()
+        s.keep(["$play\\sub", "$play\\a.txt", "$play\\b.txt"])
+        let _ = s.pick_kept(1, false, false)
+        s.open_big()
+        assert big_name(s) == "a.txt"
+        update(mut s, .StepBig(1), mut none)
+        assert big_name(s) == "b.txt" && s.picked_paths().is_empty() && !s.can_step_big(1) && s.can_step_big(-1)
+        s.pick_all_kept()
+        s.drawer.at = 0
+        assert big_name(s) == "sub"
+        s.step_big(1)
+        assert big_name(s) == "a.txt" && s.drawer.count() == 3
+        s.close_big()
+
+        // Nothing picked, nothing to show.
+        update(mut s, .Go("$play\\sub"), mut none)
+        for k in mut s.drawer.kept { k.picked = false }
+        s.open_big()
+        assert !s.big.open
+    }
+}
+
+test "pages turn with keys and the wheel, and stop at the ends" {
+    let s = State { big: Big { open: true, path: "x.pdf" }, peek: Peek { path: "x.pdf", shows: .Picture, pages: 3, w: 10.0, h: 10.0 } }
+    s.page_big(-1)
+    assert s.big.page == 0
+    s.page_big(1)
+    s.page_big(1)
+    s.page_big(1)
+    assert s.big.page == 2
+    s.wheel_big(-24.0, 24.0)
+    assert s.big.page == 1
+    // A touchpad sends little pieces, and turning back starts anew.
+    s.wheel_big(10.0, 24.0)
+    s.wheel_big(10.0, 24.0)
+    assert s.big.page == 1
+    s.wheel_big(-10.0, 24.0)
+    s.wheel_big(10.0, 24.0)
+    assert s.big.page == 1
+    s.wheel_big(20.0, 24.0)
+    assert s.big.page == 2
+    // A text scrolls instead, and not out of sight.
+    let text = State { big: Big { open: true, path: "x.txt" }, peek: Peek { path: "x.txt", shows: .Text } }
+    for _ in 0..200 { text.peek.lines.push("x") }
+    text.page_big(1)
+    assert text.peek.y > 400.0 && text.peek.y < 620.0 && text.big.page == 0
+    text.wheel_big(1.0e6, 24.0)
+    let end = text.peek.y
+    text.page_big(1)
+    assert text.peek.y == end && end < 200.0 * BIG_LINE
+    text.close_big()
+    assert text.peek.y == 0.0
+}
+
+test "pictures fill the room, but never more than they have" {
+    // Made for this room: as it is.
+    let sharp = Peek { w: 900.0, h: 600.0, full_w: 6000, full_h: 4000, room_w: 1000.0 }
+    assert fit_in(sharp, 1000.0, 600.0, true) == ui.Size { w: 900.0, h: 600.0 }
+    // The one of the panel is stretched until the sharp one is there.
+    let small = Peek { w: 270.0, h: 180.0, full_w: 6000, full_h: 4000, room_w: 272.0 }
+    assert fit_in(small, 1000.0, 600.0, true) == ui.Size { w: 900.0, h: 600.0 }
+    let tiny = Peek { w: 40.0, h: 30.0, full_w: 40, full_h: 30, room_w: 272.0 }
+    assert fit_in(tiny, 1000.0, 600.0, true) == ui.Size { w: 40.0, h: 30.0 }
+    // And back in the panel, a large one is made smaller.
+    assert fit_in(sharp, 300.0, 400.0, false) == ui.Size { w: 300.0, h: 200.0 }
+}
+
+/// A PDF with two pages: the first is 200 by 100, the second 100 by 200.
+priv fn two_pages() -> str {
+    let parts = [
+        "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>"
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Resources<<>>>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]/Resources<<>>>>"
+    ]
+    let out = "%PDF-1.4\n"
+    let table = "0000000000 65535 f \n"
+    for i in 0..parts.len() {
+        let at = "${out.len()}"
+        while at.len() < 10 { at = "0$at" }
+        table.push("$at 00000 n \n")
+        out.push("${i + 1} 0 obj\n${parts[i]}\nendobj\n")
+    }
+    let start = out.len()
+    out.push("xref\n0 5\n${table}trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n$start\n%%EOF\n")
+    move out
+}
+
+test "a PDF is asked for page by page" {
+    provide { std.sys.Host, Win, Viewer } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path().replace("/", "\\")}\\two.pdf"
+        std.sys.write_text(path, two_pages())?
+        for (page, wide) in [(0u32, true), (1u32, false), (9u32, false)] {
+            let answer = Vec.filled<u32>(10, 0)
+            assert Viewer.now(std.sys.utf8_to_utf16_nul(path), 800, 600, FOR_PANEL + 256 * page, mut answer) != 0
+            assert answer[1] == 1 && answer[7] == 2 && (answer[2] > answer[3]) == wide
+            assert if wide { answer[2] == 800 } else { answer[3] == 600 }
+        }
+    }
+}

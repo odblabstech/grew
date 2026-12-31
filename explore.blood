@@ -63,6 +63,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 draw_status(s, l, mut v)
             }
         }
+        draw_big(s, l, mut v)
         draw_hint(s, l, mut v)
         draw_menu(s, l, mut v)
         draw_wrong(s, l, mut v)
@@ -77,6 +78,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         return
     }
     jump_keys(s, mut v)
+    // With nothing to show, the space bar presses the button that has the focus.
+    if s.big_target().is_some() { v.key(.Space, none, .Space) }
     tab_keys(s, mut v)
     drawer_keys(s, mut v)
     v.key(.Backspace, none, .Back)

@@ -6,16 +6,16 @@ priv const WIDE: f32 = 1200.0
 priv const HIGH: f32 = 700.0
 
 /// The library can't run `update` while it handles input, so what it sends waits in `got`.
-priv struct Shown { s: State, got: Vec<Msg> = [] }
+pub struct Shown { s: State, got: Vec<Msg> = [] }
 
-priv fn see(mut w: ui.Scene<Msg>, mut a: Shown) {
+pub fn see(mut w: ui.Scene<Msg>, mut a: Shown) {
     let sh = ui.FakeShell {}
     w.invalidate()
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a.s, mut v) })
     if w.rect_of(lines()) is .Some(at) { a.s.area = at }
 }
 
-priv fn send(mut w: ui.Scene<Msg>, mut a: Shown, ev: ui.Input) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn send(mut w: ui.Scene<Msg>, mut a: Shown, ev: ui.Input) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     w.input_with(mut a, ev, { a, mut v => draw(a.s, mut v) }) { mut a, move msg, move cmds =>
         a.got.push(move msg)
         cmds
@@ -28,7 +28,7 @@ priv fn send(mut w: ui.Scene<Msg>, mut a: Shown, ev: ui.Input) needs { Win, Writ
     }
     see(mut w, mut a)
 }
-priv fn press(mut w: ui.Scene<Msg>, mut a: Shown, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn press(mut w: ui.Scene<Msg>, mut a: Shown, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     send(mut w, mut a, .Key { key, mods })
 }
 
@@ -36,22 +36,22 @@ priv fn write(mut w: ui.Scene<Msg>, mut a: Shown, text: str) needs { Win, Writer
     send(mut w, mut a, .Commit { text: text.clone() })
 }
 
-priv fn click(mut w: ui.Scene<Msg>, mut a: Shown, x: f32, y: f32) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn click(mut w: ui.Scene<Msg>, mut a: Shown, x: f32, y: f32) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { send(mut w, mut a, ev) }
 }
 
-priv fn lines() -> ui.Id { ui.key("window").child("root").child("main").child("middle").child("frame").child("body").child("lines") }
+pub fn lines() -> ui.Id { ui.key("window").child("root").child("main").child("middle").child("frame").child("body").child("lines") }
 priv fn field() -> ui.Id { lines().child("list").child("naming").child("edit").child("name") }
 priv fn dialog() -> ui.Id { ui.key("window").child("delete").child("center").child("middle").child("panel") }
 
 /// The name of what is picked, when that is one thing.
-priv fn State.picked_only(s: State) -> str {
+pub fn State.picked_only(s: State) -> str {
     let paths = s.picked_paths()
     if paths.len() == 1 { name_of(paths[0]) } else { "" }
 }
 
 /// Opens a folder with three files and picks one of them.
-priv fn open_play(play: str, pick: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn open_play(play: str, pick: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let s = State { only_in: play.clone(), place: play.clone(), sort: .Name }
     let none = ui.Cmds.new<Msg>()
     update(mut s, .Reload, mut none)

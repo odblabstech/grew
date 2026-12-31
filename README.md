@@ -43,7 +43,7 @@ By week, month or year, and what was freed too.
 ### And does what a file explorer should
 
 - **Folder sizes**, right in the list. They keep up by themselves.
-- **Preview** of pictures, text, code, videos and PDFs next to the list.
+- **Preview** of pictures, text, code, videos and PDFs next to the list, and large with the space bar.
 - **List or icons** in four sizes, with pictures of your photos, videos and PDFs.
 - **Tabs** for several folders in one window.
 - **A drawer** at the bottom to collect files from different folders and searches, and drag them out together where you need them.
@@ -97,7 +97,7 @@ holds 2.1 million files. It is one PC, so yours will give other numbers.
 
 It needs 64-bit Windows 10 or 11 and a processor with AVX2, which most made since about 2013 have.
 
-Handy keys: **Ctrl+F** search, **Backspace** back, **Ctrl+T** new tab, **Ctrl+K** keep in the drawer, **Alt+P** preview, **Ctrl+wheel** icons and their size, **Ctrl+H** hidden files. The [guide](docs/guide.md) has them all.
+Handy keys: **Ctrl+F** search, **Space** big preview, **Backspace** back, **Ctrl+T** new tab, **Ctrl+K** keep in the drawer, **Alt+P** preview, **Ctrl+wheel** icons and their size, **Ctrl+H** hidden files. The [guide](docs/guide.md) has them all.
 
 ## Permission and privacy
 

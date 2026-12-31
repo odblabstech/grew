@@ -105,6 +105,12 @@ pub fn jump_keys(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch }, ui.Mods {}, .Jump(ch))
         v.key(.Char { ch }, shift, .Jump(ch))
     }
-    // Otherwise the space bar presses the button that has the focus.
-    if !s.jump.word.is_empty() { v.key(.Space, ui.Mods {}, .Jump(32)) }
+}
+
+/// Whether a space goes on with the name being typed: only while that is going on, and a name has one there.
+pub fn State.takes_space(s: State) -> bool {
+    if s.jump.word.is_empty() || std.perf.now_ns() - s.jump.last_ns > JUMP_NS { return false }
+    let word = s.jump.word.clone()
+    word.push(32)
+    s.starts_with(word, 0).is_some()
 }

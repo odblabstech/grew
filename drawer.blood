@@ -485,6 +485,7 @@ pub fn kept_menu_items(s: State) -> Vec<MenuItem> {
     if s.drawer.single() is .Some(i) {
         let t = s.drawer.kept[i].thing
         out.push(MenuItem { choice: .Open, label: "Open", key: "Enter", icon: if t.is_folder { "folder" } else { kind_of(t.name).icon } })
+        out.push(MenuItem { choice: .Big, label: "Show large", key: "Space", icon: "magnifyingglass" })
         out.push(MenuItem { choice: .ShowKept, label: "Show in its folder", icon: "folder" })
     }
     if s.work == .Nothing {
