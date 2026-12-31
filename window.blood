@@ -54,7 +54,7 @@ pub enum Msg {
     /// A click on a line of the list; two open it.
     Pick(u32), OpenPicked, Reveal(u32), Step(i32), Edge(bool)
     Wheel(f32, f32), Thumb(f32, f32), Drop, Fit(ui.Rect)
-    SortBy(Sort), Hidden, Show(Tab), Search(str), Clear, Focus
+    SortBy(Sort), BestFirst, Hidden, Show(Tab), Search(str), Clear, Focus
     Scan(bool), Ask, Tick, Forget, Recheck
     Range(Period), Bar(u64), WholeRange, Small
     /// Opens a folder, or the nearest one above it that still exists.
@@ -165,6 +165,8 @@ pub struct State {
     /// While this isn't blank, its results replace the open tab.
     query: str = ""
     searching: bool = false
+    /// How the results are sorted, until the search is closed.
+    rank: Rank = Rank {}
     /// There are more results than listed.
     more: bool = false
     /// The search covers every file, not only what the small scan knows.
@@ -332,6 +334,7 @@ priv fn State.follow_name(mut s: State) {
 pub fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let words = search_words(s.query)
     s.searching = !words.is_empty()
+    if !s.searching { s.rank = Rank {} }
     s.picked = .None
     s.more = false
     s.closed = false
@@ -412,9 +415,9 @@ priv fn State.add_large(mut s: State) needs { Win } {
 
 /// Searches the index, or only the earlier results when they must hold all there is to find.
 priv fn State.hits(mut s: State, words: Vec<Vec<u8>>, most: u64) -> Hits needs { Win, std.tasks.Tasks } {
-    if s.narrow is .Some(n) { if n.covers(words, s.show_hidden) { return s.live.narrow(n, words) } }
+    if s.narrow is .Some(n) { if n.covers(words, s.show_hidden) { return s.live.narrow(n, words, s.rank) } }
     // It fails when a scan just replaced the index; the next look for changes notices and searches again.
-    let hits = search_index(s.live.pages.file, words, Query { most, hidden: s.show_hidden }) ?? Hits {}
+    let hits = search_index(s.live.pages.file, words, Query { most, hidden: s.show_hidden, rank: s.rank }) ?? Hits {}
     let whole = hits.count > 0 && hits.count == hits.best.len()
     s.narrow = if whole { .Some(Narrow { words: words.clone(), hidden: s.show_hidden, hits: hits.best.clone() }) } else { .None }
     move hits
@@ -426,14 +429,14 @@ priv fn State.find(mut s: State, words: Vec<Vec<u8>>) needs { Win, std.sys.Fs, s
     if s.every_file {
         let things: Vec<Thing> = []
         let most = MOST_ITEMS * 2
-        let newer = s.live.search(words, s.show_hidden)
+        let newer = s.live.search(words, s.show_hidden, s.rank)
         let paths: Map<u32, str> = Map.new()
         loop {
             let hits = s.hits(words, most)
             things = []
             let best = newer.clone()
             best.append_copy(hits.best)
-            best.sort_by { x, y => hit_order(x, y) }
+            s.live.sort_hits(mut best, s.rank)
             for h in best {
                 if things.len() == MOST_ITEMS { break }
                 let slot = (h.slot & ~LIVE_BIT).to_u64()
@@ -461,10 +464,12 @@ priv fn State.find(mut s: State, words: Vec<Vec<u8>>) needs { Win, std.sys.Fs, s
             most *= 4
         }
         s.live.rest()
-        s.things = move things
+        // A folder's size may have changed since the scan. Files and folders aren't kept apart here: with many
+        // folders found, no file would show.
+        s.things = if s.rank.by is .Some(by) { sort_things(move things, by, s.rank.reversed, true) } else { move things }
         return
     }
-    let items: Vec<Item> = if s.shot is .Some(shot) { search(shot, words) } else { [] }
+    let items: Vec<Item> = if s.shot is .Some(shot) { shot.rank_items(search(shot, words), s.rank) } else { [] }
     s.list_scan(items)
     s.more = s.things.len() == MOST_ITEMS
 }
@@ -1895,8 +1900,17 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.follow_name()
         }
         .SortBy(sort) => {
-            s.reversed = s.sort == sort && !s.reversed
-            s.sort = sort
+            if s.searching {
+                s.rank = Rank { by: .Some(sort), reversed: s.rank.by == .Some(sort) && !s.rank.reversed }
+            } else {
+                s.reversed = s.sort == sort && !s.reversed
+                s.sort = sort
+            }
+            s.y = 0.0
+            s.refresh()
+        }
+        .BestFirst => {
+            s.rank = Rank {}
             s.y = 0.0
             s.refresh()
         }

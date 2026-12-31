@@ -492,29 +492,76 @@ priv fn Live.above(mut l: Live, record: u32, words: Vec<Vec<u8>>, mut known: Map
 }
 
 /// Searches what changed since the scan, by the same rules as `search_index`.
-pub fn Live.search(mut l: Live, words: Vec<Vec<u8>>, show_hidden: bool) -> Vec<Hit> needs { Win } {
+pub fn Live.search(mut l: Live, words: Vec<Vec<u8>>, show_hidden: bool, rank: Rank = Rank {}) -> Vec<Hit> needs { Win } {
     let out: Vec<Hit> = []
     if words.is_empty() { return move out }
     let all = (1u32 << words.len().to_u32()) - 1
-    let named: Vec<(u32, u32, bool)> = []
+    let named: Vec<(u32, u32, bool, u32, u64)> = []
     l.items.for_each { record, it =>
         if !it.gone && (show_hidden || !it.hidden) {
             let (own, starts) = words_in(it.name, words)
-            if own != 0 { named.push((record, own, starts)) }
+            if own != 0 { named.push((record, own, starts, it.changed, start_for(it.name, rank))) }
         }
     }
     let known: Map<u32, Above> = Map.new()
-    for (record, own, starts) in named {
+    for (record, own, starts, changed, start) in named {
         let spot = l.spot(record)
         let up = l.above(spot.parent, words, mut known, 0)
         if !up.there || own | up.words != all || (up.hidden && !show_hidden) { continue }
-        let fit: u8 = if own == all { 2 } else { 0 }
-        out.push(Hit {
-            slot: record | LIVE_BIT, units: std.num.clamp(l.units(record, spot), 0, 0xFFFF_FFFF).to_u32()
-            fit: if starts { fit + 1 } else { fit }
-        })
+        let fit: u8 = (if own == all { 2 } else { 0 }) + (if starts { 1 } else { 0 })
+        let units = std.num.clamp(l.units(record, spot), 0, 0xFFFF_FFFF).to_u32()
+        out.push(Hit { slot: record | LIVE_BIT, units, fit, key: rank.key(units, fit, changed, start) })
     }
     move out
+}
+
+/// How a name starts, if that matters.
+priv fn start_for(name: str, rank: Rank) -> u64 {
+    if !rank.by_name() { return 0 }
+    let plain: Vec<u8> = []
+    push_plain(mut plain, name)
+    name_start(plain)
+}
+
+/// Sorts hits. By name, the names of those that start alike are read to the end.
+pub fn Live.sort_hits(mut l: Live, mut hits: Vec<Hit>, rank: Rank) needs { Win } {
+    hits.sort_by { x, y => hit_order(x, y) }
+    if !rank.by_name() { return }
+    let from: u64 = 0
+    while from < hits.len() {
+        let to = from + 1
+        while to < hits.len() && hits[to].key == hits[from].key { to += 1 }
+        if to - from > 1 { l.sort_alike(mut hits, from, to, rank.reversed) }
+        from = to
+    }
+}
+
+priv fn Live.sort_alike(mut l: Live, mut hits: Vec<Hit>, from: u64, to: u64, reversed: bool) needs { Win } {
+    // Many files can have one name, which is read once.
+    let seen: Map<u32, u32> = Map.new()
+    let names: Vec<Vec<u8>> = []
+    let order: Vec<(u32, Hit)> = []
+    for h in hits.view_of()[from..to] {
+        let live = h.slot & LIVE_BIT != 0
+        let id = if live { 0 } else { l.pages.cell(1, h.slot.to_u64()) }
+        if !live {
+            if seen.lookup(id) is .Some(at) {
+                order.push((at, h))
+                continue
+            }
+            seen.insert(id, names.len().to_u32())
+        }
+        let plain: Vec<u8> = []
+        if live { push_plain(mut plain, l.name(h.slot & ~LIVE_BIT)) } else { push_plain(mut plain, l.pages.name(h.slot.to_u64())) }
+        order.push((names.len().to_u32(), h))
+        names.push(move plain)
+    }
+    order.sort_by { x, y =>
+        let (a, b) = if reversed { (y.0, x.0) } else { (x.0, y.0) }
+        let first = if a == b { std.Ordering.Equal } else { by_name(names[a.to_u64()], names[b.to_u64()]) }
+        if first != .Equal { first } else { x.1.slot.cmp(y.1.slot) }
+    }
+    for i in 0..order.len() { hits[from + i] = order[i].1 }
 }
 
 /// All results of an earlier search, to look through instead of the whole index.
@@ -530,7 +577,7 @@ pub fn Narrow.covers(n: Narrow, words: Vec<Vec<u8>>, hidden: bool) -> bool {
 }
 
 /// The earlier results that hold these words too.
-pub fn Live.narrow(mut l: Live, n: Narrow, words: Vec<Vec<u8>>) -> Hits needs { Win } {
+pub fn Live.narrow(mut l: Live, n: Narrow, words: Vec<Vec<u8>>, rank: Rank = Rank {}) -> Hits needs { Win } {
     let all = (1u32 << words.len().to_u32()) - 1
     let known: Map<u32, Above> = Map.new()
     let out = Hits {}
@@ -538,8 +585,8 @@ pub fn Live.narrow(mut l: Live, n: Narrow, words: Vec<Vec<u8>>) -> Hits needs { 
         let it = l.pages.item(h.slot.to_u64())
         let (own, starts) = words_in(it.name, words)
         if own == 0 || (own != all && own | l.above(it.parent, words, mut known, 0).words != all) { continue }
-        let fit: u8 = if own == all { 2 } else { 0 }
-        out.best.push(Hit { fit: if starts { fit + 1 } else { fit }, ..h })
+        let fit: u8 = (if own == all { 2 } else { 0 }) + (if starts { 1 } else { 0 })
+        out.best.push(Hit { fit, key: rank.key(h.units, fit, it.changed, start_for(it.name, rank)), ..h })
     }
     out.count = out.best.len()
     out.best.sort_by { x, y => hit_order(x, y) }

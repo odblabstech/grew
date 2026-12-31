@@ -139,16 +139,16 @@ pub fn by_name(a: [u8], b: [u8]) -> std.Ordering {
     (a.len() - i).cmp(b.len() - k)
 }
 
-priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
-priv fn digits_end(b: [u8], from: u64) -> u64 {
+pub fn digits_end(b: [u8], from: u64) -> u64 {
     let i = from
     while i < b.len() && is_digit(b[i]) { i += 1 }
     i
 }
 
-/// Sorts a list. Folders stay on top, except by size, where the largest thing matters most.
-pub fn sort_things(move things: Vec<Thing>, sort: Sort, reversed: bool) -> Vec<Thing> {
+/// Sorts a list. Folders stay on top, except by size, where the largest thing matters most, and when `mixed`.
+pub fn sort_things(move things: Vec<Thing>, sort: Sort, reversed: bool, mixed: bool = false) -> Vec<Thing> {
     let keys: Vec<Vec<u8>> = []
     let order: Vec<u32> = []
     for i in 0..things.len() {
@@ -159,7 +159,7 @@ pub fn sort_things(move things: Vec<Thing>, sort: Sort, reversed: bool) -> Vec<T
     }
     order.sort_by { x, y =>
         let (i, k) = (x.to_u64(), y.to_u64())
-        if sort != .Size && things[i].is_folder != things[k].is_folder {
+        if !mixed && sort != .Size && things[i].is_folder != things[k].is_folder {
             if things[i].is_folder { std.Ordering.Less } else { std.Ordering.Greater }
         } else {
             let (p, q) = if reversed { (k, i) } else { (i, k) }

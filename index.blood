@@ -344,12 +344,62 @@ pub struct Hit {
     units: u32
     /// How well the name itself fits: every word is in it, and it starts with the first one.
     fit: u8
+    /// Its place among the results; the highest comes first.
+    key: u64 = 0
 }
 
-/// The better fit comes first, then the larger thing.
-pub fn hit_order(x: Hit, y: Hit) -> std.Ordering {
-    if x.fit != y.fit { return y.fit.cmp(x.fit) }
-    if x.units != y.units { y.units.cmp(x.units) } else { x.slot.cmp(y.slot) }
+pub fn hit_order(x: Hit, y: Hit) -> std.Ordering { if x.key != y.key { y.key.cmp(x.key) } else { x.slot.cmp(y.slot) } }
+
+/// What results are sorted by: how well they fit, or a column as in a folder.
+@derive(Copy, Eq)
+pub struct Rank { by: Option<Sort> = .None, reversed: bool = false }
+
+pub fn Rank.by_name(r: Rank) -> bool { r.by == .Some(.Name) }
+
+/// The key of a hit. `start` is only needed by name; see `name_start`.
+pub fn Rank.key(r: Rank, units: u32, fit: u8, changed: u32, start: u64) -> u64 {
+    // The better fit comes first, then the larger thing.
+    let .Some(by) = r.by else { return (fit.to_u64() << 32) | units.to_u64() }
+    let key = match by {
+        .Name => start
+        .Changed => changed.to_u64()
+        .Size => units.to_u64()
+    }
+    // Names start with A; dates and sizes with the newest and largest.
+    if (by == .Name) != r.reversed { ~key } else { key }
+}
+
+/// The start of a plain name as a number that sorts as `by_name` does. Different names can have the same.
+pub fn name_start(plain: [u8]) -> u64 {
+    let out: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < plain.len() && n < 8 {
+        if !is_digit(plain[i]) {
+            out = (out << 8) | plain[i].to_u64()
+            n += 1
+            i += 1
+            continue
+        }
+        while i < plain.len() && plain[i] == '0' { i += 1 }
+        let end = digits_end(plain, i)
+        // The longer number is the larger one, so how long it is comes first.
+        let digits = std.num.min(end - i, 9)
+        out = (out << 8) | (0x30 + digits)
+        n += 1
+        // Longer ones all look the same, so nothing can be said about what follows.
+        if digits == 9 { break }
+        while i < end && n < 8 {
+            out = (out << 8) | plain[i].to_u64()
+            n += 1
+            i += 1
+        }
+    }
+    while n < 8 {
+        out = out << 8
+        n += 1
+    }
+    out
 }
 
 pub struct Hits {
@@ -358,23 +408,34 @@ pub struct Hits {
     best: Vec<Hit> = []
     /// The worst one worth keeping, once there are enough.
     floor: Option<Hit> = .None
+    /// How many there can be before the worst go, once it is known.
+    room: u64 = 0
 }
 
-/// How many of the best results to keep, and whether hidden things count.
+/// How many of the best results to keep, whether hidden things count, and which are the best.
 @derive(Copy)
-pub struct Query { most: u64, hidden: bool = true }
+pub struct Query { most: u64, hidden: bool = true, rank: Rank = Rank {} }
 
-priv fn Hits.offer(mut h: Hits, hit: Hit, most: u64) {
+priv fn Hits.offer(mut h: Hits, hit: Hit, q: Query) {
     h.count += 1
-    if h.floor is .Some(least) { if hit_order(hit, least) == .Greater { return } }
+    if h.floor is .Some(least) {
+        if if q.rank.by_name() { hit.key < least.key } else { hit_order(hit, least) == .Greater } { return }
+    }
     h.best.push(hit)
-    if h.best.len() >= most * 2 { h.trim(most) }
+    if h.best.len() >= std.num.max(h.room, q.most * 2) { h.trim(q) }
 }
 
-priv fn Hits.trim(mut h: Hits, most: u64) {
+/// Keeps the best. By name these can be more than asked for: a key is only the start of a name, so all that
+/// start like the last one stay until `Live.sort_hits` reads on.
+priv fn Hits.trim(mut h: Hits, q: Query) {
     h.best.sort_unstable_by { x, y => hit_order(x, y) }
-    h.best.truncate(most)
-    if h.best.len() == most { h.floor = .Some(h.best[most - 1]) }
+    if h.best.len() < q.most { return }
+    let least = h.best[q.most - 1]
+    let end = q.most
+    if q.rank.by_name() { while end < h.best.len() && h.best[end].key == least.key { end += 1 } }
+    h.best.truncate(end)
+    h.floor = .Some(least)
+    h.room = end * 2
 }
 
 /// Whether the name at `at` goes on with `word`, ignoring capitals and Latin accents.
@@ -479,8 +540,32 @@ priv fn Part.column(mut p: Part, handle: u64, s: IndexShape, column: u64, from: 
 @inline
 priv fn Part.number(p: Part, i: u64) -> u32 { std.bytes.load_u32_le(p.bytes, i * 4) }
 
-/// Which words the names of a piece hold, one number per name.
-priv struct NamePiece { piece: u64, bits: Vec<u16> }
+/// Which words the names of a piece hold, one number per name. When sorting by name, also how each starts.
+priv struct NamePiece { piece: u64, bits: Vec<u16>, starts: Vec<u64> = [] }
+
+/// The pieces with a match; the others are empty.
+priv struct NamesHeld { bits: Vec<Vec<u16>> = [], starts: Vec<Vec<u64>> = [] }
+
+/// What makes hits out of a piece of slots.
+priv struct Details { units: Part = Part {}, changed: Part = Part {}, names: Part = Part {} }
+
+priv fn Details.read(mut d: Details, handle: u64, s: IndexShape, r: Rank, from: u64, count: u64) -> bool needs { Win } {
+    d.units.column(handle, s, 2, from, count)
+        && (r.by != .Some(.Changed) || d.changed.column(handle, s, 3, from, count))
+        && (!r.by_name() || d.names.column(handle, s, 1, from, count))
+}
+
+/// The hit for the thing at `i` of the piece that starts at `from`.
+priv fn Details.hit(d: Details, from: u64, i: u64, fit: u8, names: NamesHeld, r: Rank) -> Hit {
+    let units = d.units.number(i)
+    let changed: u32 = if r.by == .Some(.Changed) { d.changed.number(i) } else { 0 }
+    let start: u64 = 0
+    if r.by_name() {
+        let name = d.names.number(i).to_u64()
+        start = names.starts[name / PIECE_SLOTS][name % PIECE_SLOTS]
+    }
+    Hit { slot: (from + i).to_u32(), units, fit, key: r.key(units, fit, changed, start) }
+}
 
 /// What one thread found among the names. Pieces without a match are left out.
 priv struct NamePart { held: Vec<NamePiece> = [], failed: bool = false }
@@ -515,8 +600,9 @@ priv fn name_at(starts: Part, low: u64, count: u64, at: u64) -> u64 {
 }
 
 /// Looks for the words in one piece of the different names after another until none is left.
-priv fn look_in_names(f: IndexFile, words: Vec<Vec<u8>>, next: Atomic<u64>) -> NamePart needs { Win } {
+priv fn look_in_names(f: IndexFile, words: Vec<Vec<u8>>, r: Rank, next: Atomic<u64>) -> NamePart needs { Win } {
     let out = NamePart {}
+    let plain: Vec<u8> = []
     let .Some(h) = f.open() else {
         out.failed = true
         return move out
@@ -558,14 +644,27 @@ priv fn look_in_names(f: IndexFile, words: Vec<Vec<u8>>, next: Atomic<u64>) -> N
                 at = if i + 1 < count { starts.number(i + 1).to_u64() - base } else { text.len() }
             }
         }
-        if !bits.is_empty() { out.held.push(NamePiece { piece, bits: move bits }) }
+        if bits.is_empty() { continue }
+        let begins: Vec<u64> = []
+        if r.by_name() {
+            begins = Vec.filled<u64>(count, 0)
+            for i in 0..count {
+                if bits[i] == 0 { continue }
+                // Each ends with a zero.
+                let end = if i + 1 < count { starts.number(i + 1).to_u64() - base } else { text.len() }
+                plain.truncate(0)
+                push_plain(mut plain, text[starts.number(i).to_u64() - base..end - 1])
+                begins[i] = name_start(plain)
+            }
+        }
+        out.held.push(NamePiece { piece, bits: move bits, starts: move begins })
     }
     move out
 }
 
 /// Finds the files with the names that hold a word, one piece of slots after another. With a single
 /// word that is all; with several, `join_pieces` still has to look at the folders above.
-priv fn search_slots(f: IndexFile, names: Vec<Vec<u16>>, single: bool, q: Query, next: Atomic<u64>) -> SearchPart needs { Win } {
+priv fn search_slots(f: IndexFile, names: NamesHeld, single: bool, q: Query, next: Atomic<u64>) -> SearchPart needs { Win } {
     let out = SearchPart {}
     let .Some(h) = f.open() else {
         out.failed = true
@@ -575,7 +674,7 @@ priv fn search_slots(f: IndexFile, names: Vec<Vec<u16>>, single: bool, q: Query,
     let s = f.shape
     let used = Part {}
     let ups = Part {}
-    let units = Part {}
+    let about = Details {}
     loop {
         let from = next.fetch_add(1, .Relaxed) * PIECE_SLOTS
         if from >= s.slots { break }
@@ -590,8 +689,8 @@ priv fn search_slots(f: IndexFile, names: Vec<Vec<u16>>, single: bool, q: Query,
         for i in 0..count {
             let name = used.number(i).to_u64()
             let piece = name / PIECE_SLOTS
-            if piece >= names.len() || names[piece].is_empty() { continue }
-            let own = names[piece][name % PIECE_SLOTS]
+            if piece >= names.bits.len() || names.bits[piece].is_empty() { continue }
+            let own = names.bits[piece][name % PIECE_SLOTS]
             if own == 0 { continue }
             if !single {
                 if bits.is_empty() { bits = Vec.filled<u16>(count, 0) }
@@ -600,13 +699,13 @@ priv fn search_slots(f: IndexFile, names: Vec<Vec<u16>>, single: bool, q: Query,
             }
             if !details {
                 details = true
-                if !units.column(h, s, 2, from, count) || (!q.hidden && !ups.column(h, s, 0, from, count)) {
+                if !about.read(h, s, q.rank, from, count) || (!q.hidden && !ups.column(h, s, 0, from, count)) {
                     out.failed = true
                     return move out
                 }
             }
             if q.hidden || ups.number(i) & HIDDEN_BIT == 0 {
-                out.hits.offer(Hit { slot: (from + i).to_u32(), units: units.number(i), fit: if own & STARTS != 0 { 3 } else { 2 } }, q.most)
+                out.hits.offer(about.hit(from, i, if own & STARTS != 0 { 3 } else { 2 }, names, q.rank), q)
             }
         }
         if !single {
@@ -618,7 +717,7 @@ priv fn search_slots(f: IndexFile, names: Vec<Vec<u16>>, single: bool, q: Query,
             out.held.push(HeldPiece { from, bits: move bits, ups: move above })
         }
     }
-    out.hits.trim(q.most)
+    out.hits.trim(q)
     move out
 }
 /// Which of the words a folder and those above it hold, as far as `wanted` asks.
@@ -637,10 +736,10 @@ priv fn words_above(folder: u64, pieces: Vec<HeldPiece>, wanted: u16) -> u16 {
 }
 
 /// With several words, some may be in the names of the folders above.
-priv fn join_pieces(f: IndexFile, pieces: Vec<HeldPiece>, all: u16, q: Query, next: Atomic<u64>) -> Option<Hits> needs { Win } {
+priv fn join_pieces(f: IndexFile, names: NamesHeld, pieces: Vec<HeldPiece>, all: u16, q: Query, next: Atomic<u64>) -> Option<Hits> needs { Win } {
     let .Some(h) = f.open() else { return .None }
     defer { let _ = Win.close(h) }
-    let units = Part {}
+    let about = Details {}
     let hits = Hits {}
     loop {
         let p = next.fetch_add(1, .Relaxed)
@@ -667,13 +766,13 @@ priv fn join_pieces(f: IndexFile, pieces: Vec<HeldPiece>, all: u16, q: Query, ne
             }
             if !details {
                 details = true
-                if !units.column(h, f.shape, 2, pieces[p].from, count) { return .None }
+                if !about.read(h, f.shape, q.rank, pieces[p].from, count) { return .None }
             }
             let fit: u8 = if mine == all { 2 } else { 0 }
-            hits.offer(Hit { slot: (pieces[p].from + i).to_u32(), units: units.number(i), fit: if own & STARTS != 0 { fit + 1 } else { fit } }, q.most)
+            hits.offer(about.hit(pieces[p].from, i, if own & STARTS != 0 { fit + 1 } else { fit }, names, q.rank), q)
         }
     }
-    hits.trim(q.most)
+    hits.trim(q)
     .Some(move hits)
 }
 /// Everything whose path holds every word, with at least one in its own name, like `search`.
@@ -683,16 +782,20 @@ pub fn search_index(f: IndexFile, words: Vec<Vec<u8>>, q: Query) -> Option<Hits>
     if words.is_empty() || q.most == 0 { return .Some(move all) }
     let threads = std.num.clamp(std.tasks.Tasks.width(), 1, MOST_SEARCHERS)
     let next_name: Atomic<u64> = Atomic.new(0u64)
-    let looked = std.tasks.for_n_bounded(threads, threads) { _ => look_in_names(f, words, next_name) }
-    let names: Vec<Vec<u16>> = []
-    for _ in 0..(f.shape.different + PIECE_SLOTS - 1) / PIECE_SLOTS { names.push([]) }
+    let looked = std.tasks.for_n_bounded(threads, threads) { _ => look_in_names(f, words, q.rank, next_name) }
+    let names = NamesHeld {}
+    for _ in 0..(f.shape.different + PIECE_SLOTS - 1) / PIECE_SLOTS {
+        names.bits.push([])
+        names.starts.push([])
+    }
     let any = false
     for p in mut looked {
         if p.failed { return .None }
         let held = std.mem.take(mut p.held)
         for piece in move held {
             any = true
-            names[piece.piece] = piece.bits.clone()
+            names.bits[piece.piece] = piece.bits.clone()
+            names.starts[piece.piece] = piece.starts.clone()
         }
     }
     if !any { return .Some(move all) }
@@ -705,7 +808,7 @@ pub fn search_index(f: IndexFile, words: Vec<Vec<u8>>, q: Query) -> Option<Hits>
             all.count += p.hits.count
             all.best.append_copy(p.hits.best)
         }
-        all.trim(q.most)
+        all.trim(q)
         return .Some(move all)
     }
     let pieces: Vec<HeldPiece> = []
@@ -716,12 +819,12 @@ pub fn search_index(f: IndexFile, words: Vec<Vec<u8>>, q: Query) -> Option<Hits>
     pieces.sort_by { x, y => x.from.cmp(y.from) }
     let wanted = (1u16 << words.len().to_u16()) - 1
     let turn: Atomic<u64> = Atomic.new(0u64)
-    let joined = std.tasks.for_n_bounded(threads, threads) { _ => join_pieces(f, pieces, wanted, q, turn) }
+    let joined = std.tasks.for_n_bounded(threads, threads) { _ => join_pieces(f, names, pieces, wanted, q, turn) }
     for j in joined {
         let .Some(hits) = j else { return .None }
         all.count += hits.count
         all.best.append_copy(hits.best)
     }
-    all.trim(q.most)
+    all.trim(q)
     .Some(move all)
 }

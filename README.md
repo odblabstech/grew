@@ -29,7 +29,8 @@ It finds any file as you type, and knows what is eating your disk.
 
 ### Finds any file as you type
 
-Every letter searches all the names on C:, not only the open folder.
+Every letter searches all the names on C:, not only the open folder. Sort what it finds by name, date or size: the
+newest PDF on the whole drive is one click away.
 
 <p><img src="docs/search.png" width="880" alt="Search results for two words, with the folder and size of each"></p>
 

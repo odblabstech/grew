@@ -969,6 +969,106 @@ test "typing on only looks through the earlier results" {
     }
 }
 
+test "the start of a name sorts like the whole name, as far as it goes" {
+    let names: [str; 24] = [
+        "", "a", "a0", "a00", "a1", "a01", "a2", "a10", "a10b", "a9z", "a b", "a-b", "a1.txt", "a1 2", "abcdefgh", "abcdefgi", "abcdefghi"
+        "a123456789", "a1234567890", "a999999999", "a99999999", "0", "10", "\u{E1}rbol"
+    ]
+    for x in names {
+        for y in names {
+            let (a, b): (Vec<u8>, Vec<u8>) = ([], [])
+            push_plain(mut a, x)
+            push_plain(mut b, y)
+            let start = name_start(a).cmp(name_start(b))
+            assert start == .Equal || start == by_name(a, b)
+        }
+    }
+    assert name_start([]) == 0
+}
+
+/// Gives a file record a time of change by adding the attribute that holds a file's basics.
+priv fn date(mut b: Vec<u8>, at: u64, seconds: u64) {
+    put(mut b, at, 0x10, 4)
+    put(mut b, at + 4, 96, 4)
+    put(mut b, at + 20, 24, 2)
+    put(mut b, at + 24 + 8, (seconds + 11_644_473_600) * 10_000_000, 8)
+    put(mut b, at + 96, 0xFFFFFFFF, 4)
+}
+
+test "results are sorted among all there are, not only the best" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let p = IndexPart {}
+        feed_index(mut p, 5, record(0, true, 5, ".", 0))
+        feed_index(mut p, 20, record(0, true, 5, "Holiday", 0))
+        // Long names that start alike, several with the same name, and all that decides mixed up.
+        for i in 0..600 {
+            let r = record(0, false, if i % 2 == 0 { 5 } else { 20 }, "holiday picture ${i * 7 % 97} of ${i % 3}.jpg", 4096 * (1 + i * 31 % 211))
+            date(mut r, 280, 1_700_000_000 + i * 7919 % 1009)
+            feed_index(mut p, 100 + i, move r)
+        }
+        feed_index(mut p, 900, record(0, false, 5, "a holiday.jpg", 8192))
+        let b = build_index([move p], 1000, 'C')
+        let l = in_memory(b)
+        for query in ["holiday", "holiday jpg", "picture holiday"] {
+            let every = search_saved(b, query, Query { most: 2000 }).best
+            let before = Narrow { words: search_words(query), hidden: true, hits: every.clone() }
+            for by in [Sort.Name, Sort.Changed, Sort.Size] {
+                for reversed in [false, true] {
+                    let rank = Rank { by: .Some(by), reversed }
+                    let hits = search_saved(b, query, Query { most: 25, rank })
+                    assert hits.count == every.len() && hits.best.len() >= 25
+                    l.sort_hits(mut hits.best, rank)
+                    let things: Vec<Thing> = []
+                    for h in every {
+                        let it = l.pages.item(h.slot.to_u64())
+                        things.push(Thing { name: it.name.clone(), is_folder: it.folder, size: it.bytes, changed: it.changed })
+                    }
+                    let want = sort_things(move things, by, reversed, true)
+                    for i in 0..25 {
+                        let it = l.pages.item(hits.best[i].slot.to_u64())
+                        match by {
+                            .Name => { assert it.name.lower() == want[i].name.lower() }
+                            .Changed => { assert it.changed == want[i].changed }
+                            .Size => { assert it.bytes == want[i].size }
+                        }
+                    }
+                    // Sorting the results that are there already gives the same.
+                    let again = l.narrow(before, search_words(query), rank)
+                    l.sort_hits(mut again.best, rank)
+                    assert again.count == every.len()
+                    for i in 0..25 { assert again.best[i] == hits.best[i] }
+                }
+            }
+        }
+    }
+}
+
+test "what changed since the scan takes its place among sorted results" {
+    provide { std.sys.Host, Win } {
+        let l = small_live()
+        l.apply(Waiting { id: 60, parent: 50, reasons: 0x100 }, seen("Film ten 10.mkv", false, 10))
+        l.apply(Waiting { id: 61, parent: 50, reasons: 0x100 }, seen("film ten 9.mkv", false, 3))
+        for reversed in [false, true] {
+            let rank = Rank { by: .Some(.Name), reversed }
+            let hits = l.search(search_words("film"), true, rank)
+            l.sort_hits(mut hits, rank)
+            let names: Vec<str> = []
+            for h in hits { names.push(l.name(h.slot & ~LIVE_BIT)) }
+            assert names == if reversed { ["Film ten 10.mkv", "film ten 9.mkv"] } else { ["film ten 9.mkv", "Film ten 10.mkv"] }
+        }
+    }
+}
+
+test "the small scan's results can be sorted too" {
+    let s = scan_of(["Work/film b.mkv=700", "Work/Film a.mkv=50", "film 10=90", "film 9=80"])
+    let found = search(s, search_words("film"))
+    let names: Vec<str> = []
+    for it in s.rank_items(move found, Rank { by: .Some(.Name) }) { names.push(if it.is_file { s.file_name(it.at.to_u64()) } else { s.name(it.at.to_u64()) }) }
+    assert names == ["film 9", "film 10", "Film a.mkv", "film b.mkv"]
+    let small = s.rank_items(search(s, search_words("film")), Rank { by: .Some(.Size), reversed: true })
+    assert small[0].size <= small[1].size && small[2].size <= small[3].size && small[0].size < small[3].size
+}
+
 test "a name used many times is stored once" {
     provide { std.sys.Host, Win, std.tasks.PoolTasks } {
         let p = IndexPart {}

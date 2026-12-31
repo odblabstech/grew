@@ -4,6 +4,7 @@ The details behind the [README](../README.md): every key, what Grew changes and 
 keeps on your PC.
 
 - [Use](#use)
+- [Search](#search)
 - [Tabs](#tabs)
 - [The drawer](#the-drawer)
 - [Favourites](#favourites)
@@ -43,6 +44,18 @@ Rest the mouse on an icon at the top to see its name and its key.
 
 The menu can also open a file with another program, copy its path, and show it in Windows Explorer or in
 Windows' Properties window.
+
+## Search
+
+Type in the box at the top right, or press Ctrl+F. Every word has to be in the name or in the folders above it, so `trip .jpg`
+finds the photos in a folder called Trip. The best matches come first: names with all the words, and then the largest.
+
+Click Name, Changed or Size above the results to sort them, and again to turn the order around. Best match goes back to
+how it was. Grew lists up to 200 results, and picks them from everything it found: sorted by Changed, you see the newest of
+all PDFs on C: and not only the best 200 in another order. The line at the bottom says which ones they are. Files and folders are
+mixed. The order stays while you change the words, and is forgotten when you close the search.
+
+Next to the preview there is less room, so the dates show only while you sort by them. Without a full scan there are no dates to sort by.
 
 ## Tabs
 

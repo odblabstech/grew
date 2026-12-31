@@ -20,8 +20,9 @@ pub fn make_index(file: str) -> bool needs { Win, std.tasks.Tasks, std.sys.Fs } 
     saved && (try std.sys.write_text("$file.txt", text)).is_ok()
 }
 
-/// `--probe FILE [--all] QUERY...`: times each query on an index. --all lists every result.
-pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { Win, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+/// `--probe FILE [--all|--name|--changed|--size] QUERY...`: times each query on an index. --all lists every result, and
+/// the others sort them.
+pub fn probe(file: str, queries: [str], list_all: bool, by: Option<Sort>) -> bool needs { Win, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
     let before = std.perf.rss_bytes() ?? 0
     let .Some(index) = find_index(file) else { return false }
     let s = index.shape
@@ -37,7 +38,8 @@ pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { Win, std
         let found = Hits {}
         for _ in 0..if list_all { 1u64 } else { REPEATS } {
             let t = std.perf.now_ns()
-            found = search_index(l.pages.file, words, Query { most: if list_all { s.slots } else { 200 } }) ?? Hits {}
+            found = search_index(l.pages.file, words, Query { most: if list_all { s.slots } else { 400 }, rank: Rank { by } }) ?? Hits {}
+            if by.is_some() { l.sort_hits(mut found.best, Rank { by }) }
             times.push(std.perf.now_ns() - t)
         }
         if list_all {
@@ -52,7 +54,8 @@ pub fn probe(file: str, queries: [str], list_all: bool) -> bool needs { Win, std
         times.sort()
         out.push("'$q': ${found.count} found, first ${ms(first)} ms, middle ${ms(times[REPEATS / 2])} ms, slowest ${ms(times[REPEATS - 1])} ms\n")
         for h in found.best.view_of()[0..std.num.min(found.best.len(), 2)] {
-            out.push("    ${mb(l.pages.item(h.slot.to_u64()).bytes)} MB\n")
+            let it = l.pages.item(h.slot.to_u64())
+            out.push("    ${mb(it.bytes)} MB, ${time_text(it.changed.to_i64())}, ${it.name}\n")
         }
     }
     l.rest()

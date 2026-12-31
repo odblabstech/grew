@@ -391,11 +391,21 @@ priv fn draw_crumbs(s: State, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
+/// Which results are shown when there are more.
+priv fn first_of(r: Rank) -> str {
+    let .Some(by) = r.by else { return "Best" }
+    match by {
+        .Name => if r.reversed { "Last" } else { "First" }
+        .Changed => if r.reversed { "Oldest" } else { "Newest" }
+        .Size => if r.reversed { "Smallest" } else { "Largest" }
+    }
+}
+
 /// One line about what the list shows.
 pub fn about(s: State) -> str {
     let n = s.things.len()
     if s.searching {
-        let what = if s.more { "Best $n results" } else if n == 1 { "1 result" } else { "$n results" }
+        let what = if s.more { "${first_of(s.rank)} $n results" } else if n == 1 { "1 result" } else { "$n results" }
         return if s.every_file { move what } else { "$what among large files and folders" }
     }
     if s.tab == .Growth || s.tab == .Settings || s.closed { return "" }
@@ -443,17 +453,40 @@ priv fn draw_nothing(s: State, l: Look, mut v: ui.View<Msg>) {
 
 /// A column's name. Clicking it sorts by that column, and again turns the order around.
 priv fn draw_column(s: State, l: Look, key: str, name: str, w: ui.Sizing, sort: Sort, right: bool, mut v: ui.View<Msg>) {
-    let on = s.sort == sort
+    let now = if s.searching { s.rank } else { Rank { by: .Some(s.sort), reversed: s.reversed } }
+    let on = now.by == .Some(sort)
     // Names start with A; dates and sizes with the newest and largest.
-    let up = (sort == .Name) != s.reversed
+    let up = (sort == .Name) != now.reversed
     let text = if on { "$name ${if up { "↑" } else { "↓" }}" } else { name.clone() }
     v.button_box(key, text, w, .Hug, if right { l.column_right } else { l.column }, .SortBy(sort))
+}
+
+/// The columns of search results, and how well they fit, which is how they are sorted at first.
+priv fn draw_result_columns(s: State, l: Look, mut v: ui.View<Msg>) {
+    // They stay in place when the dates come, which with the preview open is only when sorting by them.
+    let dates = !s.previewing() || list_width(s) >= ROOM_FOR_DATES
+    v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: if dates { 12.0 } else { 22.0 }, style: l.columns }) { mut v =>
+        if dates { v.spacer("icon", .Fixed(16.0), .Fixed(16.0)) }
+        draw_column(s, l, "name", "Name", if dates { .Fill } else { .Hug }, .Name, false, mut v)
+        // Without room for the dates they can still be sorted by. The small scan has none.
+        if !dates && s.every_file { draw_column(s, l, "changed", "Changed", .Hug, .Changed, false, mut v) }
+        if !dates { draw_column(s, l, "size", "Size", .Hug, .Size, false, mut v) }
+        v.button_box("best", if s.rank.by.is_none() { "Best match ↓" } else { "Best match" }, .Hug, .Hug, l.column, .BestFirst)
+        if dates {
+            if s.every_file { draw_column(s, l, "changed", "Changed", .Fixed(DATE_WIDTH), .Changed, false, mut v) } else { v.spacer("changed", .Fixed(DATE_WIDTH), .Fixed(1.0)) }
+            draw_column(s, l, "size", "Size", .Fixed(if s.previewing() { SIZE_WIDTH } else { BAR_WIDTH + SIZE_WIDTH + 12.0 }), .Size, true, mut v)
+            // The button at the end of a line, and the scroll bar.
+            v.spacer("rest", .Fixed(ACTION_WIDTH + TRACK_WIDTH), .Fixed(1.0))
+        }
+    }
 }
 
 priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
     let line = s.line()
     v.col("frame", ui.Box { h: .Fill, gap: 4.0, style: if s.drops_on(.Here) { l.list_target } else { l.list } }) { mut v =>
-        if s.tiled() {
+        if s.searching {
+            draw_result_columns(s, l, mut v)
+        } else if s.tiled() {
             // Icons have no columns, but they are sorted the same way.
             v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 22.0, style: l.columns }) { mut v =>
                 draw_column(s, l, "name", "Name", .Hug, .Name, false, mut v)
@@ -526,7 +559,7 @@ pub fn list_width(s: State) -> f32 {
 }
 
 /// How many letters of a name fit in a line. With the preview open there is less room, so the bars go, and
-/// in lists from all over the drive the dates; the preview has them.
+/// in lists from all over the drive the dates, unless they are what it is sorted by; the preview has them.
 pub fn name_room(s: State) -> u64 {
     let used = 20.0 + 16.0 + 12.0 + SIZE_WIDTH + 12.0
     if s.shows_dates() { used += DATE_WIDTH + 12.0 }
@@ -536,7 +569,7 @@ pub fn name_room(s: State) -> u64 {
 }
 
 priv fn State.shows_dates(s: State) -> bool {
-    if s.previewing() { !s.anywhere() && list_width(s) >= ROOM_FOR_DATES } else { !s.anywhere() || s.searching }
+    if s.previewing() { (!s.anywhere() || (s.searching && s.every_file && s.rank.by == .Some(.Changed))) && list_width(s) >= ROOM_FOR_DATES } else { !s.anywhere() || s.searching }
 }
 
 /// The icon of a file, folder or link.

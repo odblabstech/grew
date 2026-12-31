@@ -68,6 +68,34 @@ test "each tab keeps its own folder, history, order and picks" {
     }
 }
 
+test "a search has its own order, which each tab keeps until the search is closed" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_strip(t.path().replace("/", "\\"))?
+        do_it(mut s, .Search("report"))
+        assert s.rank == Rank {}
+        do_it(mut s, .SortBy(.Changed))
+        assert s.rank == Rank { by: .Some(.Changed) }
+        do_it(mut s, .SortBy(.Changed))
+        assert s.rank == Rank { by: .Some(.Changed), reversed: true }
+        do_it(mut s, .SortBy(.Size))
+        assert s.rank == Rank { by: .Some(.Size) }
+        // The folder's own order stays as it was, and typing on doesn't lose this one.
+        do_it(mut s, .Search("reports"))
+        assert s.rank == Rank { by: .Some(.Size) } && s.sort == .Name && !s.reversed
+        do_it(mut s, .NewTab)
+        assert s.rank == Rank {}
+        do_it(mut s, .PickTab(0))
+        assert s.searching && s.rank == Rank { by: .Some(.Size) }
+        do_it(mut s, .BestFirst)
+        assert s.rank == Rank {}
+        do_it(mut s, .SortBy(.Name))
+        do_it(mut s, .Clear)
+        assert s.rank == Rank {} && s.sort == .Name
+    }
+}
+
 test "tabs close, come back where they were, and the last one stays" {
     provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("grew")?
