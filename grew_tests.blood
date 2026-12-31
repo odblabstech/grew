@@ -812,6 +812,21 @@ priv fn seen(name: str, folder: bool, units: u32) -> Looked {
     .Found(FileNow { name: name.clone(), folder, hidden: false, units, changed: 5, links: 1 })
 }
 
+/// Takes in changes that are read together, as `catch_up` does.
+priv fn take_all(mut l: Live, changes: Vec<(Waiting, Looked)>) needs { Win } {
+    l.waiting.clear()
+    l.looks.clear()
+    l.folders = Map.new()
+    for c in changes {
+        l.waiting.push(c.0)
+        l.clear_out(c.0, c.1)
+    }
+    for i in 0..l.waiting.len() { l.take_in(i, 0) }
+    l.waiting.clear()
+}
+
+priv fn apply(mut l: Live, w: Waiting, looked: Looked) needs { Win } { take_all(mut l, [(w, looked.clone())]) }
+
 priv fn live_path(mut l: Live, record: u32) -> str needs { Win } {
     let known: Map<u32, str> = Map.new()
     l.path(record, mut known)
@@ -831,7 +846,7 @@ test "a new file shows up, and every folder above grows" {
     provide { std.sys.Host, Win } {
         let l = small_live()
         assert l.total() == 65536
-        l.apply(Waiting { id: 60 | (3 << 48), parent: 50, reasons: 0x100 }, seen("new film.mkv", false, 10))
+        apply(mut l, Waiting { id: 60 | (3 << 48), parent: 50, reasons: 0x100 }, seen("new film.mkv", false, 10))
         assert live_path(mut l, 60) == "C:\\Videos\\Summer Trip\\new film.mkv"
         assert l.total() == 65536 + 40960
         assert l.folder_size(41, "Videos") == .Some(61440 + 40960)
@@ -841,7 +856,7 @@ test "a new file shows up, and every folder above grows" {
         assert live_names(mut l, "videos new") == ["C:\\Videos\\Summer Trip\\new film.mkv"]
         assert live_names(mut l, "absent new").is_empty()
         // Growing later counts only the difference.
-        l.apply(Waiting { id: 60 | (3 << 48), parent: 50, reasons: 2 }, seen("new film.mkv", false, 15))
+        apply(mut l, Waiting { id: 60 | (3 << 48), parent: 50, reasons: 2 }, seen("new film.mkv", false, 15))
         assert l.total() == 65536 + 61440
         assert l.touched.contains(50)
     }
@@ -850,13 +865,13 @@ test "a new file shows up, and every folder above grows" {
 test "a deleted file and folder take their size with them" {
     provide { std.sys.Host, Win } {
         let l = small_live()
-        l.apply(Waiting { id: 53, parent: 50, reasons: 0x200 }, .Gone)
+        apply(mut l, Waiting { id: 53, parent: 50, reasons: 0x200 }, .Gone)
         assert l.total() == 65536 - 40960
         assert live_path(mut l, 53) == ""
         // The folder goes before word of its last file comes; that file must not count twice.
-        l.apply(Waiting { id: 50, parent: 41, reasons: 0x200 }, .Gone)
+        apply(mut l, Waiting { id: 50, parent: 41, reasons: 0x200 }, .Gone)
         assert l.total() == 65536 - 45056
-        l.apply(Waiting { id: 51, parent: 50, reasons: 0x200 }, .Gone)
+        apply(mut l, Waiting { id: 51, parent: 50, reasons: 0x200 }, .Gone)
         assert l.total() == 65536 - 45056
         assert l.folder_size(41, "Videos") == .Some(61440 - 45056)
         assert live_names(mut l, "film").is_empty()
@@ -867,7 +882,7 @@ test "a deleted file and folder take their size with them" {
 test "a moved folder keeps its contents and size" {
     provide { std.sys.Host, Win } {
         let l = small_live()
-        l.apply(Waiting { id: 50, parent: 5, reasons: 0x2000 }, seen("Trips", true, 0))
+        apply(mut l, Waiting { id: 50, parent: 5, reasons: 0x2000 }, seen("Trips", true, 0))
         assert live_path(mut l, 53) == "C:\\Trips\\big.iso"
         assert l.total() == 65536
         assert l.folder_size(41, "Videos") == .Some(61440 - 45056)
@@ -880,14 +895,14 @@ test "a moved folder keeps its contents and size" {
 test "a new folder with an old number starts empty" {
     provide { std.sys.Host, Win } {
         let l = small_live()
-        l.apply(Waiting { id: 50 | (9 << 48), parent: 5, reasons: 0x100 }, seen("Fresh", true, 0))
+        apply(mut l, Waiting { id: 50 | (9 << 48), parent: 5, reasons: 0x100 }, seen("Fresh", true, 0))
         assert l.folder_size(50, "Fresh") == .Some(0)
         assert l.total() == 65536 - 45056
-        l.apply(Waiting { id: 61, parent: 50, reasons: 0x100 }, seen("a.txt", false, 1))
+        apply(mut l, Waiting { id: 61, parent: 50, reasons: 0x100 }, seen("a.txt", false, 1))
         assert l.folder_size(50, "Fresh") == .Some(4096)
         // But the scan may have seen a folder already that the log calls new.
         let same = small_live()
-        same.apply(Waiting { id: 50, parent: 41, reasons: 0x100 }, seen("Summer Trip", true, 0))
+        apply(mut same, Waiting { id: 50, parent: 41, reasons: 0x100 }, seen("Summer Trip", true, 0))
         assert same.folder_size(50, "Summer Trip") == .Some(45056)
         assert same.total() == 65536
     }
@@ -896,25 +911,120 @@ test "a new folder with an old number starts empty" {
 test "a file can arrive before its new folder" {
     provide { std.sys.Host, Win } {
         let l = small_live()
-        l.apply(Waiting { id: 62, parent: 63, reasons: 0x100 }, seen("first.bin", false, 4))
-        assert l.total() == 65536
-        assert live_names(mut l, "first").is_empty()
-        l.apply(Waiting { id: 63, parent: 41, reasons: 0x100 }, seen("Later", true, 0))
+        take_all(mut l, [
+            (Waiting { id: 62, parent: 63, reasons: 0x100 }, seen("first.bin", false, 4))
+            (Waiting { id: 63, parent: 41, reasons: 0x100 }, seen("Later", true, 0))
+        ])
         assert l.total() == 65536 + 16384
         assert live_names(mut l, "first") == ["C:\\Videos\\Later\\first.bin"]
+    }
+}
+
+test "a new folder can have the number of a deleted file" {
+    provide { std.sys.Host, Win } {
+        let l = small_live()
+        // 53 was a file of 10 units in Summer Trip.
+        take_all(mut l, [
+            (Waiting { id: 60, parent: 53, reasons: 0x100 }, seen("inside.bin", false, 7))
+            (Waiting { id: 53 | (2 << 48), parent: 41, reasons: 0x100 }, seen("New", true, 0))
+        ])
+        assert l.folder_size(53, "New") == .Some(7 * 4096)
+        assert l.total() == 65536 - 40960 + 7 * 4096
+        assert l.folder_size(50, "Summer Trip") == .Some(45056 - 40960)
+    }
+}
+
+/// A file or folder of the made-up drive below. Its name tells its number and how often that was used.
+priv struct Made { there: bool = false, folder: bool = false, parent: u64 = 5, units: u64 = 0, used: u64 = 0 }
+
+priv fn made_name(record: u64, m: Made) -> str { "n$record-${m.used}" }
+
+priv fn made_size(all: Vec<Made>, folder: u64) -> u64 {
+    let sum: u64 = 0
+    for k in 0..all.len() { if all[k].there && all[k].parent == folder { sum += if all[k].folder { made_size(all, k) } else { all[k].units } } }
+    sum
+}
+
+priv fn roll(mut seed: u64, below: u64) -> u64 {
+    seed = (seed * 48271) % 2147483647
+    seed % below
+}
+
+priv fn unmake(mut all: Vec<Made>, record: u64, mut log: Vec<u8>) {
+    if all[record].folder { for k in 0..all.len() { if all[k].there && all[k].parent == record { unmake(mut all, k, mut log) } } }
+    all[record].there = false
+    log.append_copy(logged(record | (all[record].used << 48), all[record].parent, 0x8000_0200))
+}
+
+test "sizes stay right however numbers are used again" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let seed: u64 = 7
+        for _ in 0..150u64 {
+            // The drive at the time of the scan: folders 20 to 27, files 28 to 39, and free numbers up to 60.
+            let all: Vec<Made> = []
+            for _ in 0..60u64 { all.push(Made {}) }
+            let p = IndexPart {}
+            feed_index(mut p, 5, record(0, true, 5, ".", 0))
+            for k in 20..40u64 {
+                let folder = k < 28
+                let parent = if k < 22 { 5 } else { 20 + roll(mut seed, std.num.min(k - 20, 8)) }
+                all[k] = Made { there: true, folder, parent, units: if folder { 0 } else { 1 + roll(mut seed, 50) } }
+                feed_index(mut p, k, record(0, folder, parent, made_name(k, all[k]), all[k].units * 4096))
+            }
+            let l = in_memory(build_index([move p], 64, 'C'))
+            for _ in 0..3u64 {
+                let log: Vec<u8> = []
+                for _ in 0..5 + roll(mut seed, 60) {
+                    let k = 20 + roll(mut seed, 40)
+                    let to = 20 + roll(mut seed, 40)
+                    let parent = if all[to].there && all[to].folder { to } else { 5 }
+                    if !all[k].there {
+                        all[k] = Made { there: true, folder: roll(mut seed, 3) == 0, parent, units: 1 + roll(mut seed, 50), used: all[k].used + 1 }
+                        log.append_copy(logged(k | (all[k].used << 48), parent, 0x102))
+                    } else if roll(mut seed, 3) == 0 {
+                        // Folders move to the top only, so that none ends up in itself.
+                        all[k].parent = if all[k].folder { 5 } else { parent }
+                        log.append_copy(logged(k | (all[k].used << 48), all[k].parent, 0x2000))
+                    } else if all[k].folder || roll(mut seed, 2) == 0 {
+                        unmake(mut all, k, mut log)
+                    } else {
+                        all[k].units = 1 + roll(mut seed, 50)
+                        log.append_copy(logged(k | (all[k].used << 48), all[k].parent, 2))
+                    }
+                }
+                // It is read in two parts, and Windows tells about a file as it is by then.
+                let cut = 64 * roll(mut seed, log.len() / 64 + 1)
+                for half in [log.view_of()[0..cut].to_vec(), log.view_of()[cut..log.len()].to_vec()] {
+                    let waiting: Vec<Waiting> = []
+                    let at: Map<u32, u64> = Map.new()
+                    read_changes(half, mut waiting, mut at)
+                    let batch: Vec<(Waiting, Looked)> = []
+                    for w in waiting {
+                        let k = record_of(w.id).to_u64()
+                        let here = w.reasons & 0x200 == 0 && all[k].there && all[k].used == w.id >> 48
+                        batch.push((w, if here { seen(made_name(k, all[k]), all[k].folder, all[k].units.to_u32()) } else { Looked.Gone }))
+                    }
+                    take_all(mut l, batch)
+                }
+                assert l.total() == made_size(all, 5) * 4096
+                for k in 20..60u64 {
+                    if all[k].there && all[k].folder { assert l.folder_size(k.to_u32(), made_name(k, all[k])) == .Some(made_size(all, k) * 4096) }
+                }
+            }
+        }
     }
 }
 
 test "what the user may not see stays unknown" {
     provide { std.sys.Host, Win } {
         let l = small_live()
-        l.apply(Waiting { id: 60, parent: 50, reasons: 0x100 }, .Closed)
+        apply(mut l, Waiting { id: 60, parent: 50, reasons: 0x100 }, .Closed)
         assert !l.knows(60)
-        l.apply(Waiting { id: 53, parent: 50, reasons: 2 }, .Closed)
+        apply(mut l, Waiting { id: 53, parent: 50, reasons: 2 }, .Closed)
         assert l.total() == 65536 && !l.knows(53)
         // New things in a hidden folder stay out of a search, unless asked for.
-        l.apply(Waiting { id: 60, parent: 5, reasons: 0x100 }, .Found(FileNow { name: "secret", folder: true, hidden: true, units: 0, changed: 0, links: 1 }))
-        l.apply(Waiting { id: 61, parent: 60, reasons: 0x100 }, seen("plan.txt", false, 1))
+        apply(mut l, Waiting { id: 60, parent: 5, reasons: 0x100 }, .Found(FileNow { name: "secret", folder: true, hidden: true, units: 0, changed: 0, links: 1 }))
+        apply(mut l, Waiting { id: 61, parent: 60, reasons: 0x100 }, seen("plan.txt", false, 1))
         assert live_names(mut l, "plan").is_empty()
         assert l.search(search_words("plan"), true).len() == 1
     }
@@ -1046,8 +1156,8 @@ test "results are sorted among all there are, not only the best" {
 test "what changed since the scan takes its place among sorted results" {
     provide { std.sys.Host, Win } {
         let l = small_live()
-        l.apply(Waiting { id: 60, parent: 50, reasons: 0x100 }, seen("Film ten 10.mkv", false, 10))
-        l.apply(Waiting { id: 61, parent: 50, reasons: 0x100 }, seen("film ten 9.mkv", false, 3))
+        apply(mut l, Waiting { id: 60, parent: 50, reasons: 0x100 }, seen("Film ten 10.mkv", false, 10))
+        apply(mut l, Waiting { id: 61, parent: 50, reasons: 0x100 }, seen("film ten 9.mkv", false, 3))
         for reversed in [false, true] {
             let rank = Rank { by: .Some(.Name), reversed }
             let hits = l.search(search_words("film"), true, rank)

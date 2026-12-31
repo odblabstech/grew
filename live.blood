@@ -159,6 +159,11 @@ pub struct Live {
     mark: JournalMark = JournalMark {}
     waiting: Vec<Waiting> = []
     done: u64 = 0
+    /// What Windows said about those looked at, until they are taken in, and how many were.
+    looks: Vec<Option<FileNow>> = []
+    taken: u64 = 0
+    /// Which of them are folders, by number.
+    folders: Map<u32, u64> = Map.new()
     items: Map<u32, LiveItem> = Map.new()
     /// How much bigger each folder is than in the index, in units.
     delta: Map<u32, i64> = Map.new()
@@ -214,9 +219,12 @@ pub fn Live.slim(mut l: Live) { l.pages.held = Map.new() }
 
 /// Reads what is new in the log. Many changes to one file become one.
 pub fn Live.poll(mut l: Live) -> Poll needs { Win } {
-    if l.done < l.waiting.len() { return .News }
+    if l.taken < l.waiting.len() { return .News }
     l.waiting.clear()
+    l.looks.clear()
+    l.folders = Map.new()
     l.done = 0
+    l.taken = 0
     let at: Map<u32, u64> = Map.new()
     let ask = Vec.filled<u8>(40, 0)
     let out: Vec<u8> = []
@@ -269,6 +277,9 @@ pub fn read_changes(b: [u8], mut waiting: Vec<Waiting>, mut at: Map<u32, u64>) {
 pub fn record_of(id: u64) -> u32 { (id & RECORD_MASK).to_u32() }
 
 /// Looks at what is waiting for up to `ns`. True when all is done.
+///
+/// Windows gives the numbers of deleted files to new ones, and the log's records are joined, so their order says
+/// little. That is why everything old goes first, and what is new comes after it, each folder before what is in it.
 pub fn Live.catch_up(mut l: Live, ns: u64) -> bool needs { Win } {
     let start = std.perf.now_ns()
     let buf = Vec.filled<u8>(65_600, 0)
@@ -277,15 +288,21 @@ pub fn Live.catch_up(mut l: Live, ns: u64) -> bool needs { Win } {
         l.done += 1
         if l.current {
             let looked = if w.reasons & DELETED != 0 { Looked.Gone } else { look_at(l.volume, w.id, mut buf) }
-            l.apply(w, looked)
+            l.clear_out(w, looked)
         } else {
             let _ = l.touched.insert(w.parent)
             let _ = l.touched.insert(record_of(w.id))
             l.folders_changed = true
+            l.looks.push(.None)
         }
-        if l.done % 16 == 0 && std.perf.now_ns() - start > ns { break }
+        if l.done % 16 == 0 && std.perf.now_ns() - start > ns { return false }
     }
-    l.done >= l.waiting.len()
+    while l.taken < l.waiting.len() {
+        l.take_in(l.taken, 0)
+        l.taken += 1
+        if l.taken % 64 == 0 && std.perf.now_ns() - start > ns { break }
+    }
+    l.taken >= l.waiting.len()
 }
 
 /// Asks Windows about a file by its number.
@@ -352,66 +369,87 @@ priv fn Live.grow(mut l: Live, folder: u32, by: i64) needs { Win } {
     for _ in 0..DEEPEST {
         l.delta.insert(at, (l.delta.lookup(at) ?? 0) + by)
         if at.to_u64() == ROOT_RECORD { break }
-        // A folder that is gone was taken off those above it already, and one still to come will be
-        // added with all it holds.
+        // A folder that is gone was taken off those above it already, and one on its way to another place
+        // will be added there with all it holds.
         let spot = l.spot(at)
-        if !spot.there { break }
+        if !spot.there || !spot.folder { break }
         at = spot.parent
     }
 }
 
-/// Takes in one change.
-pub fn Live.apply(mut l: Live, w: Waiting, looked: Looked) needs { Win } {
+/// The first half of a change: takes away what isn't there any more, or not in that place. What was found is
+/// kept for `take_in`.
+pub fn Live.clear_out(mut l: Live, w: Waiting, looked: Looked) needs { Win } {
     let record = record_of(w.id)
-    if record.to_u64() == ROOT_RECORD { return }
     let old = l.spot(record)
     let fresh = w.reasons & CREATED != 0
-    match looked {
+    let look: Option<FileNow> = match looked {
+        // Nothing can be said about it, except that a new file isn't the old one.
         .Closed => {
-            // Nothing can be said about it, except that a new file isn't the old one.
             if fresh && old.there { l.remove(record, old) }
+            .None
         }
-        .Gone => { if old.there { l.remove(record, old) } }
-        .Found(look) => {
-            let moved = !old.there || fresh || w.reasons & RENAMED != 0
-            let parent = if moved { w.parent } else { old.parent }
-            // A file with several names may be reported by any of them.
-            let name = if moved || look.links <= 1 { look.name.clone() } else { l.name(record) }
-            // A new folder can get the number of a deleted one, but not what was in it. The same name in
-            // the same place is no new folder: the scan saw it just after it was made.
-            let replaced = old.folder != look.folder
-                || (look.folder && (old.parent != w.parent || l.name(record) != look.name))
-            if old.there && fresh && replaced { l.remove(record, old) }
-            let size = if look.folder { l.units(record, Spot { folder: true, ..old }) } else { look.units.to_i64() }
-            let was = l.spot(record)
-            if was.there {
-                let before = l.units(record, was)
-                if was.parent == parent {
-                    l.grow(parent, size - before)
-                } else {
-                    l.grow(was.parent, -before)
-                }
-            }
-            let _ = l.touched.insert(record)
-            let _ = l.touched.insert(parent)
-            // Another name of the same file can be in another folder.
-            let _ = l.touched.insert(w.parent)
-            if look.folder && was.there && (was.parent != parent || l.name(record) != name) { l.paths_changed = true }
-            if old.there { let _ = l.touched.insert(old.parent) }
-            l.folders_changed = l.folders_changed || look.folder
-            l.items.insert(record, LiveItem {
-                parent, name: move name, folder: look.folder, hidden: look.hidden, gone: false
-                units: look.units, changed: look.changed
-            })
-            if !was.there || was.parent != parent { l.grow(parent, size) }
+        .Gone => {
+            if old.there { l.remove(record, old) }
+            .None
         }
+        .Found(look) => .Some(look.clone())
     }
+    if look is .Some(f) && record.to_u64() != ROOT_RECORD {
+        // A new folder can get the number of a deleted one, but not what was in it. The same name in
+        // the same place is no new folder: the scan saw it just after it was made.
+        let replaced = old.folder != f.folder || (f.folder && (old.parent != w.parent || l.name(record) != f.name))
+        if fresh && old.there && replaced {
+            l.remove(record, old)
+        } else if old.there && old.parent != w.parent && (fresh || w.reasons & RENAMED != 0) {
+            // On its way to another folder, with all that is in it.
+            l.grow(old.parent, -l.units(record, old))
+            let _ = l.touched.insert(old.parent)
+            if f.folder { l.paths_changed = true }
+            l.items.insert(record, LiveItem {
+                parent: old.parent, name: "", folder: old.folder, hidden: old.hidden, gone: true, units: 0, changed: 0
+            })
+        }
+        if f.folder { l.folders.insert(record, l.looks.len()) }
+        l.looks.push(look.clone())
+    } else {
+        l.looks.push(.None)
+    }
+}
+
+/// The second half: puts number `i` of those waiting in its place, and first the folder it is in.
+pub fn Live.take_in(mut l: Live, i: u64, depth: u64) needs { Win } {
+    let .Some(look) = l.looks[i].clone() else { return }
+    l.looks[i] = .None
+    let w = l.waiting[i]
+    if depth < DEEPEST && l.folders.lookup(w.parent) is .Some(above) { l.take_in(above, depth + 1) }
+    let record = record_of(w.id)
+    let old = l.spot(record)
+    let moved = !old.there || w.reasons & (CREATED | RENAMED) != 0
+    let parent = if moved { w.parent } else { old.parent }
+    // A file with several names may be reported by any of them.
+    let name = if moved || look.links <= 1 { look.name.clone() } else { l.name(record) }
+    // A new folder is empty, also when things have left the one that had its number.
+    if look.folder && !old.there && w.reasons & CREATED != 0 { l.delta.insert(record, -l.base(record)) }
+    let size = if look.folder { l.units(record, Spot { folder: true, ..old }) } else { look.units.to_i64() }
+    let by = if old.there { size - l.units(record, old) } else { size }
+    let _ = l.touched.insert(record)
+    let _ = l.touched.insert(parent)
+    // Another name of the same file can be in another folder.
+    let _ = l.touched.insert(w.parent)
+    if look.folder && old.there && l.name(record) != name { l.paths_changed = true }
+    l.folders_changed = l.folders_changed || look.folder
+    l.items.insert(record, LiveItem {
+        parent, name: move name, folder: look.folder, hidden: look.hidden, gone: false
+        units: look.units, changed: look.changed
+    })
+    l.grow(parent, by)
 }
 
 priv fn Live.remove(mut l: Live, record: u32, old: Spot) needs { Win } {
     l.grow(old.parent, -l.units(record, old))
     // Nothing is left of it, whatever the index says.
-    if old.folder { l.delta.insert(record, -l.base(record)) }
+    l.delta.insert(record, -l.base(record))
     let _ = l.touched.insert(record)
     let _ = l.touched.insert(old.parent)
     l.folders_changed = l.folders_changed || old.folder
@@ -419,7 +457,6 @@ priv fn Live.remove(mut l: Live, record: u32, old: Spot) needs { Win } {
         parent: old.parent, name: "", folder: old.folder, hidden: old.hidden, gone: true, units: 0, changed: 0
     })
 }
-
 pub fn Live.name(mut l: Live, record: u32) -> str needs { Win } {
     if l.items.get_view(record) is .Some(it) { return it.name.clone() }
     if record.to_u64() >= l.records() { return "" }
