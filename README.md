@@ -5,7 +5,7 @@
 # Grew
 
 **The featherweight file explorer for Windows.**<br>
-It finds any file as you type, and knows what is eating your disk.
+It finds any file as you type, copies thousands in seconds, and knows what is eating your disk.
 
 [**Download**](https://github.com/odblabstech/grew/releases/latest) ·
 [Guide](docs/guide.md) ·
@@ -15,9 +15,9 @@ It finds any file as you type, and knows what is eating your disk.
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-dc1f3a?style=flat-square)](https://github.com/anomalyco/blood)
 [![MIT license](https://img.shields.io/badge/license-MIT-27272a?style=flat-square)](LICENSE)
 
-<p><img src="docs/browse.png" width="880" alt="Grew's window: a folder with its files, newest first, and a preview of the picked photo"></p>
+<p><img src="docs/icons.png" width="880" alt="Grew's window: a folder of photos shown as large pictures, with favourite folders on the left"></p>
 
-<p><img src="docs/numbers.svg" width="880" alt="2.9 MB: the whole app in one file. 0.04 s: from a letter to its results. 43 MB of memory. 0% processor when idle."></p>
+<p><img src="docs/numbers.svg" width="880" alt="3.1 MB: the whole app in one file. 0.04 s: from a letter to its results. 43 MB of memory. 0% processor when idle."></p>
 
 </div>
 
@@ -25,14 +25,49 @@ It finds any file as you type, and knows what is eating your disk.
 > Grew is new, so expect rough edges and keep a backup of what matters to you.
 > So far it has only been tested on one Windows 11 PC.
 
+**New in 0.2:** [sorted search results](#finds-any-file-as-you-type) ·
+[folders as pictures](#shows-your-files-not-only-their-names) ·
+[big preview with Space](#shows-your-files-not-only-their-names) ·
+[tabs and the drawer](#collect-first-drop-once) ·
+[much faster copying](#copies-thousands-of-files-in-seconds) ·
+[favourites and typing to a name](#and-the-rest)
+
 ## What it does
 
 ### Finds any file as you type
 
-Every letter searches all the names on C:, not only the open folder. Sort what it finds by name, date or size: the
-newest PDF on the whole drive is one click away.
+Every letter searches all the names on C:, not only the open folder. Then sort what it found: click **Changed**, and
+the newest report on the whole drive is at the top.
 
-<p><img src="docs/search.png" width="880" alt="Search results for two words, with the folder and size of each"></p>
+<p><img src="docs/search.png" width="880" alt="Search results for the word report from all over the drive, the newest first, with the folder, date and size of each"></p>
+
+### Shows your files, not only their names
+
+Turn any folder into icons, with real pictures of your photos, videos and PDFs. **Ctrl+wheel** makes them larger or smaller.
+
+Press **Space** to see a file large without opening it, and the arrow keys for the next one. It works for photos, PDFs,
+text and code.
+
+<p><img src="docs/big.png" width="880" alt="A photo shown large over the window, with buttons for the file before and the next one"></p>
+
+Or keep the preview next to the list while you look through a folder:
+
+<p><img src="docs/browse.png" width="880" alt="A folder as a list, newest first, and a preview of the picked photo on the right"></p>
+
+### Collect first, drop once
+
+Need three photos from one folder and a report from another? Open both as **tabs**, and keep what you pick in the
+**drawer** at the bottom, with **Ctrl+K** or by dragging. Then go where it all belongs and drag everything out together.
+Until then your files stay where they are.
+
+<p><img src="docs/drawer.png" width="880" alt="Two tabs, and below the folder a drawer with five files from two folders"></p>
+
+### Copies thousands of files in seconds
+
+A folder with 10,000 files is copied about ten times faster than Windows does it. If something is there already, Grew
+asks once, with one list for everything. **Ctrl+Z** takes a copy or a move back.
+
+<p><img src="docs/copy.svg" width="880" alt="Copying a folder with 10,000 files, 771 MB. Grew: 2.9 seconds. Windows: 31 seconds."></p>
 
 ### Shows what grew
 
@@ -41,16 +76,13 @@ By week, month or year, and what was freed too.
 
 <p><img src="docs/what-grew.png" width="880" alt="A bar for each day of the week, and a list of the apps and folders that added or freed space"></p>
 
-### And does what a file explorer should
+### And the rest
 
 - **Folder sizes**, right in the list. They keep up by themselves.
-- **Preview** of pictures, text, code, videos and PDFs next to the list, and large with the space bar.
-- **List or icons** in four sizes, with pictures of your photos, videos and PDFs.
-- **Tabs** for several folders in one window.
-- **A drawer** at the bottom to collect files from different folders and searches, and drag them out together where you need them.
 - **Favourites:** a star puts any folder at the top of the sidebar.
+- **Typing** a name in a folder goes straight to it.
 - **Copy, move, rename and delete** to the Recycle Bin, by key, menu or dragging, also to and from Windows Explorer.
-- **Undo** with Ctrl+Z.
+- **Drives** show up in the sidebar when you plug them in.
 - **Largest files** on the whole drive.
 - **Leaves Windows alone:** it changes nothing in `C:\Windows`, `C:\Program Files` and `C:\ProgramData`.
 
@@ -67,6 +99,9 @@ By week, month or year, and what was freed too.
 | Scan the whole drive, 2.1 million files | 3 to 4 seconds |
 | The same without administrator permission | 9 to 11 seconds |
 | Notice a changed file | within about 2 seconds |
+| Find and sort 2 million names | about 0.02 seconds |
+| Copy 10,000 files, 771 MB | 2.9 seconds (Windows: 31) |
+| Move 3,000 picked files on the same drive | 1 second (Windows: 14) |
 | Search index on disk | 93 MB |
 
 <details>
@@ -80,6 +115,10 @@ holds 2.1 million files. It is one PC, so yours will give other numbers.
 - **Search:** the time from a letter arriving at the window until it answers again with the results drawn. The
   middle one of 39 letters took 40 ms, the fastest 30 and the slowest 117. File Explorer searched C: for `package.json`; after
   420 seconds it was still finding more, and we stopped.
+- **Sorting:** the search itself, without drawing, for all 2.07 million names with an "e": 15 ms by size, 18 by date
+  and 24 by name.
+- **Copying and moving:** the middle one of three rounds, against the engine of Windows that Explorer uses too. How much
+  faster it is depends on the drive and on how many files there are. One large file takes as long as in Windows.
 - **Memory:** the "Memory" column of Task Manager, a few seconds after opening. All programs ran without
   administrator rights. TreeSize Free 4.8.1 and WizTree 4.35 do a different job than Grew, so this is about
   size, not about which one is better.
@@ -98,7 +137,7 @@ holds 2.1 million files. It is one PC, so yours will give other numbers.
 
 It needs 64-bit Windows 10 or 11 and a processor with AVX2, which most made since about 2013 have.
 
-Handy keys: **Ctrl+F** search, **Space** big preview, **Backspace** back, **Ctrl+T** new tab, **Ctrl+K** keep in the drawer, **Alt+P** preview, **Ctrl+wheel** icons and their size, **Ctrl+H** hidden files. The [guide](docs/guide.md) has them all.
+Handy keys: **Ctrl+F** search, **Space** big preview, **Alt+I** icons or list, **Ctrl+wheel** icon size, **Backspace** back, **Ctrl+T** new tab, **Ctrl+K** keep in the drawer, **Alt+P** preview, **Ctrl+H** hidden files. The [guide](docs/guide.md) has them all.
 
 ## Permission and privacy
 
