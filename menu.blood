@@ -14,7 +14,7 @@ priv const LIST_MARGIN: f32 = 18.0
 pub enum Choice {
     Open, OpenWith, Reveal, Explorer, Cut, Copy, Paste, Rename, Delete
     NewFolder, Undo, Icons, Hidden, Reload, CopyPath, Properties
-    Favourite, NewTab
+    Favourite, NewTab, Keep
     /// For a folder of the sidebar: open it, and move it up or down among the favourites.
     Visit, Higher, Lower
 }
@@ -106,6 +106,7 @@ pub fn menu_items(s: State, on_line: bool) -> Vec<MenuItem> {
     if change {
         out.push(MenuItem { choice: .Cut, label: "Cut", key: "Ctrl+X", icon: CUT_ICON, group: true })
         out.push(MenuItem { choice: .Copy, label: "Copy", key: "Ctrl+C", icon: "doc.on.doc" })
+        out.push(MenuItem { choice: .Keep, label: "Keep in the drawer", key: "Ctrl+K", icon: DRAWER_ICON })
         if n == 1 { out.push(MenuItem { choice: .Rename, label: "Rename", key: "F2", icon: RENAME_ICON }) }
         out.push(MenuItem { choice: .Delete, label: "Delete", key: "Del", icon: "trash" })
     }

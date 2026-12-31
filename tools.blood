@@ -151,6 +151,8 @@ priv fn draw_tools(s: State, l: Look, mut v: ui.View<Msg>) {
             let last = if s.steps.is_empty() { "Undo" } else { undo_label(s.steps[s.steps.len() - 1].did) }
             tool(s, l, mut v, "undo", Tool { label: last, key: "Ctrl+Z", icon: "arrow.uturn.backward", off: !free || s.steps.is_empty() }, .Undo)
             split(mut v, l, "c")
+            let over = s.drag.over && s.drag.target == .Drawer
+            tool(s, l, mut v, "drawer", Tool { label: if s.drawer.open { "Hide the drawer" } else { "Show the drawer" }, key: "Alt+K", icon: DRAWER_ICON, lit: .Some(s.drawer.open || over), ink: if over { .Some(l.t.accent) } else { .None } }, .ShowDrawer)
         }
         tool(s, l, mut v, "hidden", Tool { label: if s.show_hidden { "Hide hidden files" } else { "Show hidden files" }, key: "Ctrl+H", icon: "eye", lit: .Some(s.show_hidden) }, .Hidden)
         // Results and large files stay lines, which say where each thing is.

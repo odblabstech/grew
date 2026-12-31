@@ -83,6 +83,8 @@ pub enum Msg {
     Jump(u32)
     /// Tabs by their place in the row: a new one, one with this folder that stays behind, and the thing in the list that the middle button hit.
     NewTab, OpenTab(str), MiddleClick(f32, f32, ui.Rect), PickTab(u64), CloseTab(u64), ReopenTab, StepTab(bool), ShiftTab(u64, u64)
+    /// The drawer: puts what is picked in it, shows or hides it, copies (or with true moves) all of it here, and takes one or all out.
+    Keep, ShowDrawer, EmptyDrawer(bool), LetOut(u64), ClearDrawer, ShowKept(u64), ScrollDrawer(i64, u64)
 }
 
 @derive(Copy)
@@ -111,6 +113,7 @@ pub struct State {
     back: Vec<str> = []
     ahead: Vec<str> = []
     pages: TabRow = TabRow {}
+    drawer: Drawer = Drawer {}
     /// Windows doesn't let the user open this folder.
     closed: bool = false
     tab: Tab = .Browse
@@ -913,6 +916,7 @@ pub fn State.pick_again(mut s: State, picked: Map<str, bool>, last: str, anchor:
 pub fn State.went(mut s: State, trips: Vec<Trip>) needs { Win, std.sys.Fs } {
     s.move_favourites(trips)
     s.move_pages(trips)
+    s.move_kept(trips)
 }
 
 /// Scans without being asked when only that helps. It needs the permission, so Windows never asks.
@@ -1010,7 +1014,8 @@ pub fn State.put(mut s: State, clip: Clip, move folder: str) needs { Win, Writer
     if !s.problem.is_empty() { return }
     s.work = if clip.cut { .Move } else { .Copy }
     s.before = Map.new()
-    if folder == s.place { for t in read_folder(folder, true) ?? [] { s.before.insert(t.name.clone(), true) } }
+    // Also when it isn't open now: a tab or a click may open it before this is done.
+    for t in read_folder(folder, true) ?? [] { s.before.insert(t.name.clone(), true) }
     s.pasting_in = move folder
     s.working_on = clip.paths.clone()
 }
@@ -1076,7 +1081,7 @@ pub fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writ
         s.drag.keys = h.keys
         s.drag.work = work
         s.drag.why = move why
-        answer_drag(work, s.drag.folder)
+        answer_drag(if target == .Drawer && !s.drag.load.paths.is_empty() { .Copy } else { work }, s.drag.folder)
     }
     if h.phase != 2 { return }
     s.drag.over = false
@@ -1085,6 +1090,10 @@ pub fn State.follow_drag(mut s: State, h: Hover, areas: Areas) needs { Win, Writ
     s.question = .Nothing
     s.menu = Menu {}
     s.done = ""
+    if s.drag.target == .Drawer {
+        s.keep(s.drag.load.paths)
+        return
+    }
     if s.drag.work == .Nothing { return }
     s.put(Clip { paths: s.drag.load.paths.clone(), cut: s.drag.work == .Move, dropped: true }, s.drag.folder.clone())
 }
@@ -1284,6 +1293,7 @@ priv fn State.end_copy(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Cl
     s.menu = Menu {}
     c.tidy_up()
     if c.work != .Copy { s.went(c.made) }
+    s.tidy_drawer(false)
     if c.work == .PutBack {
         let left: u64 = 0
         for p in c.roots { if is_there(p) { left += 1 } }
@@ -1331,6 +1341,7 @@ pub fn State.check_work(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.C
         if d == .Move { s.went(story) }
         s.remember(d, move story)
     }
+    s.tidy_drawer(work == .Delete)
     s.tell(work, end, paths)
     s.known = Map.new()
     if work == .Uncopy && !s.back_after.is_empty() {
@@ -1495,6 +1506,7 @@ priv fn State.chosen(s: State, choice: Choice, about: str) -> Msg {
         .OpenWith => .OpenWith
         .Reveal => .Reveal(s.picked ?? 0)
         .Explorer => .Explorer
+        .Keep => .Keep
         .Cut => .Cut
         .Copy => .Copy
         .Paste => .Paste
@@ -1523,7 +1535,7 @@ priv fn keeps_menu(msg: Msg) -> bool {
 priv fn keeps_question(msg: Msg) -> bool {
     match msg {
         .Typed | .Yes | .No | .Tick | .Recheck | .Ask => true
-        .Wheel | .Zoom | .Fit | .Drop | .LetGo | .StopDrag | .PreviewWheel | .SideWheel | .Point | .HintDue | .PointAway => true
+        .Wheel | .Zoom | .Fit | .Drop | .LetGo | .StopDrag | .PreviewWheel | .SideWheel | .ScrollDrawer | .Point | .HintDue | .PointAway => true
         _ => false
     }
 }
@@ -1572,6 +1584,19 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
         .ReopenTab => s.reopen_page()
         .StepTab(on) => s.step_page(on)
         .ShiftTab(from, to) => s.pages.shift(from, to)
+        .Keep => if s.anywhere() || s.tab == .Browse { s.keep(s.picked_paths()) }
+        .ShowDrawer => s.drawer.open = !s.drawer.open
+        .EmptyDrawer(cut) => s.empty_drawer(cut)
+        .LetOut(i) => s.let_out(i)
+        .ClearDrawer => s.drawer = Drawer { open: true }
+        .ShowKept(i) => {
+            if i >= s.drawer.kept.len() { return }
+            let path = s.drawer.kept[i].path.clone()
+            s.go(folder_of(path))
+            s.pick_name(name_of(path))
+            s.rest()
+        }
+        .ScrollDrawer(by, fit) => s.scroll_drawer(by, fit)
         .AskDelete => {
             let paths = s.to_change()
             if paths.is_empty() { return }
@@ -2037,6 +2062,7 @@ priv fn find_areas(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State) -> Areas {
             out.side.push(if end > top { ui.Rect.new(r.x, top, r.w, end - top) } else { none })
         }
         if s.pages.all.len() > 1 { for i in 0..s.pages.all.len() { out.tabs.push(w.session.scene.rect_of(tab_box(s, i)) ?? none) } }
+        for id in [drawer_box(), drawer_tool()] { if w.session.scene.rect_of(id) is .Some(at) { out.drawer.push(at) } }
         for i in 0..s.place.split("\\").len() { out.crumbs.push(w.session.scene.rect_of(main.child("head").child("path").child("crumbs").index(i)) ?? none) }
     }
     move out

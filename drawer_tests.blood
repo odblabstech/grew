@@ -1,0 +1,200 @@
+/// The drawer: collecting, copying and moving out of it, and what it does when things change meanwhile. Files
+/// change only in folders made for the test.
+namespace grew
+
+/// A folder with `one\c.txt`, `one\sub\d.txt`, `two\c.txt`, `two\e.txt` and an empty `three`.
+priv fn make_drawer(dir: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    for f in ["one\\sub", "two", "three"] { std.sys.Fs.make_dir_all("$dir\\play\\$f")? }
+    for f in [TEST_MARK, "one\\c.txt", "one\\sub\\d.txt", "two\\c.txt", "two\\e.txt"] { std.sys.write_text("$dir\\play\\$f", f)? }
+    let play = test_folder("$dir\\play")
+    let s = State { dir: "$dir\\kept", only_in: play.clone(), place: play.clone(), sort: .Name }
+    act(mut s, .Reload)
+    s
+}
+
+priv fn act(mut s: State, move msg: Msg) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { update(mut s, move msg, mut ui.Cmds.new<Msg>()) }
+
+priv fn State.wait_done(mut s: State) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..800 {
+        s.check_work()
+        if s.work == .Nothing || s.copier.waits() { return }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+/// Picks these in a folder and keeps them.
+priv fn State.collect(mut s: State, folder: str, names: [str]) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    act(mut s, .Go(folder.clone()))
+    for n in names { if s.line_of("$folder\\$n") is .Some(i) { s.things[i].picked = true } }
+    act(mut s, .Keep)
+}
+
+priv fn kept_paths(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.drawer.kept { out.push(k.path.clone()) }
+    move out
+}
+
+test "things from several folders are copied together, and stay in the drawer" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_drawer(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        act(mut s, .Keep)
+        assert !s.drawer.open && s.drawer.kept.is_empty()
+        s.collect("$play\\one", ["c.txt", "sub"])
+        s.collect("$play\\two", ["e.txt"])
+        act(mut s, .Keep)
+        assert kept_paths(s) == ["$play\\one\\sub", "$play\\one\\c.txt", "$play\\two\\e.txt"] && s.drawer.open && s.done == "Already in the drawer."
+        assert s.drawer.kept[0].is_folder && !s.drawer.kept[1].is_folder
+        act(mut s, .Go("$play\\three"))
+        act(mut s, .EmptyDrawer(false))
+        s.wait_done()
+        assert s.problem.is_empty() && is_there("$play\\three\\c.txt") && is_there("$play\\three\\sub\\d.txt") && is_there("$play\\three\\e.txt")
+        assert is_there("$play\\one\\c.txt") && s.drawer.kept.len() == 3 && s.picked_paths().len() == 3
+        act(mut s, .Undo)
+        s.wait_done()
+        assert !is_there("$play\\three\\c.txt") && is_there("$play\\one\\c.txt")
+        // With a taken name it asks, like any other copy.
+        act(mut s, .ClearDrawer)
+        assert s.drawer.kept.is_empty() && is_there("$play\\two\\e.txt")
+        s.collect("$play\\one", ["c.txt"])
+        s.collect("$play\\two", ["c.txt"])
+        act(mut s, .Go("$play\\three"))
+        act(mut s, .EmptyDrawer(false))
+        s.wait_done()
+        assert s.copier.stage == .Asking && s.copier.clashes.len() == 1
+        act(mut s, .DecideAll(.Both))
+        act(mut s, .GoOn)
+        s.wait_done()
+        assert s.things.len() == 2
+        // What is here already doesn't get a copy next to it.
+        act(mut s, .Go("$play\\one"))
+        act(mut s, .EmptyDrawer(false))
+        s.wait_done()
+        assert s.copier.stage == .Asking && s.things.len() == 2
+        act(mut s, .LeaveOut)
+        s.wait_done()
+        assert s.things.len() == 2
+    }
+}
+
+test "what is moved out of the drawer leaves it, and what stays behind stays in it" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_drawer(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        s.collect("$play\\one", ["c.txt", "sub"])
+        // This one goes along with its folder.
+        s.collect("$play\\one\\sub", ["d.txt"])
+        s.collect("$play\\two", ["c.txt"])
+        assert s.drawer.kept.len() == 4
+        act(mut s, .Go("$play\\three"))
+        act(mut s, .EmptyDrawer(true))
+        assert s.drawer.leaving
+        s.wait_done()
+        assert s.copier.stage == .Asking
+        act(mut s, .LeaveOut)
+        s.wait_done()
+        assert s.work == .Nothing && !s.drawer.leaving && s.drawer.kept.len() == 1
+        assert is_there(s.drawer.kept[0].path) && is_there("$play\\three\\sub\\d.txt") && !is_there("$play\\one\\sub")
+        // It can't go into itself, and what is here already has nowhere to go.
+        act(mut s, .ClearDrawer)
+        s.collect(play.clone(), ["two"])
+        act(mut s, .EmptyDrawer(true))
+        assert s.work == .Nothing && s.done.contains("already here") && s.drawer.kept.len() == 1
+        act(mut s, .Go("$play\\two"))
+        act(mut s, .EmptyDrawer(false))
+        assert s.work == .Nothing && s.problem.contains("itself")
+        act(mut s, .Show(.Settings))
+        act(mut s, .EmptyDrawer(true))
+        assert s.work == .Nothing && !s.can_empty()
+    }
+}
+
+test "the drawer follows renames, forgets what is deleted, and says what is gone" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_drawer(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        s.collect("$play\\one", ["c.txt"])
+        s.collect("$play\\two", ["c.txt", "e.txt"])
+        act(mut s, .Go(play.clone()))
+        s.pick_only((s.line_of("$play\\one") ?? 99).to_u32())
+        act(mut s, .AskRename)
+        s.typed.set("first")
+        act(mut s, .Yes)
+        assert kept_paths(s)[0] == "$play\\first\\c.txt"
+        s.put(Clip { paths: ["$play\\first"], cut: true, dropped: true }, "$play\\three")
+        s.wait_done()
+        assert kept_paths(s)[0] == "$play\\three\\first\\c.txt" && s.drawer.kept.len() == 3
+        act(mut s, .Go("$play\\two"))
+        s.pick_only((s.line_of("$play\\two\\e.txt") ?? 99).to_u32())
+        act(mut s, .AskDelete)
+        act(mut s, .Yes)
+        s.wait_done()
+        assert kept_paths(s) == ["$play\\three\\first\\c.txt", "$play\\two\\c.txt"]
+        // Another app took it away. Nothing is done with the rest, so it is clear what was left out.
+        std.sys.Fs.remove("$play\\two\\c.txt")?
+        act(mut s, .Go(play.clone()))
+        act(mut s, .EmptyDrawer(false))
+        assert s.work == .Nothing && s.problem.contains("isn't there now") && s.drawer.kept.len() == 2
+        act(mut s, .LetOut(1))
+        assert s.drawer.kept.len() == 1
+        act(mut s, .ShowKept(0))
+        assert s.place == "$play\\three\\first" && s.picked_paths() == ["$play\\three\\first\\c.txt"]
+        act(mut s, .EmptyDrawer(false))
+        assert s.problem.is_empty()
+        s.wait_done()
+    }
+}
+
+test "files are dropped on the drawer, and it scrolls" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_drawer(t.path().replace("/", "\\"))?
+        let play = s.place.clone()
+        let w = ui.Scene.open<Msg>(1024, 1200.0, 700.0)
+        defer w.close()
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+        let icon = w.rect_of(drawer_tool()) ?? ui.Rect.zero()
+        assert icon.w == TOOL && w.rect_of(drawer_box()).is_none()
+        let areas = Areas { list: ui.Rect.new(228.0, 142.0, 700.0, 400.0), drawer: [icon] }
+        s.drag.over = true
+        s.drag.visit = 1
+        s.drag.load = weigh(["$play\\one", "$play\\two\\c.txt"], s.places, s.only_in)
+        s.follow_drag(Hover { phase: 1, x: icon.x + 5.0, y: icon.y + 5.0, visit: 1, dragging: true }, areas)
+        assert s.drag.target == .Drawer && message(s).contains("drawer") && s.drawer.kept.is_empty()
+        s.follow_drag(Hover { phase: 2, x: icon.x + 5.0, y: icon.y + 5.0, visit: 1, dragging: true }, areas)
+        assert s.drawer.kept.len() == 2 && s.drawer.open && s.work == .Nothing && is_there("$play\\two\\c.txt")
+
+        for i in 0..20 {
+            std.sys.write_text("$play\\three\\$i.txt", "x")?
+            s.keep(["$play\\three\\$i.txt"])
+        }
+        // At every width all of it fits, with the buttons.
+        for width in [900.0f32, 1200.0, 1920.0] {
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(2048, width, 700.0)
+            defer w.close()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+            let box = w.rect_of(drawer_box()) ?? ui.Rect.zero()
+            let close = w.rect_of(drawer_box().child("head").child("close")) ?? ui.Rect.zero()
+            let rest = w.rect_of(drawer_box().child("things").child("rest")) ?? ui.Rect.zero()
+            assert box.h == 78.0 && close.w == TOOL && close.right() <= box.right() && rest.w >= 70.0 && rest.right() <= box.right()
+            let last = w.rect_of(ui.key("window").child("root").child("main").child("bar").child("tools").child("preview")) ?? ui.Rect.zero()
+            assert last.w == TOOL && last.right() <= width - 16.0 + 0.5
+        }
+        act(mut s, .ScrollDrawer(100, 5))
+        assert s.drawer.top == 17
+        act(mut s, .ScrollDrawer(-3, 5))
+        assert s.drawer.top == 14
+        act(mut s, .ShowDrawer)
+        assert !s.drawer.open && s.drawer.kept.len() == 22
+    }
+}

@@ -58,6 +58,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         if s.previewing() { draw_preview(s, l, s.picture, mut v) }
                     }
                 }
+                draw_drawer(s, l, mut v)
                 draw_copying(s, l, mut v)
                 draw_status(s, l, mut v)
             }
@@ -77,6 +78,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
     jump_keys(s, mut v)
     tab_keys(s, mut v)
+    drawer_keys(s, mut v)
     v.key(.Backspace, none, .Back)
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Ahead)
@@ -130,6 +132,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 
 /// What dropping the files here would do.
 pub fn drag_text(s: State) -> str {
+    if s.drag.target == .Drawer { return "Keep ${what(s.drag.load.paths)} in the drawer. Nothing moves yet." }
     let name = shorten(name_of(s.drag.folder), 30)
     match s.drag.work {
         .Move => "Move ${what(s.drag.load.paths)} to $name. Hold Ctrl to copy."

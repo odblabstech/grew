@@ -54,7 +54,11 @@ static void label(DWORD effect) {
     told = effect;
     memcpy(told_into, into, sizeof into);
     DROPDESCRIPTION d = { .type = DROPIMAGE_NONE };
-    if (effect == DROPEFFECT_MOVE || effect == DROPEFFECT_COPY) {
+    if (effect == DROPEFFECT_COPY && !into[0]) {
+        // No folder: it goes in the drawer.
+        d.type = DROPIMAGE_LINK;
+        memcpy(d.szMessage, L"Keep in the drawer", sizeof L"Keep in the drawer");
+    } else if (effect == DROPEFFECT_MOVE || effect == DROPEFFECT_COPY) {
         d.type = effect == DROPEFFECT_MOVE ? DROPIMAGE_MOVE : DROPIMAGE_COPY;
         memcpy(d.szMessage, effect == DROPEFFECT_MOVE ? L"Move to %1" : L"Copy to %1", sizeof L"Move to %1");
         memcpy(d.szInsert, into, sizeof into);

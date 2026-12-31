@@ -17,10 +17,10 @@ priv const PULL: f32 = 5.0
 
 /// What the mouse is over during a drag.
 @derive(Copy, Eq)
-pub enum Target { Nowhere, Here, Line(u32), Side(u32), Crumb(u32), Tab(u32) }
+pub enum Target { Nowhere, Here, Line(u32), Side(u32), Crumb(u32), Tab(u32), Drawer }
 
 /// Where things are in the window, in points.
-pub struct Areas { list: ui.Rect = ui.Rect.zero(), side: Vec<ui.Rect> = [], crumbs: Vec<ui.Rect> = [], tabs: Vec<ui.Rect> = [] }
+pub struct Areas { list: ui.Rect = ui.Rect.zero(), side: Vec<ui.Rect> = [], crumbs: Vec<ui.Rect> = [], tabs: Vec<ui.Rect> = [], drawer: Vec<ui.Rect> = [] }
 
 /// The files being dragged, and why they can't be moved, if so.
 pub struct Load { paths: Vec<str> = [], folders: Vec<str> = [], stuck: str = "" }
@@ -120,6 +120,7 @@ pub fn State.target_at(s: State, a: Areas, x: f32, y: f32) -> Target {
     for i in 0..a.side.len() { if a.side[i].contains(x, y) { return .Side(i.to_u32()) } }
     for i in 0..a.crumbs.len() { if a.crumbs[i].contains(x, y) { return .Crumb(i.to_u32()) } }
     for i in 0..a.tabs.len() { if a.tabs[i].contains(x, y) { return .Tab(i.to_u32()) } }
+    for r in a.drawer { if r.contains(x, y) { return .Drawer } }
     if !a.list.contains(x, y) || !(s.anywhere() || s.tab == .Browse) { return .Nowhere }
     if s.thing_at(x - a.list.x, y - a.list.y) is .Some(i) { if s.things[i].is_folder { return .Line(i.to_u32()) } }
     // Results and large files are from all over the drive, so between them there is no folder.
@@ -128,7 +129,7 @@ pub fn State.target_at(s: State, a: Areas, x: f32, y: f32) -> Target {
 
 pub fn State.folder_at(s: State, target: Target) -> str {
     match target {
-        .Nowhere => ""
+        .Nowhere | .Drawer => ""
         .Here => s.place.clone()
         .Line(i) => s.path_of(i.to_u64())
         .Side(i) => {
@@ -166,7 +167,8 @@ pub fn dragged_files() -> Vec<str> needs { Win } {
     split_list(list, need.to_u64())
 }
 
-/// Tells Windows what a drop would do now, for the mouse pointer and the label next to it.
+/// Tells Windows what a drop would do now, for the mouse pointer and the label next to it. A copy to no
+/// folder means the drawer.
 pub fn answer_drag(work: Work, folder: str) needs { Win } {
     let effect = match work { .Copy => COPY_EFFECT, .Move => MOVE_EFFECT, _ => 0 }
     Win.drop_answer(effect, std.sys.utf8_to_utf16_nul(name_of(folder)))
