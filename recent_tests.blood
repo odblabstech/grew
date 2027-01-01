@@ -192,6 +192,16 @@ test "the empty search box shows the last few, for the keys and the mouse" {
     }
 }
 
+/// A click as a hand makes it: the window's loop runs between the press and the release.
+priv fn slow_click(mut w: ui.Scene<Msg>, mut a: Side, r: ui.Rect) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
+        side_send(mut w, mut a, ev)
+        a.s.follow_focus(w.focused(), w.pressed())
+        side_show(mut w, a)
+    }
+}
+
 test "the list below the search box is drawn in the window and can be clicked" {
     provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("grew")?
@@ -202,20 +212,24 @@ test "the list below the search box is drawn in the window and can be clicked" {
         defer w.close()
         side_show(mut w, a)
         let box = w.rect_of(search_field()) ?? ui.Rect.zero()
-        side_click(mut w, mut a, box)
-        assert w.focused() == search_field()
-        a.s.follow_focus(w.focused())
-        side_show(mut w, a)
+        slow_click(mut w, mut a, box)
         let first = w.rect_of(quick_row(0)) ?? ui.Rect.zero()
         assert first.h == QUICK_LINE && first.y > box.bottom() && first.right() <= box.right() + 0.1
-        // A click beside it only closes it.
-        side_click(mut w, mut a, ui.Rect.new(600.0, 660.0, 10.0, 10.0))
-        assert !a.s.quick.open && a.s.place == desk
-        side_click(mut w, mut a, box)
-        a.s.follow_focus(ui.Id.none())
-        a.s.follow_focus(search_field())
+        // One click is enough to type, although the list opened.
+        assert a.s.quick.open && w.focused() == search_field()
+        side_send(mut w, mut a, .Commit { text: "b" })
+        assert a.s.query == "b" && !a.s.quick.open && names_in(a.s.things) == ["b.txt"]
+        recent_do(mut a.s, .Clear)
         side_show(mut w, a)
-        side_click(mut w, mut a, w.rect_of(quick_row(1)) ?? ui.Rect.zero())
+        // A click beside it only closes it: on nothing, in the sidebar, and below the lines.
+        for (x, y) in [(700.0f32, 690.0f32), (100.0f32, 500.0f32), (600.0f32, 600.0f32)] {
+            slow_click(mut w, mut a, box)
+            assert a.s.quick.open && w.focused() == search_field()
+            slow_click(mut w, mut a, ui.Rect.new(x, y, 1.0, 1.0))
+            assert !a.s.quick.open && a.s.place == desk
+        }
+        slow_click(mut w, mut a, box)
+        slow_click(mut w, mut a, w.rect_of(quick_row(1)) ?? ui.Rect.zero())
         assert !a.s.quick.open && a.s.place == "$desk\\work"
         // The line in the sidebar.
         let line = side_folders().child("list").index(0).child("recent").child("line")

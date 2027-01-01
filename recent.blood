@@ -212,8 +212,10 @@ pub fn quick_row(i: u64) -> ui.Id { ui.key("window").child("quick").child("panel
 pub fn State.follow_focus(mut s: State, at: ui.Id, pressed: ui.Id = ui.Id.none()) needs { Win, std.sys.Fs, std.sys.Clock } {
     let there = at == search_field()
     if there && !s.quick.open && s.query.is_empty() && (!s.quick.there || pressed == at) { s.open_quick() }
-    if s.quick.open && !there && at != ui.Id.none() {
-        // A press on a line may take the focus before it is a click.
+    // A press on anything else takes the focus away, also where nothing is. Don't make what is around the box clickable
+    // for this: the library then takes it for a new box, without the focus, and the first letters typed are lost.
+    if s.quick.open && !there {
+        // A press on a line takes the focus before it is a click.
         let mine = false
         for i in 0..s.quick.things.len() { mine = mine || at == quick_row(i) }
         if !mine {

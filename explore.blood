@@ -41,7 +41,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window", ui.Box { h: .Fill }) { mut v =>
         v.row("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
             // A click beside everything ends the typing of a name.
-            if s.is_naming() { v.on_click(.Yes) } else if s.quick.open { v.on_click(.CloseQuick) }
+            if s.is_naming() { v.on_click(.Yes) }
             draw_side(s, l, mut v)
             v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
                 draw_tabs(s, l, mut v)
@@ -535,7 +535,7 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
         v.row("body", ui.Box { h: .Fill }) { mut v =>
             v.col("lines", ui.Box { h: .Fill }) { mut v =>
                 // A click below the lines doesn't get past here.
-                if s.is_naming() { v.on_click(.Yes) } else if s.quick.open { v.on_click(.CloseQuick) }
+                if s.is_naming() { v.on_click(.Yes) }
                 // Only the lines on screen are made, however long the list is.
                 let (first, end) = s.rows_shown()
                 let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * line - s.y, sticky: .None, count: s.rows() }
