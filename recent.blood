@@ -1,32 +1,17 @@
-/// What the user opened last: the Recent view, and the last few below the empty search box. It is made of what Grew
-/// remembers itself and of Windows' own list of recent files, which has those opened in other programs too.
+/// What the user opened last: the Recent view. It is made of what Grew remembers itself and of Windows' own list of
+/// recent files, which has those opened in other programs too.
 namespace grew
 
-/// How many the view shows, and the list below the search box.
+/// How many the view shows.
 priv const MOST_RECENT: u64 = 100
-pub const MOST_QUICK: u64 = 8
 /// Windows keeps hundreds, years back. Only the newest are looked into.
 priv const MOST_LINKS: u64 = 150
 priv const FIXED_DRIVE: u32 = 3
 /// Windows' number for the folder with that list.
 pub const RECENT_FOLDER: i32 = 8
 
-pub const QUICK_WIDTH: f32 = 400.0
-pub const QUICK_LINE: f32 = 42.0
-priv const QUICK_LETTERS: u64 = 46
-
 /// Where a shortcut in Windows' list leads, or empty when that isn't a file, and the date of the shortcut.
 pub struct Link { stamp: u32, path: str }
-
-/// The list below the search box.
-pub struct Quick {
-    open: bool = false
-    things: Vec<Thing> = []
-    /// The one chosen with the arrow keys.
-    at: Option<u64> = .None
-    /// The search box has the focus.
-    there: bool = false
-}
 
 /// A path, when it was opened, and whether only Windows says so.
 priv struct Opened { path: str, at: u64, by_windows: bool }
@@ -134,8 +119,8 @@ pub fn opened_text(at: u64, now: u64) -> str needs { std.sys.Clock } {
     move text
 }
 
-/// What was opened last and is still there, the latest first. With `quick` no drive is asked that may be asleep.
-pub fn State.lately(mut s: State, most: u64, quick: bool) -> Vec<Thing> needs { Win, std.sys.Fs, std.sys.Clock } {
+/// What was opened last and is still there, the latest first.
+pub fn State.lately(mut s: State, most: u64) -> Vec<Thing> needs { Win, std.sys.Fs, std.sys.Clock } {
     let out: Vec<Thing> = []
     if !s.learns { return move out }
     s.look_at_used()
@@ -147,8 +132,6 @@ pub fn State.lately(mut s: State, most: u64, quick: bool) -> Vec<Thing> needs { 
     let seen: Set<str> = Set.new()
     // Windows also lists the folder of each file, which says nothing. Grew's own folders are those the user went to.
     let only_windows: Set<str> = Set.new()
-    // There is no need to go where the user is.
-    if quick && s.tab == .Browse { let _ = seen.insert(s.place.lower()) }
     let fixed: Map<str, bool> = Map.new()
     for o in all {
         if out.len() == most { break }
@@ -157,7 +140,6 @@ pub fn State.lately(mut s: State, most: u64, quick: bool) -> Vec<Thing> needs { 
         let drive = drive_of(o.path)
         if drive.is_empty() || folder_of(o.path).is_empty() { continue }
         if drive != DRIVE && drive != here {
-            if quick { continue }
             if fixed.lookup(drive).is_none() { fixed.insert(drive.clone(), Win.drive_type(std.sys.utf8_to_utf16_nul("$drive\\")) == FIXED_DRIVE) }
             if !(fixed.lookup(drive) ?? false) { continue }
         }
@@ -176,92 +158,4 @@ pub fn State.lately(mut s: State, most: u64, quick: bool) -> Vec<Thing> needs { 
 }
 
 /// Fills the Recent view.
-pub fn State.list_recent(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } { s.things = s.lately(MOST_RECENT, false) }
-
-// ---- Below the search box
-
-/// Shows the last few, if there are any.
-pub fn State.open_quick(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } {
-    s.quick.things = s.lately(MOST_QUICK, true)
-    s.quick.open = !s.quick.things.is_empty()
-    s.quick.at = .None
-    s.news = true
-}
-
-pub fn State.close_quick(mut s: State) {
-    s.quick.open = false
-    s.quick.things = []
-    s.quick.at = .None
-}
-
-/// Moves the highlight, around the ends too.
-pub fn Quick.step(mut q: Quick, down: bool) {
-    let n = q.things.len()
-    if n == 0 { return }
-    q.at = .Some(match q.at {
-        .None => if down { 0 } else { n - 1 }
-        .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n }
-    })
-}
-
-/// Where the search box is drawn, and a line of the list below it.
-pub fn search_field() -> ui.Id { ui.key("window").child("root").child("main").child("head").child("find").child("search") }
-pub fn quick_row(i: u64) -> ui.Id { ui.key("window").child("quick").child("panel").index(i) }
-
-/// Opens the list when the empty search box gets the focus or is pressed, and closes it when something else gets it.
-pub fn State.follow_focus(mut s: State, at: ui.Id, pressed: ui.Id = ui.Id.none()) needs { Win, std.sys.Fs, std.sys.Clock } {
-    let there = at == search_field()
-    if there && !s.quick.open && s.query.is_empty() && (!s.quick.there || pressed == at) { s.open_quick() }
-    // A press on anything else takes the focus away, also where nothing is. Don't make what is around the box clickable
-    // for this: the library then takes it for a new box, without the focus, and the first letters typed are lost.
-    if s.quick.open && !there {
-        // A press on a line takes the focus before it is a click.
-        let mine = false
-        for i in 0..s.quick.things.len() { mine = mine || at == quick_row(i) }
-        if !mine {
-            s.close_quick()
-            s.news = true
-        }
-    }
-    s.quick.there = there
-}
-
-/// Whether a message leaves the open list as it is.
-pub fn keeps_quick(msg: Msg) -> bool {
-    match msg {
-        .Tick | .Recheck | .Ask | .Fit | .Point | .HintDue | .PointAway | .OpenQuick | .CloseQuick => true
-        _ => false
-    }
-}
-
-pub fn draw_quick(s: State, l: Look, mut v: ui.View<Msg>) {
-    if !s.quick.open { return }
-    // Below the search box, which ends at the window's edge. The tabs push it down.
-    let top = 16.0 + TOOL + 6.0 + if s.pages.all.len() > 1 { TAB_LINE + 12.0 } else { 0.0 }
-    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: std.num.max(v.width() - 16.0 - QUICK_WIDTH, 0.0), top, right: 0.0, bottom: 0.0 } })
-    v.col("quick", ui.Box { h: .Fill, style: place }) { mut v =>
-        let ground = ui.Color.over_srgb(l.t.surface, l.t.text, 0.05)
-        let panel = v.style(ui.Style {
-            overlay: true, blocks_input: true, bg: .Some(ground), radius: 8.0, border_w: 1.0, border: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.18))
-            pad: ui.Insets.all(5.0), shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.35
-        })
-        let row = ui.Style { radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), hover_bg: .Some(ui.Color.over_srgb(ground, l.t.text, 0.09)) }
-        let plain = v.style(row)
-        let lit = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(ground, l.t.accent, 0.35)), ..row })
-        v.col("panel", ui.Box { w: .Fixed(QUICK_WIDTH), style: panel }) { mut v =>
-            v.row("title", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => v.text("text", "Opened last", l.small) }
-            for i in 0..s.quick.things.len() {
-                let t = s.quick.things[i]
-                v.row_ix(i, ui.Box { h: .Fixed(QUICK_LINE), align: .Center, gap: 12.0, style: if s.quick.at == .Some(i) { lit } else { plain } }) { mut v =>
-                    v.on_click(.OpenQuick(i))
-                    v.describe_click_label(t.name)
-                    draw_icon(l, t, false, mut v)
-                    v.col("words", ui.Box { gap: 1.0 }) { mut v =>
-                        v.text("n", shorten(t.name, QUICK_LETTERS - 2), if t.is_folder { l.name } else { l.file })
-                        v.text("p", shorten(t.folder, QUICK_LETTERS + 8), l.small)
-                    }
-                }
-            }
-        }
-    }
-}
+pub fn State.list_recent(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } { s.things = s.lately(MOST_RECENT) }

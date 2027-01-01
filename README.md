@@ -39,8 +39,8 @@ It finds any file as you type, copies thousands in seconds, and knows what is ea
 Every letter searches all the names on C:, not only the open folder. Then sort what it found: click **Changed**, and
 the newest report on the whole drive is at the top.
 
-It also learns: what you open often or opened lately comes first the next time you search for it. Click the empty search box for the
-last few things you opened, or **Recent** in the sidebar for more. All of that stays on your PC, and Settings can clear it or turn it off.
+It also learns: what you open often or opened lately comes first the next time you search for it. **Recent** in the
+sidebar lists the last things you opened. All of that stays on your PC, and Settings can clear it or turn it off.
 
 <p><img src="docs/search.png" width="880" alt="Search results for the word report from all over the drive, the newest first, with the folder, date and size of each"></p>
 

@@ -1,4 +1,4 @@
-/// What was opened last: the view, and the list below the search box. Windows' real list is never looked at here.
+/// What was opened last: the view. Windows' real list is never looked at here.
 namespace grew
 
 priv fn recent_do(mut s: State, msg: Msg) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { update(mut s, msg.clone(), mut ui.Cmds.new<Msg>()) }
@@ -69,7 +69,7 @@ test "the view shows what was opened, the latest first" {
         recent_do(mut s, .Search("b"))
         assert names_in(s.things) == ["b.txt"] && !s.shows_recent()
         recent_do(mut s, .Clear)
-        assert s.things.len() == 4 && !s.quick.open
+        assert s.things.len() == 4
         // It can be renamed here, and keeps its place.
         recent_do(mut s, .Pick((s.line_of("$desk\\b.txt") ?? 99).to_u32()))
         recent_do(mut s, .AskRename)
@@ -137,103 +137,51 @@ test "Windows' recent files are there too, without its folders and what was eras
     }
 }
 
-test "the empty search box shows the last few, for the keys and the mouse" {
-    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
-        let t = std.r#test.TempDir.with_prefix("grew")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let s = make_past(t.path().replace("/", "\\"))?
-        let desk = s.place.clone()
-        s.follow_focus(ui.key("window"))
-        assert !s.quick.open
-        s.follow_focus(search_field())
-        assert s.quick.open && names_in(s.quick.things) == ["c.txt", "work", "b.txt", "a.txt"]
-        // The arrow keys go through it and not through the folder behind it.
-        recent_do(mut s, .Step(1))
-        recent_do(mut s, .Step(1))
-        assert s.quick.at == .Some(1) && s.picked.is_none()
-        recent_do(mut s, .Step(-1))
-        recent_do(mut s, .Step(-1))
-        assert s.quick.at == .Some(3)
-        // Hints come and go without closing it, and so does the press on a line.
-        recent_do(mut s, .PointAway)
-        s.follow_focus(quick_row(1))
-        assert s.quick.open
-        recent_do(mut s, .OpenQuick(1))
-        assert !s.quick.open && s.place == "$desk\\work" && names_in(s.lately(1, false)) == ["work"]
-        // Not where the user is already.
-        assert names_in(s.lately(9, true)) == ["c.txt", "b.txt", "a.txt"]
-        s.follow_focus(ui.Id.none())
-
-        // Typing closes it, and an empty box opens it again.
-        s.follow_focus(search_field())
-        recent_do(mut s, .Search("a"))
-        assert !s.quick.open && s.searching
-        recent_do(mut s, .Search(""))
-        assert s.quick.open && !s.searching
-        recent_do(mut s, .CloseQuick)
-        assert !s.quick.open
-        // Still in the box, so it stays closed until the focus comes back.
-        s.follow_focus(search_field())
-        assert !s.quick.open
-        s.follow_focus(ui.Id.none())
-        s.follow_focus(search_field())
-        assert s.quick.open
-        // Or until it is clicked again.
-        recent_do(mut s, .CloseQuick)
-        s.follow_focus(search_field(), search_field())
-        assert s.quick.open
-        // Going elsewhere closes it.
-        s.follow_focus(ui.key("window").child("other"))
-        assert !s.quick.open
-        // With nothing to show nothing opens.
-        recent_do(mut s, .Unlearn)
-        s.follow_focus(search_field())
-        assert !s.quick.open
-    }
-}
-
-/// A click as a hand makes it: the window's loop runs between the press and the release.
-priv fn slow_click(mut w: ui.Scene<Msg>, mut a: Side, r: ui.Rect) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
-    for ev in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] {
-        side_send(mut w, mut a, ev)
-        a.s.follow_focus(w.focused(), w.pressed())
-        side_show(mut w, a)
-    }
-}
-
-test "the list below the search box is drawn in the window and can be clicked" {
+test "the search box only takes letters, and Recent opens from the sidebar" {
     provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("grew")?
         defer std.r#test.TempDir.close_quiet(move t)
         let a = Side { s: make_past(t.path().replace("/", "\\"))? }
-        let desk = a.s.place.clone()
+        let listed = names_in(a.s.things)
         let w = ui.Scene.open<Msg>(1024, 1200.0, 700.0)
         defer w.close()
         side_show(mut w, a)
-        let box = w.rect_of(search_field()) ?? ui.Rect.zero()
-        slow_click(mut w, mut a, box)
-        let first = w.rect_of(quick_row(0)) ?? ui.Rect.zero()
-        assert first.h == QUICK_LINE && first.y > box.bottom() && first.right() <= box.right() + 0.1
-        // One click is enough to type, although the list opened.
-        assert a.s.quick.open && w.focused() == search_field()
+        let field = ui.key("window").child("root").child("main").child("head").child("find").child("search")
+        side_click(mut w, mut a, w.rect_of(field) ?? ui.Rect.zero())
+        assert w.focused() == field && names_in(a.s.things) == listed
         side_send(mut w, mut a, .Commit { text: "b" })
-        assert a.s.query == "b" && !a.s.quick.open && names_in(a.s.things) == ["b.txt"]
+        assert a.s.query == "b" && names_in(a.s.things) == ["b.txt"]
         recent_do(mut a.s, .Clear)
         side_show(mut w, a)
-        // A click beside it only closes it: on nothing, in the sidebar, and below the lines.
-        for (x, y) in [(700.0f32, 690.0f32), (100.0f32, 500.0f32), (600.0f32, 600.0f32)] {
-            slow_click(mut w, mut a, box)
-            assert a.s.quick.open && w.focused() == search_field()
-            slow_click(mut w, mut a, ui.Rect.new(x, y, 1.0, 1.0))
-            assert !a.s.quick.open && a.s.place == desk
-        }
-        slow_click(mut w, mut a, box)
-        slow_click(mut w, mut a, w.rect_of(quick_row(1)) ?? ui.Rect.zero())
-        assert !a.s.quick.open && a.s.place == "$desk\\work"
-        // The line in the sidebar.
         let line = side_folders().child("list").index(0).child("recent").child("line")
         side_click(mut w, mut a, w.rect_of(line) ?? ui.Rect.zero())
-        assert a.s.shows_recent() && names_in(a.s.things)[0] == "work"
+        assert a.s.shows_recent() && names_in(a.s.things) == ["c.txt", "work", "b.txt", "a.txt"]
+    }
+}
+
+test "what is gone is left out of the results, and the others keep their order" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        let things: Vec<Thing> = []
+        let expected: Vec<str> = []
+        for i in 0..120 {
+            let folder = "$dir\\f${i % 7}\\deep"
+            std.sys.Fs.make_dir_all(folder)?
+            if i % 3 != 0 {
+                if i % 2 == 0 { std.sys.Fs.make_dir_all("$folder\\$i")? } else { std.sys.write_text("$folder\\$i", "")? }
+                expected.push("$i")
+            }
+            things.push(Thing { name: "$i", folder: move folder, is_folder: i % 2 == 0, size: 0 })
+        }
+        things.push(Thing { name: "x", folder: "$dir\\absent\\deeper", is_folder: false, size: 0 })
+        // The same answers as asking one by one.
+        let (one, many): (Map<str, bool>, Map<str, bool>) = (Map.new(), Map.new())
+        for thing in things { let _ = can_reach(thing.folder, mut one) }
+        assert names_in(still_there(move things, mut many)) == expected
+        for (path, answer) in one.entries() { assert many.lookup(path) == .Some(answer) }
+        // A folder that is gone isn't remembered as closed: it may come back.
+        assert many.lookup("$dir\\f0\\deep\\0").is_none() && still_there([], mut many).is_empty()
     }
 }

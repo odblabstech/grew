@@ -59,8 +59,6 @@ pub enum Msg {
     Range(Period), Bar(u64), WholeRange, Small
     /// Remembers what is opened or stops that, and erases what is remembered.
     Learn, Unlearn
-    /// A line of the list below the empty search box, and closing that list.
-    OpenQuick(u64), CloseQuick
     /// Opens a folder, or the nearest one above it that still exists.
     Visit(str), Daily, SavedScans
     AskDelete, AskRename, AskFolder, Typed(ui.FieldChange), Yes, No
@@ -120,7 +118,6 @@ pub struct State {
     /// The folder of Windows' own list of recent files, and where its shortcuts lead. Empty: it isn't looked at.
     links_in: str = ""
     links: Map<str, Link> = Map.new()
-    quick: Quick = Quick {}
     /// The drives there were at the last look, a bit for each letter.
     drives: u32 = 0
     /// How far down the sidebar's folders are, and how much of them shows, in points.
@@ -458,8 +455,13 @@ priv fn State.find(mut s: State, words: Vec<Vec<u8>>) needs { Win, std.sys.Fs, s
             let best = newer.clone()
             best.append_copy(hits.best)
             s.live.sort_hits(mut best, s.rank)
+            // Only as many as the list still has room for.
+            let next: Vec<Thing> = []
             for h in best {
-                if things.len() == MOST_ITEMS { break }
+                if things.len() + next.len() == MOST_ITEMS {
+                    things.append_move(still_there(std.mem.take(mut next), mut s.known))
+                    if things.len() == MOST_ITEMS { break }
+                }
                 let slot = (h.slot & ~LIVE_BIT).to_u64()
                 if slot == ROOT_RECORD { continue }
                 let t = if h.slot & LIVE_BIT != 0 {
@@ -474,12 +476,9 @@ priv fn State.find(mut s: State, words: Vec<Vec<u8>>) needs { Win, std.sys.Fs, s
                     // Zero means it fits inside the file table, or is only online, not that it is empty.
                     Thing { name: it.name.clone(), folder: move folder, is_folder: it.folder, size: bytes, sized: bytes > 0, changed: it.changed, record: it.record }
                 }
-                if t.folder.is_empty() || !can_reach(t.folder, mut s.known) { continue }
-                let path = join_path(t.folder, t.name)
-                // A folder that opens for nobody but Windows isn't worth showing either.
-                if !is_there(path) || (t.is_folder && !can_reach(path, mut s.known)) { continue }
-                things.push(move t)
+                if !t.folder.is_empty() { next.push(move t) }
             }
+            things.append_move(still_there(move next, mut s.known))
             s.more = hits.count > hits.best.len() || things.len() == MOST_ITEMS
             if things.len() == MOST_ITEMS || hits.count <= most || most >= MOST_CHECKED { break }
             most *= 4
@@ -1666,18 +1665,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             return
         }
     }
-    if s.quick.open {
-        // The arrow keys and Enter are for the list below the search box.
-        if msg is .Step(by) {
-            s.quick.step(by > 0)
-            return
-        }
-        if msg is .OpenPicked && s.quick.at is .Some(i) {
-            update(mut s, .OpenQuick(i), mut cmds)
-            return
-        }
-        if !keeps_quick(msg) { s.close_quick() }
-    }
     // The question may have covered the tools, so where the mouse is now isn't known.
     if msg is .Yes | .No { s.hint = Hint {} }
     if !keeps_hint(msg) { s.hint.hush() }
@@ -2014,19 +2001,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.switching = set_daily(s.dir, s.user, s.daily)
             if s.switching { cmds.after(std.time.millis(1500), .Recheck) } else { s.check_daily() }
         }
-        .OpenQuick(i) => {
-            // The keys are for the list again, and the next click in the search box opens this once more.
-            cmds.focus(ui.Id.none())
-            let things = std.mem.take(mut s.quick.things)
-            s.close_quick()
-            if i >= things.len() { return }
-            s.open_path(join_path(things[i].folder, things[i].name), things[i].is_folder, true)
-            s.rest()
-        }
-        .CloseQuick => {
-            cmds.focus(ui.Id.none())
-            s.close_quick()
-        }
         .Learn => s.switch_used()
         .Unlearn => {
             s.problem = ""
@@ -2038,7 +2012,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.y = 0.0
             s.refresh()
             s.rest()
-            if s.query.is_empty() { s.open_quick() }
         }
         .Clear => {
             s.query = ""
@@ -2046,7 +2019,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.refresh()
             s.rest()
         }
-        .Focus => cmds.focus(search_field())
+        .Focus => cmds.focus(ui.key("window").child("root").child("main").child("head").child("find").child("search"))
         .Scan(fast) => {
             if s.phase != .Idle { return }
             s.problem = ""
@@ -2170,8 +2143,6 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
             if h.phase != 0 || s.drag.over || s.drag.going { s.follow_drag(h, find_areas(mut r, s)) }
         }
         measure_list(mut r, mut s)
-        let (focus, pressed) = focus_of(mut r)
-        s.follow_focus(focus, pressed)
         show_preview(mut r, mut s)
         show_thumbs(mut r, mut s)
         if s.busy || std.perf.now_ns() - looked >= 950_000_000 {
@@ -2188,18 +2159,6 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     Win.drop_close()
     s.live.stop()
     0
-}
-
-/// What in the window gets the keys now, and what the mouse holds down.
-priv fn focus_of(mut r: ui.app.Runner<ui.app.Main, Msg>) -> (ui.Id, ui.Id) {
-    let at = (ui.Id.none(), ui.Id.none())
-    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return at }
-    let leased = r.take_slot(ix)
-    if move leased is .Some(w) {
-        defer r.restore_slot(ix, move w)
-        at = (w.session.scene.focused(), w.session.scene.pressed())
-    }
-    at
 }
 
 /// Keeps the preview up with what is picked.

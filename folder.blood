@@ -92,6 +92,9 @@ pub fn can_open(path: str) -> bool needs { Win } {
     true
 }
 
+/// How many questions about files Windows gets at once.
+priv const ASKERS: u64 = 16
+
 /// Whether something is still there.
 pub fn is_there(path: str) -> bool needs { Win } { Win.attributes(wide_path(path)) != MISSING }
 
@@ -119,6 +122,48 @@ pub fn can_reach(path: str, mut known: Map<str, bool>) -> bool needs { Win } {
     let answer = can_reach(folder_of(path), mut known) && can_open(path)
     known.insert(path.clone(), answer)
     answer
+}
+
+/// Opens folders and those above them, several at once, so that `can_reach` knows the answers.
+priv fn look_ahead(folders: Vec<str>, mut known: Map<str, bool>) needs { Win, std.tasks.Tasks } {
+    let fresh: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for folder in folders {
+        let at = folder.clone()
+        while !at.is_empty() && known.lookup(at).is_none() && seen.insert(at.clone()) {
+            let up = folder_of(at)
+            fresh.push(move at)
+            at = move up
+        }
+    }
+    // Those above come first, because the others need their answer.
+    fresh.sort_by { a, b => a.len().cmp(b.len()) }
+    let opens = std.tasks.for_n_bounded(fresh.len(), ASKERS) { i => can_open(fresh[i]) }
+    for i in 0..fresh.len() {
+        let up = folder_of(fresh[i])
+        known.insert(fresh[i].clone(), opens[i] && (up.is_empty() || (known.lookup(up) ?? false)))
+    }
+}
+
+/// Leaves out what is gone and what the user can't reach. Windows is asked about several at once: one it hasn't looked
+/// at lately can take a millisecond, and a search has hundreds.
+pub fn still_there(move things: Vec<Thing>, mut known: Map<str, bool>) -> Vec<Thing> needs { Win, std.tasks.Tasks } {
+    let folders: Vec<str> = []
+    for t in things { folders.push(t.folder.clone()) }
+    look_ahead(folders, mut known)
+    things.retain { t => can_reach(t.folder, mut known) }
+    let there = std.tasks.for_n_bounded(things.len(), ASKERS) { i => is_there(join_path(things[i].folder, things[i].name)) }
+    // A folder that opens for nobody but Windows isn't worth showing either.
+    let own: Vec<str> = []
+    for i in 0..things.len() { if there[i] && things[i].is_folder { own.push(join_path(things[i].folder, things[i].name)) } }
+    look_ahead(own, mut known)
+    let out: Vec<Thing> = []
+    let i: u64 = 0
+    for t in move things {
+        if there[i] && (!t.is_folder || can_reach(join_path(t.folder, t.name), mut known)) { out.push(move t) }
+        i += 1
+    }
+    move out
 }
 
 /// The topmost folder on the way to `path` that the user can't open, or empty when all can be.

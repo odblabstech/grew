@@ -63,7 +63,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 draw_status(s, l, mut v)
             }
         }
-        draw_quick(s, l, mut v)
         draw_big(s, l, mut v)
         draw_hint(s, l, mut v)
         draw_menu(s, l, mut v)
@@ -72,7 +71,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         draw_copy_questions(s, l, mut v)
     }
     let none = ui.Mods {}
-    if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.is_naming() { v.key(.Escape, none, .No) } else if s.quick.open { v.key(.Escape, none, .CloseQuick) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
+    if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.is_naming() { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
     if s.is_naming() {
         // All other keys are for the name.
         v.key(.Enter, none, .Yes)

@@ -66,13 +66,12 @@ Next to the preview there is less room, so the dates show only while you sort by
 
 ## Recent
 
-Recent, at the top of the sidebar, lists up to 100 files and folders you opened, the latest first. Click the empty search box, or
-press Ctrl+F, to see the last 8 below it: click one, or use the arrow keys and Enter. Escape closes that list, and typing searches as always.
+Recent, at the top of the sidebar, lists up to 100 files and folders you opened, the latest first.
 
 It is made of what you opened in Grew and of Windows' own list of recent files, so files you opened in other programs are there too.
 Of that list Grew looks at the newest 150, and only reads it. Folders are only those you used in Grew, because Windows also lists
 the folder of each file. Things that are gone don't show, hidden ones only with "Show hidden", and nothing from network folders or USB
-sticks, unless a folder on that stick is open. The list below the search box leaves out other drives than C: and that of the open folder, so it never waits for one.
+sticks, unless a folder on that stick is open.
 
 Clear in Settings starts again from nothing: what Windows listed before then stays out of sight in Grew, though Windows keeps its list. The
 switch there takes Recent away.
