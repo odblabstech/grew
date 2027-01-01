@@ -3,7 +3,7 @@
 namespace grew
 
 pub const DRIVE: str = "C:"
-priv const MOST_ITEMS: u64 = 200
+pub const MOST_ITEMS: u64 = 200
 /// The most results looked through to find some the user can open.
 priv const MOST_CHECKED: u64 = 25_600
 priv const MOST_HISTORY: u64 = 100
@@ -57,6 +57,8 @@ pub enum Msg {
     SortBy(Sort), BestFirst, Hidden, Show(Tab), Search(str), Clear, Focus
     Scan(bool), Ask, Tick, Forget, Recheck
     Range(Period), Bar(u64), WholeRange, Small
+    /// Remembers what is opened or stops that, and erases what is remembered.
+    Learn, Unlearn
     /// Opens a folder, or the nearest one above it that still exists.
     Visit(str), Daily, SavedScans
     AskDelete, AskRename, AskFolder, Typed(ui.FieldChange), Yes, No
@@ -107,6 +109,12 @@ pub struct State {
     /// Folders the user marked, above those in the sidebar. The stamp says when their file was last written.
     favourites: Vec<Favourite> = []
     favourites_stamp: i64 = 0
+    /// What the user opened is remembered, what that is, and when its file was last written.
+    learns: bool = false
+    used: Vec<Used> = []
+    used_stamp: i64 = 0
+    /// When the open folder was opened, or 0 once that counted.
+    came_ns: u64 = 0
     /// The drives there were at the last look, a bit for each letter.
     drives: u32 = 0
     /// How far down the sidebar's folders are, and how much of them shows, in points.
@@ -340,6 +348,7 @@ pub fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
     s.closed = false
     if s.searching {
         s.find(words)
+        if s.rank.by.is_none() { s.put_used_first(words) }
     } else if s.tab == .Browse {
         s.list_place()
     } else if s.tab == .Files {
@@ -350,6 +359,7 @@ pub fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
         s.things = []
         if s.tab == .Settings {
             s.count_history()
+            s.look_at_used()
             if !s.switching { s.daily = daily_on() }
         } else if !s.compared { s.find_growth() }
     }
@@ -682,6 +692,7 @@ priv fn State.go(mut s: State, move path: str) needs { Win, std.sys.Fs, std.sys.
 
 priv fn State.arrive(mut s: State, move path: str) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     s.place = move path
+    s.came_ns = std.perf.now_ns()
     s.tab = .Browse
     s.query = ""
     s.y = 0.0
@@ -747,11 +758,15 @@ priv fn State.open_line(mut s: State, i: u64) needs { Win, std.sys.Fs, std.sys.C
     if i >= s.things.len() { return }
     let path = s.path_of(i)
     if s.things[i].is_folder {
-        s.go(move path)
+        // Searched for, so it isn't only on the way to another folder.
+        let meant = s.searching
+        s.go(path.clone())
+        if meant { s.note_used(path) }
     } else if !open_file(path, folder_of(path)) {
         s.problem = "Windows couldn't open ${s.things[i].name}."
     } else {
         s.problem = ""
+        s.note_used(path)
     }
 }
 
@@ -933,6 +948,7 @@ pub fn State.went(mut s: State, trips: Vec<Trip>) needs { Win, std.sys.Fs } {
     s.move_favourites(trips)
     s.move_pages(trips)
     s.move_kept(trips)
+    s.move_used(trips)
 }
 
 /// Scans without being asked when only that helps. It needs the permission, so Windows never asks.
@@ -1020,8 +1036,11 @@ priv fn State.open_kept(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, st
     if s.drawer.kept[i].thing.is_folder && is_there(path) {
         s.go(move path)
         s.rest()
+    } else if open_file(path, folder_of(path)) {
+        s.problem = ""
+        s.note_used(path)
     } else {
-        s.problem = if open_file(path, folder_of(path)) { "" } else { "Windows couldn't open ${name_of(path)}." }
+        s.problem = "Windows couldn't open ${name_of(path)}."
     }
 }
 
@@ -1664,9 +1683,12 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
         .PageBig(by) => s.page_big(by)
         .WheelBig(dy) => s.wheel_big(dy, wheel_notch())
         .NewTab => s.open_page(s.first_place(), true)
-        .OpenTab(path) => s.open_page(path, false)
+        .OpenTab(path) => {
+            s.open_page(path, false)
+            s.note_used(path)
+        }
         .MiddleClick(x, y, area) => {
-            if s.thing_at(x - area.x, y - area.y) is .Some(i) { if s.things[i].is_folder { s.open_page(s.path_of(i), false) } }
+            if s.thing_at(x - area.x, y - area.y) is .Some(i) { if s.things[i].is_folder { update(mut s, .OpenTab(s.path_of(i)), mut cmds) } }
         }
         .PickTab(i) => s.pick_page(i)
         .CloseTab(i) => s.close_page(i)
@@ -1962,6 +1984,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.switching = set_daily(s.dir, s.user, s.daily)
             if s.switching { cmds.after(std.time.millis(1500), .Recheck) } else { s.check_daily() }
         }
+        .Learn => s.switch_used()
+        .Unlearn => {
+            s.problem = ""
+            s.forget_used()
+        }
         .SavedScans => s.go(s.dir.clone())
         .Search(query) => {
             s.query = move query
@@ -2068,6 +2095,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     s.tile_size = tile_size_wanted(s.dir)
     s.drives = Win.drives()
     let _ = s.load_favourites()
+    s.learns = used_wanted(s.dir)
     s.load_last()
     if !only_in.is_empty() {
         let _ = try std.sys.Fs.make_dir_all(s.dir)
@@ -2104,6 +2132,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
             s.follow()
             s.follow_favourites()
             s.follow_drives()
+            s.note_stay()
             if !s.only_in.is_empty() { s.look_at_clipboard() }
         }
         if s.news { r.invalidate(ui.app.MAIN) }

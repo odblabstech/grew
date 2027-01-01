@@ -48,7 +48,13 @@ Windows' Properties window.
 ## Search
 
 Type in the box at the top right, or press Ctrl+F. Every word has to be in the name or in the folders above it, so `trip .jpg`
-finds the photos in a folder called Trip. The best matches come first: names with all the words, and then the largest.
+finds the photos in a folder called Trip. The best matches come first: what you use, then names with all the words, and then the largest.
+
+Grew learns what you use from what you open in it. Files count when you open them, and folders when you open them from a
+search or in a new tab, or stay in them for a few seconds, so those on the way to another one don't. Often and lately both count: the points of a thing fade
+to half in two weeks, and opened only once, it is forgotten after about two months. Up to 10 of these come first, with every word you typed still in
+the name or the folders above. They follow what you rename or move in Grew. Settings can clear the list or turn this off, which
+erases it too. On other drives than C:, they come first only while a folder on that drive is open.
 
 Click Name, Changed or Size above the results to sort them, and again to turn the order around. Best match goes back to
 how it was. Grew lists up to 200 results, and picks them from everything it found: sorted by Changed, you see the newest of
@@ -227,6 +233,10 @@ folders, and there is no daily scan.
 ## Your data
 
 Your favourites are in `%LOCALAPPDATA%\grew\favourites.txt`, one path on each line.
+
+What you opened in Grew is in `used.txt` next to it, at most 400 files and folders, each with its points and when you last opened
+it. Search uses it to show those first. Clear in Settings deletes the file, and so does the switch. Something you deleted no longer shows,
+but its path stays in the file until it fades or you clear it.
 
 Scans contain file and folder names. They are saved in `%LOCALAPPDATA%\grew` and
 `C:\Program Files\Grew\data` on your PC, and Grew has no code that sends them anywhere. Every day is kept

@@ -137,6 +137,12 @@ pub fn open_by_number(volume: u64, id: [u8]) -> Option<u64> needs { Win } {
     if h == INVALID { .None } else { .Some(h) }
 }
 
+/// Opens a file or folder only to ask about it. A link is asked itself.
+pub fn open_to_ask(path: str) -> Option<u64> needs { Win } {
+    let h = Win.create_file(wide_path(path), READ_ATTRIBUTES, SHARE_ALL, .None, OPEN_EXISTING, OPEN_FOLDER, 0)
+    if h == INVALID { .None } else { .Some(h) }
+}
+
 pub fn open_to_read(path: str) -> Option<u64> needs { Win } {
     let h = Win.create_file(wide_path(path), GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, 0, 0)
     if h == INVALID { .None } else { .Some(h) }

@@ -8,9 +8,17 @@ pub fn draw_settings(s: State, l: Look, mut v: ui.View<Msg>) {
     v.col("daily", ui.Box { gap: 6.0, style: card }) { mut v =>
         v.row("top", ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0 }) { mut v =>
             v.text_box("name", "Daily scan", .Fill, .Hug, head)
-            if s.ready { daily_switch(s.daily, l, mut v) }
+            if s.ready { draw_switch(s.daily, .Daily, l, mut v) }
         }
         v.text("what", daily_text(s), l.muted)
+    }
+    v.col("learn", ui.Box { gap: 6.0, style: card }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("name", "Search learns what you open", .Fill, .Hug, head)
+            if s.learns && !s.used.is_empty() { ui.kit.button(mut v, "clear", "Clear", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .Unlearn) }
+            draw_switch(s.learns, .Learn, l, mut v)
+        }
+        v.text("what", used_text(s), l.muted)
     }
     v.col("permission", ui.Box { gap: 6.0, style: card }) { mut v =>
         v.row("top", ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0 }) { mut v =>
@@ -51,11 +59,11 @@ pub fn permission_text(ready: bool) -> str {
 }
 
 /// The switch itself; its words are beside it.
-priv fn daily_switch(on: bool, l: Look, mut v: ui.View<Msg>) {
+priv fn draw_switch(on: bool, msg: Msg, l: Look, mut v: ui.View<Msg>) {
     let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { l.t.accent } else { l.t.border }), pad: ui.Insets.all(3.0) })
     let knob = v.style(ui.Style { corners: .Capsule, bg: .Some(l.t.text) })
     v.row("switch", ui.Box { w: .Fixed(40.0), h: .Fixed(22.0), justify: if on { .End } else { .Start }, style: track }) { mut v =>
-        v.on_click(.Daily)
+        v.on_click(msg.clone())
         v.describe_switch(on)
         v.rect("knob", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: knob })
     }

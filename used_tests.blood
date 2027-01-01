@@ -1,0 +1,223 @@
+/// What the user opens: how it is counted and kept, and what a search does with it. Files change only in folders made
+/// for the test.
+namespace grew
+
+priv const ONE_DAY: u64 = 86_400
+priv const NOW: u64 = 1_800_000_000
+
+priv fn tell(mut s: State, msg: Msg) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { update(mut s, msg.clone(), mut ui.Cmds.new<Msg>()) }
+
+priv fn used_names(list: Vec<Used>) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in list { out.push(name_of(u.path)) }
+    move out
+}
+
+priv fn listed(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.things { out.push(t.name.clone()) }
+    move out
+}
+
+/// A window on a folder with two folders and three files, which remembers what is opened.
+priv fn make_desk(dir: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    for folder in ["work", "old work"] { std.sys.Fs.make_dir_all("$dir\\desk\\$folder")? }
+    for file in ["work\\plan.txt", "work\\big plan.txt", "old work\\plan b.txt"] { std.sys.write_text("$dir\\desk\\$file", "hello")? }
+    std.sys.write_text("$dir\\desk\\$TEST_MARK", "")?
+    let desk = test_folder("$dir\\desk")
+    // Temporary folders are in a hidden one.
+    State { dir: "$dir\\kept", learns: true, show_hidden: true, only_in: desk.clone(), place: desk.clone(), sort: .Name }
+}
+
+test "points fade to half in two weeks" {
+    let u = Used { path: "C:\\a", points: 1000, last: NOW }
+    assert u.left(NOW) == 1000 && u.left(NOW - ONE_DAY) == 1000
+    assert u.left(NOW + 7 * ONE_DAY) == 750 && u.left(NOW + 14 * ONE_DAY) == 500 && u.left(NOW + 28 * ONE_DAY) == 250
+    assert u.left(NOW + 4000 * ONE_DAY) == 0
+    let before = u.left(NOW)
+    for d in 1..100 {
+        let now = u.left(NOW + d * ONE_DAY)
+        assert now <= before
+        before = now
+    }
+}
+
+test "often and lately both count, and the rest is forgotten" {
+    let list: Vec<Used> = []
+    for d in 0..5 { list = add_use(move list, "C:\\often", NOW + d * ONE_DAY) }
+    list = add_use(move list, "C:\\once", NOW + 5 * ONE_DAY)
+    assert used_names(list) == ["often", "once"]
+    // The one that is used now passes the one that isn't any more.
+    for d in 40..43 { list = add_use(move list, "C:\\ONCE", NOW + d * ONE_DAY) }
+    assert used_names(list) == ["ONCE", "often"]
+    list = add_use(move list, "C:\\new", NOW + 200 * ONE_DAY)
+    assert used_names(list) == ["new"]
+    // A second click at once is the same use.
+    let points = list[0].points
+    list = add_use(move list, "C:\\new", NOW + 200 * ONE_DAY + 5)
+    assert list[0].points <= points
+    list = add_use(move list, "C:\\new", NOW + 200 * ONE_DAY + 500)
+    assert list[0].points > points
+}
+
+test "only so many are kept, and a new one always gets in" {
+    let list: Vec<Used> = []
+    for i in 0..400 { list.push(Used { path: "C:\\f$i", points: 5000, last: NOW }) }
+    list = add_use(move list, "C:\\new", NOW)
+    assert list.len() == 400 && list[399].path == "C:\\new"
+}
+
+test "the list of used things survives odd lines, and what can't be read isn't written over" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        let s = State { dir: dir.clone(), learns: true }
+        s.note_used("C:\\Música\\una canción.mp3")
+        // A drive isn't something to search for.
+        s.note_used("D:")
+        assert used_names(read_used(dir) ?? []) == ["una canción.mp3"] && s.used.len() == 1
+        std.sys.write_text("$dir\\used.txt", "5\t7\tC:\\a\n\nnonsense\n0\t7\tC:\\zero\r\nx\t7\tC:\\x\n9\t9\tc:\\A\n99999999999999999999999\t1\tC:\\b\n88888888888888\t1\tC:\\c\n3\t4\tnowhere\n")?
+        let list = read_used(dir) ?? []
+        assert used_names(list) == ["a", "c"] && list[0].last == 7 && list[1].points == 1_000_000
+        std.sys.Fs.write("$dir\\used.txt", [0xFF, 0xFE, 0x41, 0x00])?
+        assert read_used(dir).is_none()
+        s.note_used("C:\\more")
+        assert std.sys.Fs.read("$dir\\used.txt")? == [0xFF, 0xFE, 0x41, 0x00]
+    }
+}
+
+test "a search puts first what was opened, and only under best match" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_desk(t.path().replace("/", "\\"))?
+        let desk = s.place.clone()
+        tell(mut s, .Search("plan"))
+        assert s.things.is_empty()
+        s.note_used("$desk\\work\\plan.txt")
+        tell(mut s, .Search("plan"))
+        assert listed(s) == ["plan.txt"] && s.things[0].folder == "$desk\\work" && s.things[0].size == 5 && s.things[0].changed > 0 && !s.things[0].when.is_empty()
+        if drive_of(desk) == DRIVE { assert s.things[0].record != 0 }
+        // The one with more points first, whatever its name.
+        s.used.push(Used { path: "$desk\\old work\\plan b.txt", points: 9000, last: now_seconds() })
+        tell(mut s, .Search("PLAN"))
+        assert listed(s) == ["plan b.txt", "plan.txt"]
+        // The other words may be in the folders above, but one has to be in the name.
+        tell(mut s, .Search("old plan"))
+        assert listed(s) == ["plan b.txt"]
+        for none in ["work", "plan nowhere", "  "] {
+            s.query = none.clone()
+            s.things = []
+            s.put_used_first(search_words(none))
+            assert s.things.is_empty()
+        }
+        // Sorted by a column, nothing goes first.
+        tell(mut s, .Search("plan"))
+        tell(mut s, .SortBy(.Name))
+        assert s.things.is_empty()
+        tell(mut s, .BestFirst)
+        assert s.things.len() == 2
+
+        // What is there already isn't listed twice, and the others keep their order.
+        s.things = [Thing { name: "x plan" , folder: desk.clone() }, Thing { name: "Plan.txt", folder: "$desk\\work" }, Thing { name: "y plan", folder: desk.clone() }]
+        s.put_used_first(search_words("plan"))
+        assert listed(s) == ["plan b.txt", "plan.txt", "x plan", "y plan"] && !s.more
+        // A full list stays as long as it was.
+        s.things = []
+        for i in 0..200 { s.things.push(Thing { name: "plan $i", folder: desk.clone() }) }
+        s.put_used_first(search_words("plan"))
+        assert s.things.len() == 200 && s.more && s.things[2].name == "plan 0"
+
+        // What is hidden or gone stays out.
+        s.show_hidden = false
+        if desk.contains("\\AppData\\") {
+            s.things = []
+            s.put_used_first(search_words("plan"))
+            assert s.things.is_empty()
+        }
+        s.show_hidden = true
+        std.sys.Fs.remove("$desk\\work\\plan.txt")?
+        tell(mut s, .Search("plan"))
+        assert listed(s) == ["plan b.txt"]
+    }
+}
+
+test "folders count when they are searched for or stayed in, not on the way" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_desk(t.path().replace("/", "\\"))?
+        let desk = s.place.clone()
+        tell(mut s, .Reload)
+        // The folder that Grew opens with was nobody's choice.
+        s.note_stay()
+        assert s.used.is_empty() && s.came_ns == 0
+        tell(mut s, .Go("$desk\\work"))
+        s.note_stay()
+        assert s.used.is_empty() && s.came_ns != 0
+        s.came_ns -= STAY_NS
+        s.note_stay()
+        assert used_names(s.used) == ["work"] && s.came_ns == 0
+        // It counted, so staying longer changes nothing.
+        let points = s.used[0].points
+        s.note_stay()
+        assert s.used[0].points == points
+        tell(mut s, .OpenTab("$desk\\old work"))
+        assert s.used.len() == 2 && s.place == "$desk\\work"
+
+        // From a search it counts at once, and not again for staying.
+        tell(mut s, .Unlearn)
+        assert s.used.is_empty() && !is_there("${s.dir}\\used.txt")
+        s.note_used("$desk\\old work")
+        s.used[0].last -= 1000
+        assert write_used(s.dir, s.used)
+        tell(mut s, .Search("old"))
+        tell(mut s, .OpenPicked)
+        assert s.place == "$desk\\old work" && s.came_ns == 0 && s.used.len() == 1 && s.used[0].points > ONE_USE
+    }
+}
+
+test "what was opened goes along with a new name, and back" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_desk(t.path().replace("/", "\\"))?
+        let desk = s.place.clone()
+        tell(mut s, .Reload)
+        s.note_used("$desk\\work\\plan.txt")
+        tell(mut s, .Pick((s.line_of("$desk\\work") ?? 99).to_u32()))
+        tell(mut s, .AskRename)
+        s.typed.set("job")
+        tell(mut s, .Yes)
+        assert is_there("$desk\\job\\plan.txt") && s.used[0].path == "$desk\\job\\plan.txt"
+        tell(mut s, .Undo)
+        assert s.used[0].path == "$desk\\work\\plan.txt" && (read_used(s.dir) ?? [])[0].path == s.used[0].path
+    }
+}
+
+test "turned off, nothing is remembered, and what was there is erased" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_desk(t.path().replace("/", "\\"))?
+        let plan = "${s.place}\\work\\plan.txt"
+        s.note_used(plan)
+        // A second window that doesn't know yet.
+        let other = State { dir: s.dir.clone(), learns: true }
+        other.look_at_used()
+        assert other.used.len() == 1
+        tell(mut s, .Show(.Settings))
+        tell(mut s, .Learn)
+        assert !s.learns && s.used.is_empty() && s.problem.is_empty() && !is_there("${s.dir}\\used.txt") && !used_wanted(s.dir)
+        s.note_used(plan)
+        other.note_used(plan)
+        assert !other.learns && other.used.is_empty() && !is_there("${s.dir}\\used.txt")
+        tell(mut s, .Search("plan"))
+        assert s.things.is_empty()
+        tell(mut s, .Learn)
+        assert s.learns && used_wanted(s.dir)
+        s.note_used(plan)
+        assert s.used.len() == 1
+    }
+}

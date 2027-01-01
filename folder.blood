@@ -66,6 +66,17 @@ pub fn read_folder(path: str, show_hidden: bool) -> Option<Vec<Thing>> needs { W
 /// A folder's number on its drive, or 0.
 pub fn folder_number(path: str) -> u32 needs { Win } {
     let .Some(h) = browse_folder(wide_path(path)) else { return 0 }
+    number_of(h)
+}
+
+/// The same for a file too, which isn't read for it.
+pub fn thing_number(path: str) -> u32 needs { Win } {
+    let .Some(h) = open_to_ask(path) else { return 0 }
+    number_of(h)
+}
+
+/// Also closes it.
+priv fn number_of(h: u64) -> u32 needs { Win } {
     let out = Vec.filled<u8>(24, 0)
     let ok = Win.info(h, 18, mut out, 24) != 0
     let _ = Win.close(h)

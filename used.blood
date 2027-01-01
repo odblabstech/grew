@@ -1,0 +1,244 @@
+/// What the user opens, so that a search can show it first. Each thing has points that fade with time: often and
+/// lately both count. It stays on this PC, and the settings turn it off.
+namespace grew
+
+/// One thing on each line: its points, when it was last opened in seconds since 1970, and its path, with tabs between.
+priv const USED: str = "used.txt"
+/// Its presence means the user doesn't want Grew to remember what they open.
+priv const USED_OFF: str = "used.off"
+/// In this many seconds, two weeks, points fade to half.
+priv const HALF_LIFE: u64 = 1_209_600
+priv const ONE_USE: u64 = 1000
+/// With fewer points a thing is forgotten. Opened once, that takes about two months.
+priv const LEAST_POINTS: u64 = 60
+priv const MOST_POINTS: u64 = 1_000_000
+priv const MOST_USED: u64 = 400
+/// How many a search puts first. The others stay where they would be.
+priv const MOST_FIRST: u64 = 10
+/// Opening something again within this many seconds doesn't count twice.
+priv const SAME_USE: u64 = 60
+/// A folder counts once it stays open this long, so those on the way to another one don't.
+pub const STAY_NS: u64 = 3_000_000_000
+priv const IS_HIDDEN: u64 = 2
+
+pub struct Used { path: str, points: u64, last: u64 }
+
+/// The points that are left now.
+pub fn Used.left(u: Used, now: u64) -> u64 {
+    let age = if now > u.last { now - u.last } else { 0 }
+    let halves = age / HALF_LIFE
+    if halves >= 20 { return 0 }
+    let points = u.points >> halves
+    points - points * (age % HALF_LIFE) / (HALF_LIFE * 2)
+}
+
+pub fn used_wanted(dir: str) -> bool needs { Win } { !is_there("$dir\\$USED_OFF") }
+
+/// What is kept, or `.None` when it is there but can't be read. The file can be changed by hand, so anything may be in it.
+pub fn read_used(dir: str) -> Option<Vec<Used>> needs { std.sys.Fs } {
+    let file = "$dir\\$USED"
+    if stamp(file) == 0 { return .Some([]) }
+    let .Some(text) = (try std.sys.Fs.read_text(file)).ok() else { return .None }
+    let out: Vec<Used> = []
+    for line in text.replace("\r", "").split("\n") {
+        let parts = line.split("\t")
+        if parts.len() != 3 || !is_path(parts[2]) { continue }
+        let points = std.num.parse_u64(parts[0]) ?? 0
+        if points == 0 { continue }
+        out.push(Used { path: parts[2].clone(), points: std.num.min(points, MOST_POINTS), last: std.num.parse_u64(parts[1]) ?? 0 })
+    }
+    .Some(single(move out))
+}
+
+/// Each path once. The first one stays.
+priv fn single(move list: Vec<Used>) -> Vec<Used> {
+    let known: Set<str> = Set.new()
+    let out: Vec<Used> = []
+    for u in move list { if known.insert(u.path.lower()) { out.push(move u) } }
+    move out
+}
+
+priv fn write_used(dir: str, list: Vec<Used>) -> bool needs { std.sys.Fs } {
+    let text = ""
+    for u in list { text.push("${u.points}\t${u.last}\t${u.path}\r\n") }
+    // It fails when the folder is there already.
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    (try std.sys.Fs.write_atomic("$dir\\$USED", std.bytes.of_str(text))).is_ok()
+}
+
+/// Counts one more use of a path, and forgets what has faded or is too much. The most used comes first.
+pub fn add_use(move list: Vec<Used>, path: str, now: u64) -> Vec<Used> {
+    let out: Vec<Used> = []
+    let mine = Used { path: path.clone(), points: ONE_USE, last: now }
+    for u in move list {
+        if same_path(u.path, path) {
+            let again = now >= u.last && now - u.last < SAME_USE
+            mine.points = std.num.min(u.left(now) + if again { 0 } else { ONE_USE }, MOST_POINTS)
+        } else if u.left(now) >= LEAST_POINTS {
+            out.push(move u)
+        }
+    }
+    out.sort_by { a, b => b.left(now).cmp(a.left(now)) }
+    // The new one always gets its place, or nothing could ever push out an old one.
+    out.truncate(MOST_USED - 1)
+    out.push(move mine)
+    out.sort_by { a, b => b.left(now).cmp(a.left(now)) }
+    move out
+}
+
+/// Takes in what another window of Grew wrote down.
+pub fn State.look_at_used(mut s: State) needs { std.sys.Fs } {
+    if !s.learns { return }
+    let now = stamp("${s.dir}\\$USED")
+    if now == s.used_stamp { return }
+    if read_used(s.dir) is .Some(list) {
+        s.used = move list
+        s.used_stamp = now
+    }
+}
+
+priv fn State.save_used(mut s: State, move list: Vec<Used>) needs { std.sys.Fs } {
+    // When this fails, it just isn't remembered.
+    if !write_used(s.dir, list) { return }
+    s.used = move list
+    s.used_stamp = stamp("${s.dir}\\$USED")
+}
+
+/// Remembers that the user opened something.
+pub fn State.note_used(mut s: State, path: str) needs { Win, std.sys.Fs, std.sys.Clock } {
+    if path == s.place { s.came_ns = 0 }
+    // A drive has no name to search for.
+    if !s.learns || folder_of(path).is_empty() { return }
+    // Another window may have turned it off.
+    if !used_wanted(s.dir) {
+        s.learns = false
+        s.used = []
+        return
+    }
+    let .Some(list) = read_used(s.dir) else { return }
+    s.save_used(add_use(move list, path, now_seconds()))
+}
+
+/// Counts the open folder once the user has stayed in it.
+pub fn State.note_stay(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } {
+    if s.came_ns == 0 || s.closed || s.searching || s.tab != .Browse || std.perf.now_ns() - s.came_ns < STAY_NS { return }
+    s.note_used(s.place.clone())
+}
+
+/// What is remembered goes along when Grew renames or moves it, or a folder above it.
+pub fn State.move_used(mut s: State, trips: Vec<Trip>) needs { Win, std.sys.Fs } {
+    if !s.learns || trips.is_empty() { return }
+    let .Some(list) = read_used(s.dir) else { return }
+    let at = trips_by_start(trips)
+    let changed = false
+    for u in mut list {
+        if went_to(u.path, trips, at) is .Some(to) {
+            u.path = move to
+            changed = true
+        }
+    }
+    if changed { s.save_used(single(move list)) }
+}
+
+pub fn State.forget_used(mut s: State) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("${s.dir}\\$USED")
+    s.used = []
+    s.used_stamp = stamp("${s.dir}\\$USED")
+    if s.used_stamp != 0 { s.problem = "What you opened couldn't be erased." }
+}
+
+/// Turns remembering on or off. Off also erases what there is.
+pub fn State.switch_used(mut s: State) needs { Win, std.sys.Fs } {
+    s.problem = ""
+    let off = "${s.dir}\\$USED_OFF"
+    if s.learns {
+        let _ = try std.sys.Fs.make_dir_all(s.dir)
+        if (try std.sys.Fs.write(off, [])).is_err() {
+            s.problem = "This couldn't be turned off."
+            return
+        }
+        s.learns = false
+        s.forget_used()
+    } else {
+        let _ = try std.sys.Fs.remove(off)
+        s.learns = used_wanted(s.dir)
+        if !s.learns { s.problem = "This couldn't be turned on." }
+    }
+}
+
+/// Whether it or a folder above it is hidden. Windows marks the top of a drive as hidden, which doesn't count.
+priv fn is_hidden(path: str) -> bool needs { Win } {
+    let at = path.clone()
+    loop {
+        let up = folder_of(at)
+        if up.is_empty() { return false }
+        if file_facts(at).0 & IS_HIDDEN != 0 { return true }
+        at = move up
+    }
+}
+
+/// The line for something that was opened before, or `.None` when it is gone or wouldn't be found.
+priv fn State.used_thing(mut s: State, path: str) -> Option<Thing> needs { Win } {
+    let (facts, bytes, changed) = file_facts(path)
+    if facts == 0 || (!s.show_hidden && is_hidden(path)) { return .None }
+    let (name, folder, is_folder) = (name_of(path), folder_of(path), facts_say_folder(facts))
+    if !can_reach(folder, mut s.known) || (is_folder && !can_reach(path, mut s.known)) { return .None }
+    // Only the numbers of this drive mean something to what follows it.
+    let record: u32 = if drive_of(path) == DRIVE { thing_number(path) } else { 0 }
+    if is_folder {
+        bytes = 0
+        if s.live.current {
+            bytes = s.live.folder_size(record, name) ?? 0
+        } else if s.shot is .Some(shot) {
+            if shot.row_at(path) is .Some(row) { bytes = shot.rows[row].total }
+        }
+    }
+    .Some(Thing { name: move name, folder: move folder, is_folder, size: bytes, sized: !is_folder || bytes > 0, changed, record })
+}
+
+/// Puts what the user opens most before the other results, if it has the words that a result needs.
+pub fn State.put_used_first(mut s: State, words: Vec<Vec<u8>>) needs { Win, std.sys.Fs, std.sys.Clock } {
+    s.look_at_used()
+    if !s.learns || s.used.is_empty() || words.is_empty() { return }
+    let now = now_seconds()
+    let here = drive_of(s.place)
+    let all = (1u32 << words.len().to_u32()) - 1
+    let order: Vec<(u64, str)> = []
+    for u in s.used {
+        // Another drive may be asleep or on a network, and the window would have to wait for it.
+        let drive = drive_of(u.path)
+        if drive != DRIVE && (drive.is_empty() || drive != here) { continue }
+        let (own, _) = words_in(name_of(u.path), words)
+        if own == 0 || own | words_in(folder_of(u.path), words).0 != all { continue }
+        // A name with all the words is more likely what is meant.
+        let points = if own == all { u.left(now) } else { u.left(now) / 2 }
+        if points > 0 { order.push((points, u.path.clone())) }
+    }
+    order.sort_by { a, b => b.0.cmp(a.0) }
+    let first: Vec<Thing> = []
+    let known: Set<str> = Set.new()
+    for (_, path) in order {
+        if first.len() == MOST_FIRST { break }
+        if s.used_thing(path) is .Some(t) {
+            let _ = known.insert(path.lower())
+            first.push(move t)
+        }
+    }
+    s.live.rest()
+    if first.is_empty() { return }
+    let most = std.num.max(s.things.len(), MOST_ITEMS)
+    let others = std.mem.take(mut s.things)
+    for t in move others { if !known.contains(join_path(t.folder, t.name).lower()) { first.push(move t) } }
+    if first.len() > most {
+        first.truncate(most)
+        s.more = true
+    }
+    s.things = move first
+}
+
+pub fn used_text(s: State) -> str {
+    if !s.learns { return "Off. Grew doesn't remember what you open, and has erased what it knew." }
+    let n = s.used.len()
+    let known = if n == 0 { "Nothing is remembered yet." } else if n == 1 { "One file or folder is remembered." } else { "$n files and folders are remembered." }
+    "On. Under Best match, a search first shows what you open often or opened lately in Grew. $known The list stays on this PC, and what you no longer open fades from it in about two months."
+}
