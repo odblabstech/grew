@@ -120,7 +120,7 @@ pub fn push(mut v: ui.View<Msg>, l: Look, key: str, label: str, main: bool, move
 /// The views on the left and the tools on the right.
 pub fn draw_top(s: State, l: Look, mut v: ui.View<Msg>) {
     // No view is lit during a search or in the settings.
-    let chosen: u64 = if s.searching { 9 } else { match s.tab { .Browse => 0, .Growth => 1, .Files => 2, .Settings => 9 } }
+    let chosen: u64 = if s.searching { 9 } else { match s.tab { .Browse => 0, .Growth => 1, .Files => 2, .Recent | .Settings => 9 } }
     v.row("bar", ui.Box { h: .Fixed(TOOL), align: .Center, gap: 8.0 }) { mut v =>
         choices(mut v, l, "views", ["Browse", "What grew", "Largest files"], chosen, if v.width() < NARROW { 231.0 } else { 312.0 }) { i =>
             .Show(if i == 0 { .Browse } else if i == 1 { .Growth } else { .Files })

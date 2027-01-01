@@ -203,6 +203,7 @@ priv fn page_title(view: Tab, query: str, place: str) -> str {
         .Browse => if folder_of(place).is_empty() { "Drive $place" } else { name_of(place) }
         .Growth => "What grew"
         .Files => "Largest files"
+        .Recent => "Recent"
         .Settings => "Settings"
     }
 }

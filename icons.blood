@@ -9,6 +9,7 @@ pub const PANE_ICON: str = "grew.pane"
 pub const TILES_ICON: str = "grew.tiles"
 pub const DRIVE_ICON: str = "grew.drive"
 pub const DRAWER_ICON: str = "grew.drawer"
+pub const RECENT_ICON: str = "grew.recent"
 pub const ZIP_ICON: str = "grew.zip"
 /// These are the page of other files with something on it.
 pub const PDF_ICON: str = "grew.pdf"
@@ -86,6 +87,11 @@ pub fn draw_own(mut v: ui.View<Msg>, key: str, symbol: str, side: f32, ink: ui.C
         } else if symbol == DRIVE_ICON {
             box(mut v, 0, k, (1.0, 5.0, 14.0, 6.0), v.style(ui.Style { radius: 2.0 * k, border_w: k, border: .Some(ink) }))
             box(mut v, 1, k, (11.0, 7.0, 2.0, 2.0), full)
+        } else if symbol == RECENT_ICON {
+            // A clock. Its odd width puts the hands in the middle.
+            box(mut v, 0, k, (1.0, 1.0, 13.0, 13.0), v.style(ui.Style { corners: .Capsule, border_w: k, border: .Some(ink) }))
+            box(mut v, 1, k, (7.0, 4.0, 1.0, 4.0), full)
+            box(mut v, 2, k, (7.0, 7.0, 4.0, 1.0), full)
         } else if symbol == DRAWER_ICON {
             // Two drawers, each with its handle.
             box(mut v, 0, k, (2.0, 1.0, 12.0, 13.0), v.style(ui.Style { radius: 2.0 * k, border_w: k, border: .Some(ink) }))

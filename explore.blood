@@ -41,7 +41,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window", ui.Box { h: .Fill }) { mut v =>
         v.row("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
             // A click beside everything ends the typing of a name.
-            if s.is_naming() { v.on_click(.Yes) }
+            if s.is_naming() { v.on_click(.Yes) } else if s.quick.open { v.on_click(.CloseQuick) }
             draw_side(s, l, mut v)
             v.col("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
                 draw_tabs(s, l, mut v)
@@ -63,6 +63,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 draw_status(s, l, mut v)
             }
         }
+        draw_quick(s, l, mut v)
         draw_big(s, l, mut v)
         draw_hint(s, l, mut v)
         draw_menu(s, l, mut v)
@@ -71,7 +72,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         draw_copy_questions(s, l, mut v)
     }
     let none = ui.Mods {}
-    if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.is_naming() { v.key(.Escape, none, .No) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
+    if s.drag.going { v.key(.Escape, none, .StopDrag) } else if s.is_naming() { v.key(.Escape, none, .No) } else if s.quick.open { v.key(.Escape, none, .CloseQuick) } else if s.query.len() > 0 { v.key(.Escape, none, .Clear) }
     if s.is_naming() {
         // All other keys are for the name.
         v.key(.Enter, none, .Yes)
@@ -173,13 +174,16 @@ priv fn favourites_height(s: State) -> f32 {
     if s.favourites.is_empty() { 0.0 } else { SIDE_HEAD + s.favourites.len().to_f32() * (SIDE_LINE + SIDE_GAP) + SIDE_SPLIT }
 }
 
-priv fn side_height(s: State) -> f32 { favourites_height(s) + s.places.len().to_f32() * (SIDE_LINE + SIDE_GAP) }
+/// The line for what was opened last, above the favourites.
+priv fn recent_height(s: State) -> f32 { if s.learns { SIDE_LINE + SIDE_GAP } else { 0.0 } }
+
+priv fn side_height(s: State) -> f32 { recent_height(s) + favourites_height(s) + s.places.len().to_f32() * (SIDE_LINE + SIDE_GAP) }
 
 pub fn State.scroll_side(mut s: State, by: f32) { s.side_y = std.num.clamp(s.side_y + by, 0.0, std.num.max(side_height(s) - s.side_view, 0.0)) }
 
 /// Scrolls just enough to show a favourite.
 pub fn State.reveal_favourite(mut s: State, i: u64) {
-    let top = SIDE_HEAD + i.to_f32() * (SIDE_LINE + SIDE_GAP)
+    let top = recent_height(s) + SIDE_HEAD + i.to_f32() * (SIDE_LINE + SIDE_GAP)
     if top < s.side_y { s.scroll_side(top - s.side_y) } else { s.scroll_side(std.num.max(top + SIDE_LINE - s.side_y - s.side_view, 0.0)) }
 }
 
@@ -212,6 +216,20 @@ priv fn draw_side(s: State, l: Look, mut v: ui.View<Msg>) {
 priv fn draw_folders(s: State, l: Look, mut v: ui.View<Msg>) {
     let browsing = s.tab == .Browse && !s.searching
     let marked: Option<u64> = if browsing { s.favourite_at(s.place) } else { .None }
+    if s.learns {
+        v.col("recent", ui.Box { h: .Fixed(recent_height(s)) }) { mut v =>
+            let here = s.shows_recent()
+            v.row("line", ui.Box { h: .Fixed(SIDE_LINE), align: .Center, gap: 10.0, style: if here { l.picked } else { l.open } }) { mut v =>
+                v.on_click(.Show(.Recent))
+                mark(mut v, "icon", RECENT_ICON, 16.0, if here { l.t.accent } else { l.t.muted })
+                v.text_box("name", "Recent", .Fill, .Hug, if here { l.name } else { l.file })
+            }
+            v.on_input { move e => match e.kind {
+                .Wheel { dy, .. } => .Send(.SideWheel(dy, s.side_view))
+                _ => .Pass
+            } }
+        }
+    }
     if !s.favourites.is_empty() {
         v.row("title", ui.Box { h: .Fixed(SIDE_HEAD), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("text", "Favourites", l.small) }
         v.col("favourites", ui.Box { gap: SIDE_GAP }) { mut v =>
@@ -410,6 +428,7 @@ pub fn about(s: State) -> str {
     }
     if s.tab == .Growth || s.tab == .Settings || s.closed { return "" }
     if s.tab == .Files { return if n == 0 { "" } else { "The $n largest on $DRIVE" } }
+    if s.tab == .Recent { return if n == 0 { "" } else if n == 1 { "Opened last" } else { "The $n opened last" } }
     let folders: u64 = 0
     for t in s.things { if t.is_folder { folders += 1 } }
     let files = n - folders
@@ -441,6 +460,8 @@ priv fn draw_nothing(s: State, l: Look, mut v: ui.View<Msg>) {
         draw_empty("lock", "This folder can't be opened", "It is gone, or Windows doesn't let your account see it.", l, mut v)
     } else if s.tab == .Files {
         draw_empty("doc", "No scan yet", "Scan $DRIVE to see its largest files.", l, mut v)
+    } else if s.tab == .Recent {
+        draw_empty(RECENT_ICON, "Nothing yet", "The files and folders you open show up here.", l, mut v)
     } else {
         draw_empty("folder", "This folder is empty", if s.show_hidden { "" } else { "Hidden files aren't shown." }, l, mut v, s.drops_on(.Here))
     }
@@ -493,6 +514,15 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
                 draw_column(s, l, "changed", "Changed", .Hug, .Changed, false, mut v)
                 draw_column(s, l, "size", "Size", .Hug, .Size, false, mut v)
             }
+        } else if s.shows_recent() {
+            // Always the latest first, so these aren't buttons.
+            v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, style: l.columns }) { mut v =>
+                v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
+                v.text_box("name", "Name", .Fill, .Hug, l.column)
+                if s.shows_dates() { v.text_box("opened", "Opened ↓", .Fixed(DATE_WIDTH), .Hug, l.column) }
+                v.text_box("size", "Size", .Fixed(if s.previewing() { SIZE_WIDTH } else { BAR_WIDTH + SIZE_WIDTH + 12.0 }), .Hug, l.column_right)
+                v.spacer("rest", .Fixed(ACTION_WIDTH + TRACK_WIDTH), .Fixed(1.0))
+            }
         } else if !s.anywhere() {
             v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, style: l.columns }) { mut v =>
                 v.spacer("icon", .Fixed(16.0), .Fixed(16.0))
@@ -505,7 +535,7 @@ priv fn draw_list(s: State, l: Look, mut v: ui.View<Msg>) {
         v.row("body", ui.Box { h: .Fill }) { mut v =>
             v.col("lines", ui.Box { h: .Fill }) { mut v =>
                 // A click below the lines doesn't get past here.
-                if s.is_naming() { v.on_click(.Yes) }
+                if s.is_naming() { v.on_click(.Yes) } else if s.quick.open { v.on_click(.CloseQuick) }
                 // Only the lines on screen are made, however long the list is.
                 let (first, end) = s.rows_shown()
                 let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * line - s.y, sticky: .None, count: s.rows() }
@@ -569,6 +599,7 @@ pub fn name_room(s: State) -> u64 {
 }
 
 priv fn State.shows_dates(s: State) -> bool {
+    if s.shows_recent() { return list_width(s) >= ROOM_FOR_DATES }
     if s.previewing() { (!s.anywhere() || (s.searching && s.every_file && s.rank.by == .Some(.Changed))) && list_width(s) >= ROOM_FOR_DATES } else { !s.anywhere() || s.searching }
 }
 
@@ -696,7 +727,7 @@ priv fn draw_line(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
 /// What a line says behind the name: when it changed, how large it is, and a way to its folder.
 priv fn draw_facts(s: State, i: u64, l: Look, mut v: ui.View<Msg>) {
     let t = s.things[i]
-    if s.shows_dates() { v.text_box("when", t.when, .Fixed(DATE_WIDTH), .Hug, l.muted) }
+    if s.shows_dates() { v.text_box("when", if s.shows_recent() { t.opened } else { t.when }, .Fixed(DATE_WIDTH), .Hug, l.muted) }
     let part = t.size.to_f32() / s.largest.to_f32()
     // A thinner bar couldn't be seen anyway.
     if s.previewing() {

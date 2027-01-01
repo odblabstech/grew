@@ -5,6 +5,7 @@ keeps on your PC.
 
 - [Use](#use)
 - [Search](#search)
+- [Recent](#recent)
 - [Tabs](#tabs)
 - [The drawer](#the-drawer)
 - [Favourites](#favourites)
@@ -62,6 +63,19 @@ all PDFs on C: and not only the best 200 in another order. The line at the botto
 mixed. The order stays while you change the words, and is forgotten when you close the search.
 
 Next to the preview there is less room, so the dates show only while you sort by them. Without a full scan there are no dates to sort by.
+
+## Recent
+
+Recent, at the top of the sidebar, lists up to 100 files and folders you opened, the latest first. Click the empty search box, or
+press Ctrl+F, to see the last 8 below it: click one, or use the arrow keys and Enter. Escape closes that list, and typing searches as always.
+
+It is made of what you opened in Grew and of Windows' own list of recent files, so files you opened in other programs are there too.
+Of that list Grew looks at the newest 150, and only reads it. Folders are only those you used in Grew, because Windows also lists
+the folder of each file. Things that are gone don't show, hidden ones only with "Show hidden", and nothing from network folders or USB
+sticks, unless a folder on that stick is open. The list below the search box leaves out other drives than C: and that of the open folder, so it never waits for one.
+
+Clear in Settings starts again from nothing: what Windows listed before then stays out of sight in Grew, though Windows keeps its list. The
+switch there takes Recent away.
 
 ## Tabs
 
@@ -235,7 +249,8 @@ folders, and there is no daily scan.
 Your favourites are in `%LOCALAPPDATA%\grew\favourites.txt`, one path on each line.
 
 What you opened in Grew is in `used.txt` next to it, at most 400 files and folders, each with its points and when you last opened
-it. Search uses it to show those first. Clear in Settings deletes the file, and so does the switch. Something you deleted no longer shows,
+it. Search uses it to show those first, and Recent to list them. Clear in Settings deletes the file, and so does the switch; `used.since` then
+keeps the time you did that. Nothing from Windows' list of recent files is saved. Something you deleted no longer shows,
 but its path stays in the file until it fades or you clear it.
 
 Scans contain file and folder names. They are saved in `%LOCALAPPDATA%\grew` and

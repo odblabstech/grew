@@ -24,6 +24,8 @@ pub struct Thing {
     /// Seconds since 1970, and the same for people.
     changed: u32 = 0
     when: str = ""
+    /// When the user opened it last, for people. Only the Recent view knows.
+    opened: str = ""
     /// Its number on the drive, or 0.
     record: u32 = 0
     /// The user picked it, maybe along with others.
@@ -235,11 +237,16 @@ pub fn add_sizes(mut things: Vec<Thing>, path: str, s: Snapshot) {
 /// A place in the sidebar.
 pub struct Place { name: str, path: str, icon: str }
 
-priv fn special_folder(id: i32) -> str needs { Win } {
+pub fn special_folder(id: i32) -> str needs { Win } {
     let out = Vec.filled<u16>(1024, 0)
     if Win.special_folder(0, id, 0, 0, mut out) != 0 { return "" }
+    text_of(out)
+}
+
+/// A text from Windows, up to its end.
+pub fn text_of(units: Vec<u16>) -> str {
     let bytes: Vec<u8> = []
-    for u in out {
+    for u in units {
         if u == 0 { break }
         bytes.push_u16_le(u)
     }

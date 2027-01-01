@@ -6,6 +6,8 @@ namespace grew
 priv const USED: str = "used.txt"
 /// Its presence means the user doesn't want Grew to remember what they open.
 priv const USED_OFF: str = "used.off"
+/// When the list was last erased.
+priv const USED_SINCE: str = "used.since"
 /// In this many seconds, two weeks, points fade to half.
 priv const HALF_LIFE: u64 = 1_209_600
 priv const ONE_USE: u64 = 1000
@@ -140,15 +142,27 @@ pub fn State.move_used(mut s: State, trips: Vec<Trip>) needs { Win, std.sys.Fs }
     if changed { s.save_used(single(move list)) }
 }
 
-pub fn State.forget_used(mut s: State) needs { std.sys.Fs } {
+/// When everything was last erased, in seconds since 1970, or 0. What Windows lists from before stays out of sight.
+pub fn forgotten_at(dir: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir\\$USED_SINCE") ?? ""
+    std.num.parse_u64(std.text.trim(text)) ?? 0
+}
+
+pub fn State.forget_used(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(s.dir)
+    if (try std.sys.write_text("${s.dir}\\$USED_SINCE", "${now_seconds()}")).is_err() {
+        s.problem = "What you opened couldn't be erased."
+        return
+    }
     let _ = try std.sys.Fs.remove("${s.dir}\\$USED")
+    s.links = Map.new()
     s.used = []
     s.used_stamp = stamp("${s.dir}\\$USED")
     if s.used_stamp != 0 { s.problem = "What you opened couldn't be erased." }
 }
 
 /// Turns remembering on or off. Off also erases what there is.
-pub fn State.switch_used(mut s: State) needs { Win, std.sys.Fs } {
+pub fn State.switch_used(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } {
     s.problem = ""
     let off = "${s.dir}\\$USED_OFF"
     if s.learns {
@@ -178,7 +192,7 @@ priv fn is_hidden(path: str) -> bool needs { Win } {
 }
 
 /// The line for something that was opened before, or `.None` when it is gone or wouldn't be found.
-priv fn State.used_thing(mut s: State, path: str) -> Option<Thing> needs { Win } {
+pub fn State.used_thing(mut s: State, path: str) -> Option<Thing> needs { Win } {
     let (facts, bytes, changed) = file_facts(path)
     if facts == 0 || (!s.show_hidden && is_hidden(path)) { return .None }
     let (name, folder, is_folder) = (name_of(path), folder_of(path), facts_say_folder(facts))
@@ -237,8 +251,8 @@ pub fn State.put_used_first(mut s: State, words: Vec<Vec<u8>>) needs { Win, std.
 }
 
 pub fn used_text(s: State) -> str {
-    if !s.learns { return "Off. Grew doesn't remember what you open, and has erased what it knew." }
+    if !s.learns { return "Off. Grew doesn't remember what you open, has erased what it knew, and doesn't look at Windows' list of recent files. Search sorts by name and size only." }
     let n = s.used.len()
     let known = if n == 0 { "Nothing is remembered yet." } else if n == 1 { "One file or folder is remembered." } else { "$n files and folders are remembered." }
-    "On. Under Best match, a search first shows what you open often or opened lately in Grew. $known The list stays on this PC, and what you no longer open fades from it in about two months."
+    "On. Search first shows what you open often or opened lately in Grew, and Recent lists the latest, with the files from Windows' own list. $known It stays on this PC, and what you no longer open fades in about two months. Clear starts again from nothing; Windows keeps its list."
 }

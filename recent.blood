@@ -1,0 +1,265 @@
+/// What the user opened last: the Recent view, and the last few below the empty search box. It is made of what Grew
+/// remembers itself and of Windows' own list of recent files, which has those opened in other programs too.
+namespace grew
+
+/// How many the view shows, and the list below the search box.
+priv const MOST_RECENT: u64 = 100
+pub const MOST_QUICK: u64 = 8
+/// Windows keeps hundreds, years back. Only the newest are looked into.
+priv const MOST_LINKS: u64 = 150
+priv const FIXED_DRIVE: u32 = 3
+/// Windows' number for the folder with that list.
+pub const RECENT_FOLDER: i32 = 8
+
+pub const QUICK_WIDTH: f32 = 400.0
+pub const QUICK_LINE: f32 = 42.0
+priv const QUICK_LETTERS: u64 = 46
+
+/// Where a shortcut in Windows' list leads, or empty when that isn't a file, and the date of the shortcut.
+pub struct Link { stamp: u32, path: str }
+
+/// The list below the search box.
+pub struct Quick {
+    open: bool = false
+    things: Vec<Thing> = []
+    /// The one chosen with the arrow keys.
+    at: Option<u64> = .None
+    /// The search box has the focus.
+    there: bool = false
+}
+
+/// A path, when it was opened, and whether only Windows says so.
+priv struct Opened { path: str, at: u64, by_windows: bool }
+
+// ---- Shortcuts. Read here and not by Windows, which takes 2 ms for each and may look for what they lead to. The
+// format is public: MS-SHLLINK.
+
+priv const LINK_HEAD: u64 = 0x4C
+/// Real ones take 1 or 2 KB.
+priv const LARGEST_LINK: u64 = 65_536
+
+priv fn number(b: [u8], at: u64) -> u64 { if at + 4 <= b.len() { std.bytes.load_u32_le(b, at).to_u64() } else { 0 } }
+
+priv const UTF8_PAGE: u32 = 65_001
+/// Fails on text that isn't right.
+priv const ONLY_RIGHT: u32 = 8
+
+/// The code page that programs without UTF-8 use here. Grew itself has UTF-8 in its manifest, so asking for the
+/// current one would say that.
+priv fn old_page() -> u32 needs { Win } {
+    let out = Vec.filled<u16>(2, 0)
+    // The page as a number: 0x1004, with 0x2000_0000.
+    if Win.locale_info(std.sys.utf8_to_utf16_nul("!x-sys-default-locale"), 0x2000_1004, mut out, 2) == 0 { return 1252 }
+    let page = out[0].to_u32() | (out[1].to_u32() << 16)
+    if page == 0 { UTF8_PAGE } else { page }
+}
+
+/// The text at `at` up to its zero, in two bytes for each letter or in Windows' old code page.
+priv fn link_text(b: [u8], at: u64, wide: bool) -> str needs { Win } {
+    let units: Vec<u16> = []
+    if wide {
+        let i = at
+        while i + 2 <= b.len() && (b[i] != 0 || b[i + 1] != 0) {
+            units.push(b[i].to_u16() | (b[i + 1].to_u16() << 8))
+            i += 2
+        }
+    } else {
+        let end = at
+        while end < b.len() && b[end] != 0 { end += 1 }
+        if at >= end { return "" }
+        let text = b[at..end].to_vec()
+        let room = text.len().to_i32()
+        units = Vec.filled<u16>(text.len(), 0)
+        // Almost no other text happens to be right as UTF-8, which some have turned on for all of Windows.
+        if Win.widen(UTF8_PAGE, ONLY_RIGHT, text, room, mut units, room) == 0 {
+            if Win.widen(old_page(), 0, text, room, mut units, room) == 0 { return "" }
+        }
+    }
+    text_of(units)
+}
+
+/// Where a shortcut leads, as it is written in it, or empty when that isn't a path on this PC.
+pub fn link_path(b: [u8]) -> str needs { Win } {
+    if b.len() < LINK_HEAD || number(b, 0) != LINK_HEAD { return "" }
+    let flags = number(b, 0x14)
+    // Bit 1: it says where. Bit 8: that doesn't count.
+    if flags & 0x102 != 2 { return "" }
+    let at = LINK_HEAD
+    // First may come the same as Windows' own list of ids.
+    if flags & 1 != 0 { at += 2 + (number(b, at) & 0xFFFF) }
+    if at + 0x1C > b.len() || number(b, at + 8) & 1 == 0 { return "" }
+    // Longer ones have the path in UTF-16 too.
+    let wide = number(b, at + 4) >= 0x24
+    let (start, rest) = if wide { (number(b, at + 0x1C), number(b, at + 0x20)) } else { (number(b, at + 0x10), number(b, at + 0x18)) }
+    if start == 0 { return "" }
+    let path = link_text(b, at + start, wide)
+    if rest != 0 { path.push(link_text(b, at + rest, wide)) }
+    if is_path(path) { move path } else { "" }
+}
+
+priv fn read_link(path: str) -> str needs { Win, std.sys.Fs } { link_path(std.sys.Fs.read(path) ?? []) }
+
+/// The newest of Windows' recent files that were opened after `since`. Each shortcut is read once, until it changes.
+priv fn State.read_links(mut s: State, since: u64) -> Vec<Opened> needs { Win, std.sys.Fs } {
+    let out: Vec<Opened> = []
+    if s.links_in.is_empty() { return move out }
+    let found = read_folder(s.links_in, true) ?? []
+    found.retain { t => !t.is_folder && t.size <= LARGEST_LINK && t.changed.to_u64() > since && t.name.lower().ends_with(".lnk") }
+    found.sort_by { a, b => b.changed.cmp(a.changed) }
+    found.truncate(MOST_LINKS)
+    let links: Map<str, Link> = Map.new()
+    for t in found {
+        let path = ""
+        let known = false
+        if s.links.get_view(t.name) is .Some(old) {
+            if old.stamp == t.changed {
+                path = old.path.clone()
+                known = true
+            }
+        }
+        if !known { path = read_link(join_path(s.links_in, t.name)) }
+        if !path.is_empty() { out.push(Opened { path: path.clone(), at: t.changed.to_u64(), by_windows: true }) }
+        links.insert(t.name.clone(), Link { stamp: t.changed, path: move path })
+    }
+    s.links = move links
+    move out
+}
+
+/// The day and time something was opened, for people.
+pub fn opened_text(at: u64, now: u64) -> str needs { std.sys.Clock } {
+    let text = local_time(at)
+    let day = text[0..10].clone()
+    if day == local_time(now)[0..10] { return "Today ${text[11..16]}" }
+    if day == local_time(now - std.num.min(now, 86_400))[0..10] { return "Yesterday ${text[11..16]}" }
+    move text
+}
+
+/// What was opened last and is still there, the latest first. With `quick` no drive is asked that may be asleep.
+pub fn State.lately(mut s: State, most: u64, quick: bool) -> Vec<Thing> needs { Win, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Thing> = []
+    if !s.learns { return move out }
+    s.look_at_used()
+    let all = s.read_links(forgotten_at(s.dir))
+    for u in s.used { all.push(Opened { path: u.path.clone(), at: u.last, by_windows: false }) }
+    all.sort_by { a, b => b.at.cmp(a.at) }
+    let here = drive_of(s.place)
+    let now = now_seconds()
+    let seen: Set<str> = Set.new()
+    // Windows also lists the folder of each file, which says nothing. Grew's own folders are those the user went to.
+    let only_windows: Set<str> = Set.new()
+    // There is no need to go where the user is.
+    if quick && s.tab == .Browse { let _ = seen.insert(s.place.lower()) }
+    let fixed: Map<str, bool> = Map.new()
+    for o in all {
+        if out.len() == most { break }
+        let key = o.path.lower()
+        if seen.contains(key) || (o.by_windows && only_windows.contains(key)) { continue }
+        let drive = drive_of(o.path)
+        if drive.is_empty() || folder_of(o.path).is_empty() { continue }
+        if drive != DRIVE && drive != here {
+            if quick { continue }
+            if fixed.lookup(drive).is_none() { fixed.insert(drive.clone(), Win.drive_type(std.sys.utf8_to_utf16_nul("$drive\\")) == FIXED_DRIVE) }
+            if !(fixed.lookup(drive) ?? false) { continue }
+        }
+        let found = s.used_thing(o.path)
+        if found is .Some(t) {
+            if t.is_folder && o.by_windows {
+                let _ = only_windows.insert(move key)
+                continue
+            }
+            out.push(Thing { opened: opened_text(o.at, now), ..t })
+        }
+        let _ = seen.insert(move key)
+    }
+    s.live.rest()
+    move out
+}
+
+/// Fills the Recent view.
+pub fn State.list_recent(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } { s.things = s.lately(MOST_RECENT, false) }
+
+// ---- Below the search box
+
+/// Shows the last few, if there are any.
+pub fn State.open_quick(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock } {
+    s.quick.things = s.lately(MOST_QUICK, true)
+    s.quick.open = !s.quick.things.is_empty()
+    s.quick.at = .None
+    s.news = true
+}
+
+pub fn State.close_quick(mut s: State) {
+    s.quick.open = false
+    s.quick.things = []
+    s.quick.at = .None
+}
+
+/// Moves the highlight, around the ends too.
+pub fn Quick.step(mut q: Quick, down: bool) {
+    let n = q.things.len()
+    if n == 0 { return }
+    q.at = .Some(match q.at {
+        .None => if down { 0 } else { n - 1 }
+        .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n }
+    })
+}
+
+/// Where the search box is drawn, and a line of the list below it.
+pub fn search_field() -> ui.Id { ui.key("window").child("root").child("main").child("head").child("find").child("search") }
+pub fn quick_row(i: u64) -> ui.Id { ui.key("window").child("quick").child("panel").index(i) }
+
+/// Opens the list when the empty search box gets the focus or is pressed, and closes it when something else gets it.
+pub fn State.follow_focus(mut s: State, at: ui.Id, pressed: ui.Id = ui.Id.none()) needs { Win, std.sys.Fs, std.sys.Clock } {
+    let there = at == search_field()
+    if there && !s.quick.open && s.query.is_empty() && (!s.quick.there || pressed == at) { s.open_quick() }
+    if s.quick.open && !there && at != ui.Id.none() {
+        // A press on a line may take the focus before it is a click.
+        let mine = false
+        for i in 0..s.quick.things.len() { mine = mine || at == quick_row(i) }
+        if !mine {
+            s.close_quick()
+            s.news = true
+        }
+    }
+    s.quick.there = there
+}
+
+/// Whether a message leaves the open list as it is.
+pub fn keeps_quick(msg: Msg) -> bool {
+    match msg {
+        .Tick | .Recheck | .Ask | .Fit | .Point | .HintDue | .PointAway | .OpenQuick | .CloseQuick => true
+        _ => false
+    }
+}
+
+pub fn draw_quick(s: State, l: Look, mut v: ui.View<Msg>) {
+    if !s.quick.open { return }
+    // Below the search box, which ends at the window's edge. The tabs push it down.
+    let top = 16.0 + TOOL + 6.0 + if s.pages.all.len() > 1 { TAB_LINE + 12.0 } else { 0.0 }
+    let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: std.num.max(v.width() - 16.0 - QUICK_WIDTH, 0.0), top, right: 0.0, bottom: 0.0 } })
+    v.col("quick", ui.Box { h: .Fill, style: place }) { mut v =>
+        let ground = ui.Color.over_srgb(l.t.surface, l.t.text, 0.05)
+        let panel = v.style(ui.Style {
+            overlay: true, blocks_input: true, bg: .Some(ground), radius: 8.0, border_w: 1.0, border: .Some(ui.Color.over_srgb(l.t.surface, l.t.text, 0.18))
+            pad: ui.Insets.all(5.0), shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.35
+        })
+        let row = ui.Style { radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), hover_bg: .Some(ui.Color.over_srgb(ground, l.t.text, 0.09)) }
+        let plain = v.style(row)
+        let lit = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(ground, l.t.accent, 0.35)), ..row })
+        v.col("panel", ui.Box { w: .Fixed(QUICK_WIDTH), style: panel }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => v.text("text", "Opened last", l.small) }
+            for i in 0..s.quick.things.len() {
+                let t = s.quick.things[i]
+                v.row_ix(i, ui.Box { h: .Fixed(QUICK_LINE), align: .Center, gap: 12.0, style: if s.quick.at == .Some(i) { lit } else { plain } }) { mut v =>
+                    v.on_click(.OpenQuick(i))
+                    v.describe_click_label(t.name)
+                    draw_icon(l, t, false, mut v)
+                    v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                        v.text("n", shorten(t.name, QUICK_LETTERS - 2), if t.is_folder { l.name } else { l.file })
+                        v.text("p", shorten(t.folder, QUICK_LETTERS + 8), l.small)
+                    }
+                }
+            }
+        }
+    }
+}

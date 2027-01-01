@@ -8,7 +8,7 @@ Package {
             "CreateFileW", "CloseHandle", "GetFileInformationByHandleEx",
             "DeviceIoControl", "NtReadFile", "memchr",
             "SetEnvironmentVariableW", "GetModuleFileNameW", "ShellExecuteW",
-            "GetFileAttributesW", "SHGetFolderPathW", "GetLogicalDrives", "GetDiskFreeSpaceExW",
+            "GetFileAttributesW", "SHGetFolderPathW", "GetLogicalDrives", "GetDriveTypeW", "MultiByteToWideChar", "GetLocaleInfoEx", "GetDiskFreeSpaceExW",
             "OpenFileById", "GetLastError",
             "MoveFileExW", "CreateDirectoryW", "GetFinalPathNameByHandleW", "grew_change", "grew_change_state", "grew_change_story", "RemoveDirectoryW", "DeleteFileW",
             "grew_clip_set", "grew_clip_get", "grew_clip_text", "grew_clip_clear", "grew_show_in_explorer", "grew_show_properties", "grew_open_with", "GetClipboardSequenceNumber", "IsClipboardFormatAvailable", "GetKeyState", "SystemParametersInfoW",

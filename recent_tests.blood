@@ -1,0 +1,225 @@
+/// What was opened last: the view, and the list below the search box. Windows' real list is never looked at here.
+namespace grew
+
+priv fn recent_do(mut s: State, msg: Msg) needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { update(mut s, msg.clone(), mut ui.Cmds.new<Msg>()) }
+
+priv fn names_in(things: Vec<Thing>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in things { out.push(t.name.clone()) }
+    move out
+}
+
+/// Two folders and four files, opened at different times, the last one a day ago.
+priv fn make_past(dir: str) -> State needs { Win, Writer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    for folder in ["work", "home"] { std.sys.Fs.make_dir_all("$dir\\desk\\$folder")? }
+    for file in ["a.txt", "b.txt", "work\\c.txt", "gone.txt"] { std.sys.write_text("$dir\\desk\\$file", "hello")? }
+    std.sys.write_text("$dir\\desk\\$TEST_MARK", "")?
+    let desk = test_folder("$dir\\desk")
+    let s = State { dir: "$dir\\kept", learns: true, show_hidden: true, only_in: desk.clone(), place: desk.clone(), sort: .Name }
+    let now = now_seconds()
+    let list: Vec<Used> = []
+    for (name, ago) in [("a.txt", 500_000u64), ("work\\c.txt", 90_000u64), ("work", 95_000u64), ("gone.txt", 91_000u64), ("b.txt", 300_000u64)] {
+        // The points say another order, which doesn't matter here.
+        list.push(Used { path: "$desk\\$name", points: 1000 + ago, last: now - ago })
+    }
+    assert write_used(s.dir, list)
+    std.sys.Fs.remove("$dir\\desk\\gone.txt")?
+    recent_do(mut s, .Reload)
+    s
+}
+
+/// A shortcut as Windows makes them, with only a path on this drive in it.
+priv fn shortcut(path: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x4C)
+    for b in [0x01u8, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46] { out.push(b) }
+    // It has a path, and its texts are in UTF-16.
+    out.push_u32_le(0x82)
+    while out.len() < 0x4C { out.push(0) }
+    out[0x3C] = 1
+    // The path's header, a drive without a name, the path, and an empty rest.
+    let size: u32 = 0x1C + 0x11 + path.len().to_u32() + 1 + 1
+    for n in [size, 0x1C, 1, 0x1C, 0x2D, 0, size - 1] { out.push_u32_le(n) }
+    for n in [0x11u32, 3, 1, 0x10] { out.push_u32_le(n) }
+    out.push(0)
+    for b in std.bytes.of_str(path) { out.push(b) }
+    out.push(0)
+    out.push(0)
+    out.push_u32_le(0)
+    move out
+}
+
+test "the view shows what was opened, the latest first" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_past(t.path().replace("/", "\\"))?
+        let desk = s.place.clone()
+        recent_do(mut s, .Show(.Recent))
+        assert names_in(s.things) == ["c.txt", "work", "b.txt", "a.txt"] && s.anywhere() && s.shows_recent()
+        assert s.things[0].folder == "$desk\\work" && s.things[1].is_folder && !s.things[0].opened.is_empty() && !s.things[0].when.is_empty()
+        assert about(s) == "The 4 opened last" && s.page_name(0) == "Recent"
+        // A folder opened from here counts at once and comes first.
+        recent_do(mut s, .Pick(1))
+        recent_do(mut s, .OpenPicked)
+        assert s.place == "$desk\\work" && s.tab == .Browse
+        recent_do(mut s, .Show(.Recent))
+        assert names_in(s.things)[0] == "work" && s.things[0].opened.starts_with("Today ")
+        // Typing searches, and closing the search comes back here.
+        recent_do(mut s, .Search("b"))
+        assert names_in(s.things) == ["b.txt"] && !s.shows_recent()
+        recent_do(mut s, .Clear)
+        assert s.things.len() == 4 && !s.quick.open
+        // It can be renamed here, and keeps its place.
+        recent_do(mut s, .Pick((s.line_of("$desk\\b.txt") ?? 99).to_u32()))
+        recent_do(mut s, .AskRename)
+        s.typed.set("new b.txt")
+        recent_do(mut s, .Yes)
+        assert names_in(s.things) == ["work", "c.txt", "new b.txt", "a.txt"]
+        recent_do(mut s, .Learn)
+        recent_do(mut s, .Show(.Recent))
+        assert s.things.is_empty()
+    }
+}
+
+test "times say today and yesterday" {
+    provide { std.sys.Host } {
+        let now = now_seconds()
+        assert opened_text(now, now) == "Today ${local_time(now)[11..16]}"
+        assert opened_text(now - 86_400, now) == "Yesterday ${local_time(now - 86_400)[11..16]}"
+        assert opened_text(now - 864_000, now) == local_time(now - 864_000)
+    }
+}
+
+test "a damaged shortcut leads nowhere and does no harm" {
+    provide { std.sys.Host, Win } {
+        let whole = shortcut("C:\\Música\\año.txt")
+        assert link_path(whole) == "C:\\Música\\año.txt"
+        for n in 0..whole.len() {
+            let _ = link_path(whole.view_of()[0..n])
+            // Any byte wrong, which also makes places far outside the file.
+            for bad in [0u8, 0x7F, 0xFF] {
+                let b = whole.clone()
+                b[n] = bad
+                let _ = link_path(b)
+            }
+        }
+        assert link_path([]).is_empty() && link_path(shortcut("no path")).is_empty()
+        // One of a file on another computer has no path on a drive.
+        let b = whole.clone()
+        b[0x4C + 8] = 2
+        assert link_path(b).is_empty()
+    }
+}
+
+test "Windows' recent files are there too, without its folders and what was erased" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().replace("/", "\\")
+        let s = make_past(dir)?
+        let desk = s.place.clone()
+        std.sys.Fs.make_dir_all("$dir\\links")?
+        for (name, to) in [("1.lnk", "$desk\\a.txt"), ("2.lnk", "$desk\\home"), ("3.lnk", "$desk\\nowhere.txt"), ("4.lnk", "\\\\pc\\share\\x.txt")] {
+            std.sys.Fs.write("$dir\\links\\$name", shortcut(to))?
+        }
+        std.sys.write_text("$dir\\links\\5.lnk", "not a shortcut")?
+        std.sys.write_text("$dir\\links\\desktop.ini", "")?
+        s.links_in = "$dir\\links"
+        assert read_link("$dir\\links\\1.lnk") == "$desk\\a.txt" && read_link("$dir\\links\\5.lnk").is_empty()
+        recent_do(mut s, .Show(.Recent))
+        // Opened elsewhere just now, so it is the latest, and it is there once.
+        assert names_in(s.things) == ["a.txt", "c.txt", "work", "b.txt"] && s.links.len() == 5
+        // Erased: Windows still has its list, but it isn't shown.
+        recent_do(mut s, .Unlearn)
+        recent_do(mut s, .Show(.Recent))
+        assert s.things.is_empty() && is_there("$dir\\links\\1.lnk") && forgotten_at(s.dir) > 0
+    }
+}
+
+test "the empty search box shows the last few, for the keys and the mouse" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = make_past(t.path().replace("/", "\\"))?
+        let desk = s.place.clone()
+        s.follow_focus(ui.key("window"))
+        assert !s.quick.open
+        s.follow_focus(search_field())
+        assert s.quick.open && names_in(s.quick.things) == ["c.txt", "work", "b.txt", "a.txt"]
+        // The arrow keys go through it and not through the folder behind it.
+        recent_do(mut s, .Step(1))
+        recent_do(mut s, .Step(1))
+        assert s.quick.at == .Some(1) && s.picked.is_none()
+        recent_do(mut s, .Step(-1))
+        recent_do(mut s, .Step(-1))
+        assert s.quick.at == .Some(3)
+        // Hints come and go without closing it, and so does the press on a line.
+        recent_do(mut s, .PointAway)
+        s.follow_focus(quick_row(1))
+        assert s.quick.open
+        recent_do(mut s, .OpenQuick(1))
+        assert !s.quick.open && s.place == "$desk\\work" && names_in(s.lately(1, false)) == ["work"]
+        // Not where the user is already.
+        assert names_in(s.lately(9, true)) == ["c.txt", "b.txt", "a.txt"]
+        s.follow_focus(ui.Id.none())
+
+        // Typing closes it, and an empty box opens it again.
+        s.follow_focus(search_field())
+        recent_do(mut s, .Search("a"))
+        assert !s.quick.open && s.searching
+        recent_do(mut s, .Search(""))
+        assert s.quick.open && !s.searching
+        recent_do(mut s, .CloseQuick)
+        assert !s.quick.open
+        // Still in the box, so it stays closed until the focus comes back.
+        s.follow_focus(search_field())
+        assert !s.quick.open
+        s.follow_focus(ui.Id.none())
+        s.follow_focus(search_field())
+        assert s.quick.open
+        // Or until it is clicked again.
+        recent_do(mut s, .CloseQuick)
+        s.follow_focus(search_field(), search_field())
+        assert s.quick.open
+        // Going elsewhere closes it.
+        s.follow_focus(ui.key("window").child("other"))
+        assert !s.quick.open
+        // With nothing to show nothing opens.
+        recent_do(mut s, .Unlearn)
+        s.follow_focus(search_field())
+        assert !s.quick.open
+    }
+}
+
+test "the list below the search box is drawn in the window and can be clicked" {
+    provide { std.sys.Host, Win, Writer, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = Side { s: make_past(t.path().replace("/", "\\"))? }
+        let desk = a.s.place.clone()
+        let w = ui.Scene.open<Msg>(1024, 1200.0, 700.0)
+        defer w.close()
+        side_show(mut w, a)
+        let box = w.rect_of(search_field()) ?? ui.Rect.zero()
+        side_click(mut w, mut a, box)
+        assert w.focused() == search_field()
+        a.s.follow_focus(w.focused())
+        side_show(mut w, a)
+        let first = w.rect_of(quick_row(0)) ?? ui.Rect.zero()
+        assert first.h == QUICK_LINE && first.y > box.bottom() && first.right() <= box.right() + 0.1
+        // A click beside it only closes it.
+        side_click(mut w, mut a, ui.Rect.new(600.0, 660.0, 10.0, 10.0))
+        assert !a.s.quick.open && a.s.place == desk
+        side_click(mut w, mut a, box)
+        a.s.follow_focus(ui.Id.none())
+        a.s.follow_focus(search_field())
+        side_show(mut w, a)
+        side_click(mut w, mut a, w.rect_of(quick_row(1)) ?? ui.Rect.zero())
+        assert !a.s.quick.open && a.s.place == "$desk\\work"
+        // The line in the sidebar.
+        let line = side_folders().child("list").index(0).child("recent").child("line")
+        side_click(mut w, mut a, w.rect_of(line) ?? ui.Rect.zero())
+        assert a.s.shows_recent() && names_in(a.s.things)[0] == "work"
+    }
+}

@@ -34,7 +34,7 @@ priv const FILES_FORMAT: u32 = 15
 priv const AUTO_SCAN_NS: u64 = 600_000_000_000
 
 @derive(Copy, Eq)
-pub enum Tab { Browse, Growth, Files, Settings }
+pub enum Tab { Browse, Growth, Files, Recent, Settings }
 
 @derive(Copy, Eq)
 pub enum Phase { Idle, Asking, SettingUp, Scanning, Removing }
@@ -59,6 +59,8 @@ pub enum Msg {
     Range(Period), Bar(u64), WholeRange, Small
     /// Remembers what is opened or stops that, and erases what is remembered.
     Learn, Unlearn
+    /// A line of the list below the empty search box, and closing that list.
+    OpenQuick(u64), CloseQuick
     /// Opens a folder, or the nearest one above it that still exists.
     Visit(str), Daily, SavedScans
     AskDelete, AskRename, AskFolder, Typed(ui.FieldChange), Yes, No
@@ -115,6 +117,10 @@ pub struct State {
     used_stamp: i64 = 0
     /// When the open folder was opened, or 0 once that counted.
     came_ns: u64 = 0
+    /// The folder of Windows' own list of recent files, and where its shortcuts lead. Empty: it isn't looked at.
+    links_in: str = ""
+    links: Map<str, Link> = Map.new()
+    quick: Quick = Quick {}
     /// The drives there were at the last look, a bit for each letter.
     drives: u32 = 0
     /// How far down the sidebar's folders are, and how much of them shows, in points.
@@ -291,7 +297,10 @@ pub fn list_items(s: Snapshot, folder: u32, all_files: bool) -> Vec<Item> {
     move items
 }
 
-pub fn State.anywhere(s: State) -> bool { s.searching || s.tab == .Files }
+/// Whether the list shows things from different folders.
+pub fn State.anywhere(s: State) -> bool { s.searching || s.tab == .Files || s.tab == .Recent }
+
+pub fn State.shows_recent(s: State) -> bool { s.tab == .Recent && !s.searching }
 
 /// The furthest the list can scroll.
 pub fn State.end(s: State) -> f32 { std.num.max(s.tall() - s.view, 0.0) }
@@ -355,6 +364,8 @@ pub fn State.refresh(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, std.t
         let items: Vec<Item> = if s.shot is .Some(shot) { list_items(shot, 0, true) } else { [] }
         s.list_scan(items)
         s.add_large()
+    } else if s.tab == .Recent {
+        s.list_recent()
     } else {
         s.things = []
         if s.tab == .Settings {
@@ -756,14 +767,17 @@ priv fn State.pick_name(mut s: State, name: str) {
 
 priv fn State.open_line(mut s: State, i: u64) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if i >= s.things.len() { return }
-    let path = s.path_of(i)
-    if s.things[i].is_folder {
-        // Searched for, so it isn't only on the way to another folder.
-        let meant = s.searching
+    // From such a list it isn't only on the way to another folder.
+    s.open_path(s.path_of(i), s.things[i].is_folder, s.anywhere())
+}
+
+/// Opens a file in its app or a folder here. With `meant` a folder counts as used at once.
+priv fn State.open_path(mut s: State, path: str, is_folder: bool, meant: bool) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if is_folder {
         s.go(path.clone())
         if meant { s.note_used(path) }
     } else if !open_file(path, folder_of(path)) {
-        s.problem = "Windows couldn't open ${s.things[i].name}."
+        s.problem = "Windows couldn't open ${name_of(path)}."
     } else {
         s.problem = ""
         s.note_used(path)
@@ -900,6 +914,10 @@ priv fn State.take_news(mut s: State) needs { Win, std.sys.Fs, std.sys.Clock, st
             if again { break }
             if s.live.knows(record) { again = words_in(s.live.name(record), words).0 != 0 }
         }
+    } else if s.tab == .Recent {
+        again = paths_changed
+        // A folder changes with everything in it, which changes nothing here.
+        for t in s.things { again = again || (!t.is_folder && t.record != 0 && touched.contains(t.record)) }
     } else if s.tab == .Browse {
         again = s.place_id != 0 && touched.contains(s.place_id)
         if !again && !s.live.current {
@@ -1648,6 +1666,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             return
         }
     }
+    if s.quick.open {
+        // The arrow keys and Enter are for the list below the search box.
+        if msg is .Step(by) {
+            s.quick.step(by > 0)
+            return
+        }
+        if msg is .OpenPicked && s.quick.at is .Some(i) {
+            update(mut s, .OpenQuick(i), mut cmds)
+            return
+        }
+        if !keeps_quick(msg) { s.close_quick() }
+    }
     // The question may have covered the tools, so where the mouse is now isn't known.
     if msg is .Yes | .No { s.hint = Hint {} }
     if !keeps_hint(msg) { s.hint.hush() }
@@ -1984,6 +2014,19 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.switching = set_daily(s.dir, s.user, s.daily)
             if s.switching { cmds.after(std.time.millis(1500), .Recheck) } else { s.check_daily() }
         }
+        .OpenQuick(i) => {
+            // The keys are for the list again, and the next click in the search box opens this once more.
+            cmds.focus(ui.Id.none())
+            let things = std.mem.take(mut s.quick.things)
+            s.close_quick()
+            if i >= things.len() { return }
+            s.open_path(join_path(things[i].folder, things[i].name), things[i].is_folder, true)
+            s.rest()
+        }
+        .CloseQuick => {
+            cmds.focus(ui.Id.none())
+            s.close_quick()
+        }
         .Learn => s.switch_used()
         .Unlearn => {
             s.problem = ""
@@ -1995,6 +2038,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.y = 0.0
             s.refresh()
             s.rest()
+            if s.query.is_empty() { s.open_quick() }
         }
         .Clear => {
             s.query = ""
@@ -2002,7 +2046,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Win, 
             s.refresh()
             s.rest()
         }
-        .Focus => cmds.focus(ui.key("window").child("root").child("main").child("head").child("find").child("search"))
+        .Focus => cmds.focus(search_field())
         .Scan(fast) => {
             if s.phase != .Idle { return }
             s.problem = ""
@@ -2096,6 +2140,7 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     s.drives = Win.drives()
     let _ = s.load_favourites()
     s.learns = used_wanted(s.dir)
+    s.links_in = special_folder(RECENT_FOLDER)
     s.load_last()
     if !only_in.is_empty() {
         let _ = try std.sys.Fs.make_dir_all(s.dir)
@@ -2125,6 +2170,8 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
             if h.phase != 0 || s.drag.over || s.drag.going { s.follow_drag(h, find_areas(mut r, s)) }
         }
         measure_list(mut r, mut s)
+        let (focus, pressed) = focus_of(mut r)
+        s.follow_focus(focus, pressed)
         show_preview(mut r, mut s)
         show_thumbs(mut r, mut s)
         if s.busy || std.perf.now_ns() - looked >= 950_000_000 {
@@ -2141,6 +2188,18 @@ priv fn show_window(folder: str, only_in: str) -> u8 needs { Win, Writer, Viewer
     Win.drop_close()
     s.live.stop()
     0
+}
+
+/// What in the window gets the keys now, and what the mouse holds down.
+priv fn focus_of(mut r: ui.app.Runner<ui.app.Main, Msg>) -> (ui.Id, ui.Id) {
+    let at = (ui.Id.none(), ui.Id.none())
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return at }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(w) {
+        defer r.restore_slot(ix, move w)
+        at = (w.session.scene.focused(), w.session.scene.pressed())
+    }
+    at
 }
 
 /// Keeps the preview up with what is picked.
